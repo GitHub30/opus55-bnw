@@ -10,7 +10,7 @@ import { createModelLibrary } from '../render/models';
 import { createUnitRenderer } from '../render/models/unitRenderer';
 import { createFortress, createScenery } from '../render/fortress';
 import { createFx } from '../render/fx';
-import { createSimulation, makeSkirmish, SPECIAL_DEFS, STAGE_DEFS } from '../game';
+import { autopilotProfile, createAI, createSimulation, makeSkirmish, SPECIAL_DEFS, STAGE_DEFS, type AIController } from '../game';
 import { STAGES, TARGETED_SPECIALS, UNIT_IDS, type EnvPresetId, type SpecialId, type Team, type UnitTypeId, type UpgradeId } from '../game/ids';
 import type { SimEvent, Simulation, StageDef } from '../game/types';
 import { WORLD } from '../game/world';
@@ -96,6 +96,9 @@ export class GameApp {
   private disposed = false;
   private skirmish: { env: EnvPresetId; difficulty: number } | null = null;
   private attractTimer = 0;
+  /** Second commander for the attract battle (Ember side driven by the same autopilot as Azure). */
+  private attractAI: AIController | null = null;
+  private frontScratch: number[] = [];
 
   constructor(private readonly opts: GameAppOptions) {
     this.root = opts.root;
@@ -155,6 +158,8 @@ export class GameApp {
     this.menus.showLoading(0.12, t('menu.loadingOcean'));
     const firstEnv: EnvPresetId = this.opts.stage ? STAGES[Math.max(0, this.opts.stage - 1)]?.env ?? 'golden' : 'golden';
     this.env = createEnvironment(deps(), firstEnv);
+    const offBefore = this.engine.onBeforeRender((r, s, c) => this.env.beforeRender(r, s, c));
+    this.cleanups.push(offBefore);
     this.applyEnvLook();
     await yieldFrame();
 
@@ -305,24 +310,51 @@ export class GameApp {
     this.cancelTargeting();
     this.hud?.dispose();
     this.hud = null;
-    this.startAttract();
+    this.startAttract(undefined, 40);
     this.updateInsets();
     this.menus.showMain();
     this.audio.setAmbience(this.env.preset);
     this.audio.setMusic(0);
   }
 
-  private startAttract(seed = 1234 + (Math.floor(performance.now()) % 1000)): void {
+  private startAttract(seed = 1234 + (Math.floor(performance.now()) % 1000), prewarm = 0): void {
     const env = this.env.preset;
-    // AI vs AI: the built-in commander drives both fleets (team 0 at a moderate skill)
-    this.sim = createSimulation(makeSkirmish(env, 0.35), { seed, playerAI: 0.55 });
-    this.stage = this.sim.stage;
+    // AI vs AI: the built-in commander drives both fleets. The title backdrop runs a rich economy and sturdy
+    // fortresses so the screen fills with a large, long-lasting engagement.
+    const base = makeSkirmish(env, 0.5);
+    const def: StageDef = {
+      ...base,
+      playerStart: { ...base.playerStart, resources: 2600, income: base.playerStart.income * 3.2, fortressHp: 40000 },
+      enemyStart: { ...base.enemyStart, resources: 2600, income: base.enemyStart.income * 4.4, fortressHp: 40000, techLevel: 3, defense: 2 },
+    };
+    const sim = createSimulation(def, { seed, playerAI: 0.6, enemyAI: false });
+    this.sim = sim;
+    this.attractAI = createAI({ view: sim, command: (c) => sim.command(c) }, autopilotProfile(1, 0.6, 3, seed + 17));
+    this.stage = sim.stage;
+    // open on an engagement already in progress (logic only: ~0.2 ms per step, visuals are created lazily)
+    for (let t = 0; t < prewarm; t += 0.25) {
+      this.attractAI.update(0.25);
+      sim.step(0.25);
+    }
+    sim.drainEvents();
     this.world.reset();
     this.world.attract = true;
-    this.rig.autopilot = { x: -120, zoom: 0.9 };
-    this.rig.panTo(-200, true);
+    const front = this.battleFront(-160);
+    this.rig.autopilot = { x: front, zoom: 0.9 };
+    this.rig.panTo(front, true);
     this.rig.setZoom(0.9, true);
     this.attractTimer = 0;
+  }
+
+  /** Median x of the living units (the busiest part of the lane). */
+  private battleFront(fallback: number): number {
+    if (!this.sim) return fallback;
+    const xs = this.frontScratch;
+    xs.length = 0;
+    for (const u of this.sim.units) if (u.alive) xs.push(u.x);
+    if (!xs.length) return fallback;
+    xs.sort((a, b) => a - b);
+    return xs[xs.length >> 1];
   }
 
   private async changeLanguage(lang: Lang): Promise<void> {
@@ -360,6 +392,7 @@ export class GameApp {
 
     this.sim = createSimulation(def, { seed: (def.id * 7919 + Math.floor(performance.now())) >>> 0, playerAI: o?.playerAI });
     this.stage = def;
+    this.attractAI = null;
     this.world.reset();
     this.world.attract = false;
     this.rig.autopilot = null;
@@ -532,16 +565,14 @@ export class GameApp {
     let events: SimEvent[] = [];
     if (sim) {
       if (this.state === 'menu') {
+        this.attractAI?.update(dt);
         sim.step(dt);
         this.attractTimer += dt;
         // cinematic camera: drift toward the front line
-        let sum = 0;
-        let n = 0;
-        for (const u of sim.units) if (u.alive) ((sum += u.x), n++);
-        const front = n ? sum / n : -150;
+        const front = this.battleFront(-150);
         const sweep = Math.sin(this.attractTimer * 0.05) * 60;
         if (this.rig.autopilot) this.rig.autopilot.x = Math.max(-300, Math.min(300, front + sweep));
-        if (sim.result !== 'playing' || this.attractTimer > 600) this.startAttract();
+        if (sim.result !== 'playing' || this.attractTimer > 600) this.startAttract(undefined, 20);
       } else if (this.state === 'playing' && !this.paused) {
         sim.step(dt * this.speed);
       }
@@ -656,7 +687,8 @@ export class GameApp {
       this.engine.renderFrame(step, false);
       if (i % 150 === 149) await yieldFrame();
     }
-    this.rig.panTo(o.x, true);
+    const x = Number.isFinite(o.x) ? o.x : this.battleFront(-100);
+    this.rig.panTo(x, true);
     this.rig.setZoom(o.zoom, true);
     if (o.yOff !== undefined) this.rig.setYOffset(o.yOff, true);
     // let emitters, foam and camera settle at a normal frame rate before the still

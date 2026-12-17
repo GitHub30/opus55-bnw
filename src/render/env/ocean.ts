@@ -195,7 +195,8 @@ void main() {
   vec3 up = uEnvWaterScatter * envPhase(dot(rt, uEnvRefract.xyz)) / a + uEnvWaterDeep;
   // shallow coastal shelves: turquoise, brighter
   float shore = uOcean2.x;
-  float ax = abs(P.x);
+  // coastline only on the Azure headland side (x < 0); the Ember citadel stands offshore on caissons
+  float ax = max(-P.x, 0.0);
   float shallow = smoothstep(shore - 70.0, shore + 10.0, ax);
   up = mix(up, uShallow * (uSkyIrr.g * 0.35 + uSunLight.g * max(uEnvSunDir.y, 0.0) * 0.12) * 0.35, shallow * 0.75);
 

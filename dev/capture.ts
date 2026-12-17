@@ -65,11 +65,12 @@ async function scene(): Promise<void> {
   const root = document.getElementById('game-root') as HTMLElement;
   const quality = (q.get('q') as QualityLevel) || 'ultra';
   const app = new GameApp({ root, onExit() {}, capture: { quality } });
+  (window as unknown as { __app: GameApp }).__app = app;
   await app.init();
   await app.captureScene({
     preset: (q.get('preset') as EnvPresetId) || 'golden',
     seconds: num('seconds', 70),
-    x: num('x', -40),
+    x: q.get('x') === 'front' ? NaN : num('x', -40),
     zoom: num('zoom', 0.9),
     yOff: q.has('yOff') ? num('yOff', 0) : undefined,
     seed: num('seed', 1234),

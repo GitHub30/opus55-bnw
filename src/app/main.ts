@@ -30,6 +30,7 @@ export async function bootGame(opts: BootOptions): Promise<void> {
     },
   });
   current = app;
+  if (import.meta.env.DEV) (window as unknown as { __game?: GameApp }).__game = app;
   try {
     await app.init();
   } catch (err) {
