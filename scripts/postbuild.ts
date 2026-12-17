@@ -842,7 +842,7 @@ ${LANGS.map((l) => `<li><a href="${base}${l.path}" lang="${l.htmlLang}" hreflang
 /** Files that are not needed offline (store / crawler assets and fallback image formats). */
 function precacheable(rel: string): boolean {
   if (/^(sw\.js|404\.html|sitemap\.xml|robots\.txt|llms(-full)?\.txt|\.nojekyll|THIRD-PARTY-LICENSES\.txt)$/.test(rel)) return false;
-  if (/^(og|screenshots)\//.test(rel)) return false;
+  if (/^(og|screenshots|press)\//.test(rel)) return false; // press/: article images (Qiita), not used by the game
   // Result tracks (several MB each): streamed with Range requests, never stored by the service worker.
   if (/^audio\//.test(rel)) return false;
   if (/^hero\/.*\.(jpe?g|webp)$/.test(rel)) return false; // every browser that can run the game decodes AVIF
