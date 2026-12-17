@@ -133,7 +133,7 @@ flowchart LR
 グリッドが表現しきれない細かい波は**ジオメトリから消して、その分の「傾きのばらつき」をラフネスとしてシェーディングに渡す**ので、遠景でもギラつかずに自然なきらめきになります。他にも:
 
 - 正確なフレネル（IOR 1.333）と GGX の太陽グリント
-- **斜めニアプレーン（Lengyel 法）**でクリップした平面反射で、艦の映り込みを描画
+- **斜めニアプレーン（Lengyel 法）でクリップした平面反射**で、艦の映り込みを描画
 - 波のヤコビアンから白波を生成、海岸線の泡や浅瀬の色も表現
 - 断面（カッタウェイ）の内側から見上げた水面は全反射で描画
 
@@ -218,9 +218,20 @@ ultra は MSAA 4x に加え、devicePixelRatio が1.5未満の画面では内部
 - 検索・AI検索向けに、言語別の OGP、JSON-LD（`WebSite` / `FAQPage` / `HowTo` など）、そして LLM 向けの [`llms.txt`](https://github30.github.io/opus55-bnw/llms.txt) / `llms-full.txt` をビルド時に自動生成
 - Service Worker はバージョン付きのプリキャッシュで、2回目以降は**オフラインでも起動**します
 
-## 9. Lighthouse
+## 9. Lighthouse 全項目100（ランディングページ）
 
-<!-- LIGHTHOUSE_RESULT -->
+ゲームの入口になるランディングページ（5言語）を、モバイル / デスクトップの両方で計測しました（Lighthouse 13、GitHub Pages と同じ配信条件のローカルサーバーで計測）。
+
+| ページ | Performance | Accessibility | Best Practices | SEO |
+|:--|:-:|:-:|:-:|:-:|
+| 日本語 / English / 简体中文 / 한국어 / Tiếng Việt（モバイル） | 100 | 100 | 100 | 100 |
+| 同上（デスクトップ） | 100 | 100 | 100 | 100 |
+
+モバイルの LCP は 0.8 秒、CLS は 0。three.js を含むゲーム本体（約1.5MB）は「プレイ」を押すまで読み込まないので、ランディングページの JS は gzip で約10KBです。
+
+:::note info
+正直に書くと、1回目の計測では韓国語とベトナム語のモバイルだけ Total Blocking Time のブレで Performance 99 でした。再計測（3回）ではすべて100です。WebGL のゲーム画面そのものは Lighthouse の計測対象外です。
+:::
 
 ## 10. ランキング：Cloudflare Workers + D1
 
