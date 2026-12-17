@@ -607,7 +607,7 @@ class MenusImpl implements Menus {
     this.settingsForm = createSettingsForm({
       t: this.t,
       settings: this.opts.settings,
-      fields: ['quality', 'masterVolume', 'musicVolume', 'sfxVolume', 'muted', 'theme', 'lang', 'autoFullscreen', 'healthBars', 'cameraShake', 'showFps', 'resetProgress'],
+      fields: ['quality', 'masterVolume', 'musicVolume', 'sfxVolume', 'muted', 'theme', 'lang', 'autoFullscreen', 'healthBars', 'cameraShake', 'showFps', 'diagnostics', 'resetProgress'],
       sections: true,
       onLanguage: (lang) => this.opts.onLanguage(lang),
       progress: this.opts.progress,

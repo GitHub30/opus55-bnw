@@ -330,6 +330,9 @@ export default {
   'settings.hb.never': 'Không hiện',
   'settings.cameraShake': 'Rung camera',
   'settings.showFps': 'Hiện FPS',
+  'settings.diagnostics': 'Gửi dữ liệu chẩn đoán',
+  'settings.diagnosticsHelp':
+    'Gửi ẩn danh nội dung lỗi và thông tin thiết bị, trình duyệt (như User-Agent) để tìm nguyên nhân sự cố. Không lưu địa chỉ IP.',
   'settings.resetProgress': 'Đặt lại tiến trình chiến dịch',
   'settings.resetConfirm': 'Xóa tất cả sao và kỷ lục? Không thể hoàn tác.',
   'settings.resetYes': 'Xóa tiến trình',

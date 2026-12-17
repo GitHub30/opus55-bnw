@@ -56,6 +56,8 @@ export interface Settings {
   healthBars: 'always' | 'damaged' | 'never';
   cameraShake: boolean;
   showFps: boolean;
+  /** Send anonymous error / crash / device diagnostics (src/app/telemetry.ts). */
+  diagnostics: boolean;
   /** Last chosen game speed. */
   speed: 1 | 2 | 3;
 }

@@ -5,11 +5,18 @@
  *   GET  /v1/board/:board?cid=<uuid>&limit=20      leaderboard (best score per player)
  *   POST /v1/score   {cid,key,name,board,result,score,stars,time,lang,v}
  *   POST /v1/name    {cid,key,name}
+ *   POST /v1/t       {s,app,page,lang,ua,uach,device,events:[{kind,seq,ts,message,stack,src,extra}]}
+ *                    diagnostics batch (src/app/telemetry.ts) → 204; Content-Type text/plain or JSON
  *
  * Boards: c1…c12 (campaign stages), s0…s4 (skirmish difficulties).
  * A player is a random client id (public inside the game only, never returned) plus a secret key whose
  * SHA-256 is stored on first use; later writes must present the same key, so nobody can post under
  * (or rename) someone else's entry. No IP addresses are stored, only a salted daily hash for rate limits.
+ *
+ * Diagnostics (table `telemetry`): errors, crashes, device / browser / GPU details and frame-rate samples,
+ * keyed by a random per-page-load session id (unrelated to the ranking client id). Write-only: there is no
+ * read endpoint (query with ranking/telemetry.sh). Every field is validated and clipped here; rows older
+ * than 90 days are deleted by the daily cron trigger (scheduled handler, set up by deploy.sh).
  */
 
 const ORIGINS = [/^https:\/\/github30\.github\.io$/, /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/];
@@ -19,8 +26,32 @@ const KEY_RE = /^[0-9a-f]{64}$/;
 const MAX_BODY = 2048;
 const PEPPER = 'steelwake-ranking-v1';
 
+// diagnostics
+const TM_MAX_BODY = 65536;
+const TM_MAX_EVENTS = 25;
+const TM_PER_IP_HOUR = 600;
+const TM_PER_SESSION = 80;
+const TM_RETENTION_MS = 90 * 86400e3;
+const TM_KINDS = new Set([
+  'session_start',
+  'error',
+  'unhandledrejection',
+  'resource',
+  'chunk_load',
+  'boot_fail',
+  'webgl_lost',
+  'gpu_lost',
+  'gpu_error',
+  'sw_error',
+  'perf',
+  'unclean_exit',
+  'warn',
+]);
+const TM_SESSION_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const TM_LANG_RE = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}$/;
+
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const origin = req.headers.get('Origin') || '';
     const cors = corsHeaders(origin);
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
@@ -28,6 +59,7 @@ export default {
       const url = new URL(req.url);
       const path = url.pathname.replace(/\/+$/, '');
       if (req.method === 'GET' && path === '/v1/health') return json({ ok: true }, 200, cors);
+      if (path === '/v1/t') return await telemetry(req, env, ctx, origin, cors);
       const m = path.match(/^\/v1\/board\/([a-z0-9]+)$/);
       if (req.method === 'GET' && m) {
         const board = m[1];
@@ -46,7 +78,7 @@ export default {
         if (!UUID_RE.test(cid) || !KEY_RE.test(key)) return json({ error: 'bad_identity' }, 400, cors);
         const name = cleanName(body.name);
         if (!name) return json({ error: 'bad_name' }, 400, cors);
-        const ipHash = await sha256(PEPPER + ':' + (req.headers.get('CF-Connecting-IP') || '') + ':' + new Date().toISOString().slice(0, 10));
+        const ipHash = await dailyIpHash(req);
         const now = Date.now();
         // identity: claim on first use, verify afterwards
         const keyHash = await sha256(PEPPER + ':' + key);
@@ -100,7 +132,191 @@ export default {
       return json({ error: 'server', detail: String((e && e.message) || e).slice(0, 200) }, 500, cors);
     }
   },
+
+  /** Daily cron (deploy.sh): diagnostics are kept for 90 days. */
+  async scheduled(_event, env, ctx) {
+    ctx.waitUntil(env.DB.prepare('DELETE FROM telemetry WHERE ts < ?').bind(Date.now() - TM_RETENTION_MS).run());
+  },
 };
+
+// ───────────────────────────────────────────────────────────── diagnostics
+
+/**
+ * POST /v1/t — answers 204 at once and stores the batch afterwards (ctx.waitUntil). Requests must come from
+ * the game's own origin (a missing Origin is refused too). Unknown kinds and fields are dropped; events over
+ * the rate limits (per daily IP hash per hour, per session in total) are dropped silently.
+ */
+async function telemetry(req, env, ctx, origin, cors) {
+  if (req.method !== 'POST') return json({ error: 'method' }, 405, { ...cors, Allow: 'POST, OPTIONS' });
+  if (!origin || !ORIGINS.some((r) => r.test(origin))) return json({ error: 'origin' }, 403, cors);
+  const type = (req.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+  if (type && type !== 'text/plain' && type !== 'application/json') return json({ error: 'content_type' }, 415, cors);
+  const text = await readLimited(req, TM_MAX_BODY);
+  if (text === null) return json({ error: 'too_large' }, 413, cors);
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return json({ error: 'bad_json' }, 400, cors);
+  }
+  const now = Date.now();
+  const batch = tmBatch(body, req, now);
+  if (!batch) return json({ error: 'bad_batch' }, 400, cors);
+  if (batch.events.length) {
+    ctx.waitUntil(
+      tmStore(env.DB, batch, await dailyIpHash(req), now).catch((e) => console.error('telemetry insert', String((e && e.message) || e))),
+    );
+  }
+  return new Response(null, { status: 204, headers: { ...cors, 'Cache-Control': 'no-store' } });
+}
+
+function tmBatch(b, req, now) {
+  if (!b || typeof b !== 'object' || Array.isArray(b)) return null;
+  const session = typeof b.s === 'string' ? b.s : '';
+  if (!TM_SESSION_RE.test(session) || !Array.isArray(b.events) || b.events.length > TM_MAX_EVENTS) return null;
+  const events = [];
+  for (const e of b.events) {
+    const ev = tmEvent(e, now);
+    if (ev) events.push(ev);
+  }
+  const page = typeof b.page === 'string' && b.page.startsWith('/') ? clip(b.page.split(/[?#]/)[0], 200) : null;
+  const lang = typeof b.lang === 'string' && TM_LANG_RE.test(b.lang) ? b.lang.slice(0, 16) : null;
+  const app = typeof b.app === 'string' ? clip(b.app.replace(/[^\w.+-]/g, ''), 40) : null;
+  const country = req.cf && typeof req.cf.country === 'string' && /^[A-Z0-9]{2}$/.test(req.cf.country) ? req.cf.country : null;
+  return {
+    session,
+    events,
+    app: app || null,
+    page,
+    lang,
+    // the request header is what the browser really sent; the body copy only fills in when it is missing
+    ua: clip(req.headers.get('User-Agent') || (typeof b.ua === 'string' ? b.ua : ''), 512) || null,
+    uach: jsonBlob(b.uach) ?? jsonBlob(lowEntropyHints(req)),
+    device: jsonBlob(b.device),
+    country,
+  };
+}
+
+function tmEvent(e, now) {
+  if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
+  if (typeof e.kind !== 'string' || !TM_KINDS.has(e.kind)) return null;
+  const ts = Number(e.ts);
+  return {
+    kind: e.kind,
+    seq: clampInt(e.seq, 0, 1e6, null),
+    client_ts: Number.isFinite(ts) && ts > now - 400 * 86400e3 && ts < now + 86400e3 ? Math.round(ts) : null,
+    message: clip(e.message, 600),
+    stack: clip(e.stack, 4000),
+    src: clip(e.src, 300),
+    extra: jsonBlob(e.extra),
+  };
+}
+
+async function tmStore(db, b, ipHash, now) {
+  const [ip, ses] = await db.batch([
+    db.prepare('SELECT COUNT(*) AS n FROM telemetry WHERE ip_hash = ? AND ts > ?').bind(ipHash, now - 3600e3),
+    db.prepare('SELECT COUNT(*) AS n FROM telemetry WHERE session = ?').bind(b.session),
+  ]);
+  const room = Math.min(TM_PER_IP_HOUR - (ip.results[0]?.n || 0), TM_PER_SESSION - (ses.results[0]?.n || 0));
+  if (room <= 0) return;
+  const ins = db.prepare(
+    `INSERT INTO telemetry (ts, client_ts, session, seq, kind, message, stack, src, app_version, page, lang, ua, uach, device, extra, country, ip_hash)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  await db.batch(
+    b.events
+      .slice(0, room)
+      .map((e) =>
+        ins.bind(now, e.client_ts, b.session, e.seq, e.kind, e.message, e.stack, e.src, b.app, b.page, b.lang, b.ua, b.uach, b.device, e.extra, b.country, ipHash),
+      ),
+  );
+}
+
+/** Chromium's low-entropy client hints (sent on every request) — used when the page sent no uach. */
+function lowEntropyHints(req) {
+  const brands = req.headers.get('Sec-CH-UA');
+  if (!brands) return null;
+  return { brands, mobile: req.headers.get('Sec-CH-UA-Mobile') === '?1', platform: (req.headers.get('Sec-CH-UA-Platform') || '').replace(/"/g, '') };
+}
+
+/** Plain-text field: string only, NUL-free, clipped without splitting a surrogate pair. */
+function clip(v, max) {
+  if (typeof v !== 'string') return null;
+  let s = v.replace(/\u0000/g, '');
+  if (s.length > max) {
+    s = s.slice(0, max);
+    if (/[\ud800-\udbff]$/.test(s)) s = s.slice(0, -1);
+  }
+  return s.length ? s : null;
+}
+
+/** Re-serialize a client JSON object: bounded depth / keys / array and string lengths, finite numbers only. */
+function cleanJson(v, depth) {
+  if (v === null) return null;
+  if (typeof v === 'string') return clip(v, 300) ?? '';
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'boolean') return v;
+  if (typeof v !== 'object' || depth >= 4) return undefined;
+  if (Array.isArray(v)) return v.slice(0, 24).map((x) => cleanJson(x, depth + 1) ?? null);
+  const out = {};
+  let n = 0;
+  for (const k of Object.keys(v)) {
+    if (n >= 48) break;
+    const key = k.replace(/[^\w.$-]/g, '_').slice(0, 40);
+    if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    const c = cleanJson(v[k], depth + 1);
+    if (c === undefined) continue;
+    out[key] = c;
+    n++;
+  }
+  return out;
+}
+
+/** A JSON object column (≤ 4 KB), or null. Oversized blobs keep their first part as a string. */
+function jsonBlob(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const s = JSON.stringify(cleanJson(v, 0));
+  if (s.length <= 4096) return s;
+  let cut = 3800;
+  let out;
+  do {
+    out = JSON.stringify({ _truncated: true, _json: s.slice(0, cut) });
+    cut = Math.floor(cut * 0.7);
+  } while (out.length > 4096);
+  return out;
+}
+
+/** Request body as text, or null when it is larger than `max` bytes (checked while streaming). */
+async function readLimited(req, max) {
+  const len = Number(req.headers.get('Content-Length') || 0);
+  if (len > max) return null;
+  if (!req.body) return '';
+  const reader = req.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let o = 0;
+  for (const c of chunks) {
+    all.set(c, o);
+    o += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
+/** Salted, daily-rotating hash of the client IP (rate limits only; the address itself is never stored). */
+function dailyIpHash(req) {
+  return sha256(PEPPER + ':' + (req.headers.get('CF-Connecting-IP') || '') + ':' + new Date().toISOString().slice(0, 10));
+}
 
 async function boardView(db, board, cid, limit) {
   const best = `WITH best AS (

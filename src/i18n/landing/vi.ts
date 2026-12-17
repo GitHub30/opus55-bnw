@@ -196,13 +196,13 @@ export default {
     'Trên Chrome hoặc Edge, dùng nút Cài đặt trên trang này hoặc trên thanh địa chỉ. Trên iPhone hoặc iPad, mở menu Chia sẻ trong Safari và chọn “Thêm vào MH chính”. Ứng dụng sau khi cài sẽ mở toàn màn hình theo chiều ngang.',
   'faq.q.save': 'Tiến trình của tôi được lưu ở đâu?',
   'faq.a.save':
-    'Tiến trình màn chơi và cài đặt chỉ được lưu trong trình duyệt trên thiết bị này; xóa dữ liệu trang web sẽ đặt lại chúng. Thứ duy nhất được gửi lên máy chủ là kết quả của mỗi trận đấu, dành cho bảng xếp hạng trực tuyến.',
+    'Tiến trình màn chơi và cài đặt chỉ được lưu trong trình duyệt trên thiết bị này; xóa dữ liệu trang web sẽ đặt lại chúng. Chỉ có hai thứ được gửi lên máy chủ: kết quả của mỗi trận đấu, dành cho bảng xếp hạng trực tuyến, và dữ liệu chẩn đoán ẩn danh như lỗi và sự cố (có thể tắt trong Cài đặt).',
   'faq.q.ranking': 'Có bảng xếp hạng trực tuyến không?',
   'faq.a.ranking':
     'Có. Mỗi trận đấu kết thúc, dù thắng hay thua, đều được tự động ghi vào bảng xếp hạng toàn cầu của màn chiến dịch hoặc mức độ khó Giao tranh tương ứng, dưới tên chỉ huy do bạn chọn. Kết quả các trận chơi ngoại tuyến sẽ được gửi khi bạn trực tuyến trở lại.',
   'faq.q.privacy': 'STEELWAKE có dùng cookie hay theo dõi không?',
   'faq.a.privacy':
-    'Không. Không có cookie, không có công cụ phân tích và không có tập lệnh bên thứ ba. Bảng xếp hạng trực tuyến chỉ lưu tên chỉ huy bạn chọn, một mã người chơi ngẫu nhiên và kết quả, điểm, số sao, thời gian, ngôn ngữ của mỗi trận — không cần tài khoản và không lưu địa chỉ IP (chỉ một mã băm một chiều theo ngày để chống lạm dụng).',
+    'Không có cookie, không quảng cáo và không có tập lệnh bên thứ ba. Để tìm và sửa lỗi trên những thiết bị chúng tôi không thể tự thử, trò chơi gửi dữ liệu chẩn đoán ẩn danh đến máy chủ riêng của trò chơi (một Cloudflare Worker): lỗi và sự cố, tốc độ khung hình, cùng thông tin trình duyệt và thiết bị như User-Agent, màn hình và GPU. Dữ liệu chỉ kèm một mã ngẫu nhiên thay đổi sau mỗi lần truy cập, không lưu địa chỉ IP (chỉ một mã băm một chiều theo ngày để chống lạm dụng), bị xóa sau 90 ngày và có thể tắt trong Cài đặt → Dữ liệu → Gửi dữ liệu chẩn đoán. Bảng xếp hạng trực tuyến chỉ lưu tên chỉ huy bạn chọn, một mã người chơi ngẫu nhiên và kết quả, điểm, số sao, thời gian, ngôn ngữ của mỗi trận — không cần tài khoản và không lưu địa chỉ IP.',
 
   'cta.title': 'Eo biển đang chờ bạn.',
   'cta.text': 'Miễn phí, chơi ngay và được thiết kế cho mọi màn hình. Mở STEELWAKE và nắm quyền chỉ huy Hạm đội Azure.',

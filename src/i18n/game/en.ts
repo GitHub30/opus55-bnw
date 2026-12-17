@@ -330,6 +330,9 @@ export default {
   'settings.hb.never': 'Never',
   'settings.cameraShake': 'Camera shake',
   'settings.showFps': 'Show FPS',
+  'settings.diagnostics': 'Send diagnostics',
+  'settings.diagnosticsHelp':
+    'Sends error details and device / browser information (such as the User-Agent) anonymously, to help find the cause of bugs. IP addresses are not stored.',
   'settings.resetProgress': 'Reset campaign progress',
   'settings.resetConfirm': 'Erase all stars and records? This cannot be undone.',
   'settings.resetYes': 'Erase progress',

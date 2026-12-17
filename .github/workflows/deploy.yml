@@ -31,6 +31,8 @@ jobs:
         env:
           BASE_PATH: /opus55-bnw/
           SITE_URL: https://github30.github.io/opus55-bnw/
+          # diagnostics (src/app/telemetry.ts) report the deployed commit with the app version
+          VITE_BUILD_ID: ${{ github.sha }}
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

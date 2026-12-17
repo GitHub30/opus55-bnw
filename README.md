@@ -19,6 +19,7 @@ STEELWAKE は、2 つの沿岸要塞が海峡をはさんで向き合うレー�
 - **ライト/ダークテーマ**、OGP、構造化データ（JSON-LD）、sitemap、hreflang、`llms.txt` / `llms-full.txt`。
 - **オンラインランキング**: 戦闘が終わるたびに勝敗とスコアを自動登録し、ステージ／難易度ごとの順位を表示（Cloudflare Workers + D1、`ranking/`）。保存するのは指揮官名・ランダムなプレイヤー ID・戦績のみで、アカウントや IP アドレスは保存しません（レート制限用に日ごとのソルト付きハッシュのみ）。
 - **品質の自動調整**: 端末性能に合わせて Low/Medium/High/Ultra を選び、動的解像度でフレームレートを保ちます。
+- **診断データ（不具合調査用）**: エラー、未処理の Promise 拒否、リソースの読み込み失敗、ゲームの起動失敗、WebGL/WebGPU のコンテキスト・デバイス喪失、クラッシュ（表示中のページが終了したことを次回訪問時に検出）、フレームレートと、User-Agent・UA Client Hints・画面・GPU（WebGPU アダプタ / WebGL レンダラー）などの端末情報を、ランキングと同じ Cloudflare Worker（`POST /v1/t` → D1 の `telemetry` テーブル）へ送信します（`src/app/telemetry.ts`）。ID はページを開くたびに変わるランダムな値で、Cookie は使わず、IP アドレスは保存しません（レート制限用に日ごとのソルト付きハッシュのみ）。90 日後に自動削除。設定 →「診断データを送信」でオフにできます。ランディングページは何か起きたときだけ送信モジュールを読み込むので、通常の表示では通信しません。localhost / 127.0.0.1 からは `localStorage['sw.tm.local'] = '1'` のときだけ送信します。
 
 ## 開発
 
@@ -63,9 +64,20 @@ src/game/      決定論的シミュレーションと AI（描画に依存し�
 src/render/    エンジン、海洋・空・海中、艦艇/潜水艦/航空機モデル、要塞、エフェクト
 src/ui/        HUD とメニュー
 src/audio/     Web Audio による効果音・環境音・音楽の手続き生成、勝敗時の楽曲再生
-ranking/       ランキング API（Cloudflare Worker + D1、deploy.sh）
+ranking/       ランキング + 診断データ API（Cloudflare Worker + D1、deploy.sh、telemetry.sh）
 scripts/       ビルド後処理、アセット生成、検証
 docs/DESIGN.md 設計ドキュメント
+```
+
+## 診断データの見方
+
+`ranking/telemetry.sh` が D1 に読み取り専用の SQL を投げます（認証は `deploy.sh` と同じ環境変数 `CLOUDFLARE_API_TOKEN`、または `CLOUDFLARE_API_KEY` + `CLOUDFLARE_EMAIL`）。
+
+```sh
+bash ranking/telemetry.sh summary 24        # 直近 24 時間: 種類別件数、エラー上位 20（件数・初回/最終・多いブラウザ）、クラッシュ、WebGPU 対応率、GPU、FPS
+bash ranking/telemetry.sh recent 50         # 新しい順に 50 件
+bash ranking/telemetry.sh session <id>      # 1 回のページ表示の全イベントと端末情報・スタック
+bash ranking/telemetry.sh sql "SELECT kind, COUNT(*) FROM telemetry GROUP BY kind"   # SELECT / WITH のみ
 ```
 
 ## Third-party

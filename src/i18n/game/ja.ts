@@ -329,6 +329,9 @@ export default {
   'settings.hb.never': '表示しない',
   'settings.cameraShake': 'カメラの揺れ',
   'settings.showFps': 'FPSを表示',
+  'settings.diagnostics': '診断データを送信',
+  'settings.diagnosticsHelp':
+    '不具合の原因調査のため、エラー内容と端末・ブラウザの情報（User-Agent など）を匿名で送信します。IPアドレスは保存しません。',
   'settings.resetProgress': 'キャンペーンの進行をリセット',
   'settings.resetConfirm': '獲得した星と記録をすべて消去しますか？ この操作は取り消せません。',
   'settings.resetYes': '消去する',

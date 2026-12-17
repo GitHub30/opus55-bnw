@@ -206,13 +206,13 @@ export default {
     'In Chrome or Edge, use the Install button on this page or in the address bar. On iPhone or iPad, open the Share menu in Safari and choose Add to Home Screen. The installed app opens full-screen in landscape.',
   'faq.q.save': 'Where is my progress saved?',
   'faq.a.save':
-    'Stage progress and settings are stored only in your browser on this device; clearing the site data resets them. The only thing sent to a server is each finished battle’s result, for the online ranking.',
+    'Stage progress and settings are stored only in your browser on this device; clearing the site data resets them. Only two things are sent to a server: each finished battle’s result, for the online ranking, and anonymous diagnostics such as errors and crashes (you can turn them off in Settings).',
   'faq.q.ranking': 'Is there an online ranking?',
   'faq.a.ranking':
     'Yes. Every finished battle, win or lose, is registered automatically on a world ranking for its campaign stage or skirmish difficulty, under a commander name you choose. Results of battles played offline are sent the next time you are online.',
   'faq.q.privacy': 'Does STEELWAKE use cookies or tracking?',
   'faq.a.privacy':
-    'No. There are no cookies, no analytics and no third-party scripts. The online ranking stores only the commander name you choose, a random player ID and each battle’s result, score, stars, time and language — no account and no IP addresses (only a one-way daily hash to stop abuse).',
+    'No cookies, no ads and no third-party scripts. To find and fix bugs on devices we cannot test ourselves, the game sends anonymous diagnostics to its own server (a Cloudflare Worker): errors and crashes, frame rate, and browser and device details such as the User-Agent, screen and GPU. They carry only a random ID that changes on every visit, no IP address is stored (only a one-way daily hash to stop abuse), they are deleted after 90 days, and you can turn them off in Settings → Data → Send diagnostics. The online ranking stores only the commander name you choose, a random player ID and each battle’s result, score, stars, time and language — no account and no IP addresses.',
 
   // ── call to action
   'cta.title': 'The strait is waiting.',

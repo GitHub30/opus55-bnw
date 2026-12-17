@@ -23,6 +23,7 @@ export type SettingsField =
   | 'healthBars'
   | 'cameraShake'
   | 'showFps'
+  | 'diagnostics'
   | 'resetProgress';
 
 export interface SettingsFormOptions {
@@ -52,6 +53,8 @@ interface Spec {
   key: keyof Settings | 'resetProgress';
   kind: 'segment' | 'range' | 'switch' | 'lang' | 'action';
   label: string;
+  /** Explanation under the control (switches), linked with aria-describedby. */
+  help?: string;
   choices?: Choice[];
   section: 'graphics' | 'audio' | 'display' | 'gameplay' | 'data';
   icon?: IconName;
@@ -87,6 +90,7 @@ const SPECS: Record<SettingsField, Spec> = {
   },
   cameraShake: { key: 'cameraShake', kind: 'switch', label: 'settings.cameraShake', section: 'gameplay' },
   showFps: { key: 'showFps', kind: 'switch', label: 'settings.showFps', section: 'gameplay' },
+  diagnostics: { key: 'diagnostics', kind: 'switch', label: 'settings.diagnostics', help: 'settings.diagnosticsHelp', section: 'data' },
   resetProgress: { key: 'resetProgress', kind: 'action', label: 'settings.resetProgress', section: 'data', icon: 'trash' },
 };
 
@@ -192,6 +196,12 @@ export function createSettingsForm(opts: SettingsFormOptions): SettingsForm {
       const track = el('span', 'sws-switch-track', { 'aria-hidden': 'true' }, '<span class="sws-switch-thumb"></span>');
       lab.append(text, input, track);
       row.append(lab);
+      if (spec.help) {
+        const help = el('p', 'sws-help', { id: nextId('sws-help') });
+        input.setAttribute('aria-describedby', help.id);
+        row.append(help);
+        relabelers.push(() => (help.textContent = t(spec.help!)));
+      }
       input.addEventListener('change', () => settings.set({ [spec.key]: input.checked } as Partial<Settings>));
       relabelers.push(() => (text.textContent = t(spec.label)));
       syncers.push(() => {

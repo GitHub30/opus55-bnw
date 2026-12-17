@@ -14,6 +14,7 @@
 import { GameApp } from './game';
 import { BackGuard } from './backGuard';
 import { exitGameMode } from './platform';
+import { telemetry } from './telemetry';
 import { bootText } from '../i18n/boot';
 
 export interface BootOptions {
@@ -29,6 +30,7 @@ const back = new BackGuard();
 
 export async function bootGame(opts: BootOptions): Promise<void> {
   current?.dispose();
+  telemetry.sessionStart();
   // The landing page marks <html aria-busy> while this chunk downloads; from here on the game root has its
   // own progress dialog (and aria-* attributes are not allowed on <html> anyway).
   document.documentElement.removeAttribute('aria-busy');
@@ -37,6 +39,7 @@ export async function bootGame(opts: BootOptions): Promise<void> {
   const exit = (): void => {
     if (exited) return;
     exited = true;
+    telemetry.sessionEnd();
     if (current === app) current = null;
     back.disarm();
     opts.onExit();
@@ -50,6 +53,7 @@ export async function bootGame(opts: BootOptions): Promise<void> {
   } catch (err) {
     console.error(err);
     if (exited) return;
+    telemetry.error(err, { phase: 'init' }, 'boot_fail');
     app.dispose();
     const leave = (): void => {
       void exitGameMode();

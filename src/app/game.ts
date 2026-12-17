@@ -38,6 +38,7 @@ import { CameraRig } from './camera';
 import { InputController } from './input';
 import { WorldView } from './world';
 import { autoQuality } from './quality';
+import { telemetry } from './telemetry';
 import './game.css';
 
 type State = 'loading' | 'menu' | 'playing' | 'result';
@@ -872,6 +873,7 @@ export class GameApp {
       const s = this.engine.stats();
       this.fpsEl.textContent = `${this.engine.fps.toFixed(0)} fps · ${s.calls} draws · ${(s.triangles / 1e6).toFixed(2)}M tris · ${s.pixelRatio.toFixed(2)}x`;
     }
+    telemetry.frame(this.engine, this.state === 'playing' && !this.paused, this.stage?.id);
 
     // result screen after the collapse sequence
     if (sim && this.state === 'playing' && sim.result !== 'playing') {
@@ -1035,6 +1037,7 @@ export class GameApp {
   /** GPU reset / reclaimed memory: freeze everything (the sim only steps inside the frame loop). */
   private onContextLost(): void {
     if (this.disposed) return;
+    telemetry.report('webgl_lost', 'WebGL context lost', { state: this.state, ready: this.ready });
     this.gpuGen++; // aborts a rebuild in flight
     this.gpuLost = true;
     this.rebuildPending = false;

@@ -329,6 +329,9 @@ export default {
   'settings.hb.never': '표시 안 함',
   'settings.cameraShake': '카메라 흔들림',
   'settings.showFps': 'FPS 표시',
+  'settings.diagnostics': '진단 데이터 전송',
+  'settings.diagnosticsHelp':
+    '문제의 원인을 조사하기 위해 오류 내용과 기기·브라우저 정보(User-Agent 등)를 익명으로 전송합니다. IP 주소는 저장하지 않습니다.',
   'settings.resetProgress': '캠페인 진행 초기화',
   'settings.resetConfirm': '모든 별과 기록을 지울까요? 되돌릴 수 없습니다.',
   'settings.resetYes': '진행 삭제',

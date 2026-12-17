@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Deploys the ranking Worker + D1 database with the Cloudflare REST API.
+# Deploys the ranking + diagnostics Worker, its D1 database (schema.sql) and its daily cron trigger
+# (deletes diagnostics older than 90 days) with the Cloudflare REST API. Safe to re-run.
 # Credentials come from the environment only (never commit them):
 #   CLOUDFLARE_API_TOKEN (preferred: a token with Workers Scripts:Edit + D1:Edit)
 #   or CLOUDFLARE_API_KEY + CLOUDFLARE_EMAIL (global key)
@@ -30,6 +31,8 @@ META=$(python3 -c "import json; print(json.dumps({'main_module':'worker.js','com
 cf -X PUT "$API/accounts/$ACC/workers/scripts/$NAME" \
   -F "metadata=$META;type=application/json" \
   -F "worker.js=@worker.js;type=application/javascript+module" | jqpy "print('upload:', d['success'])"
+cf -X PUT "$API/accounts/$ACC/workers/scripts/$NAME/schedules" -H 'Content-Type: application/json' \
+  --data '[{"cron":"23 3 * * *"}]' | jqpy "print('cron:', d['success'], [s['cron'] for s in d['result']['schedules']])"
 cf -X POST "$API/accounts/$ACC/workers/scripts/$NAME/subdomain" -H 'Content-Type: application/json' \
   --data '{"enabled":true,"previews_enabled":false}' | jqpy "print('workers.dev:', d['success'])"
 SUB=$(cf "$API/accounts/$ACC/workers/subdomain" | jqpy "print(d['result']['subdomain'])")

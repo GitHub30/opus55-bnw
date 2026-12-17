@@ -101,6 +101,7 @@ const VALIDATE: Validators = {
   healthBars: oneOf('always', 'damaged', 'never'),
   cameraShake: bool,
   showFps: bool,
+  diagnostics: bool,
   speed: oneOf<1 | 2 | 3>(1, 2, 3),
 };
 const KEYS = Object.keys(VALIDATE) as (keyof Settings)[];
@@ -118,6 +119,7 @@ function defaults(): Settings {
     healthBars: 'damaged',
     cameraShake: true,
     showFps: false,
+    diagnostics: true,
     speed: 1,
   };
 }

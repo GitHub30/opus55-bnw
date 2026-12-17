@@ -329,6 +329,9 @@ export default {
   'settings.hb.never': '不显示',
   'settings.cameraShake': '镜头震动',
   'settings.showFps': '显示帧率',
+  'settings.diagnostics': '发送诊断数据',
+  'settings.diagnosticsHelp':
+    '为排查问题原因，匿名发送错误内容以及设备和浏览器信息（如 User-Agent）。不保存 IP 地址。',
   'settings.resetProgress': '重置战役进度',
   'settings.resetConfirm': '要清除所有星级和记录吗？此操作无法撤销。',
   'settings.resetYes': '清除进度',

@@ -161,7 +161,9 @@ function findGameChunks(entryRel: string): string[] {
     list = [...seen].map((f) => `assets/${f}`).concat(readdirSync(assets).filter((f) => f.endsWith('.css')).map((f) => `assets/${f}`));
   }
   if (!list.includes(`assets/${game}`)) list.unshift(`assets/${game}`);
-  return [...new Set(list)].filter((f) => f !== entryRel && existsSync(join(DIST, f)));
+  // The diagnostics chunk (src/app/telemetry.ts) is a dependency of the game, but the landing page loads it
+  // only when something goes wrong: keep it out of the idle prefetch so a normal visit fetches nothing new.
+  return [...new Set(list)].filter((f) => f !== entryRel && !/\/telemetry-[\w-]+\.js$/.test(f) && existsSync(join(DIST, f)));
 }
 
 // ───────────────────────────────────────────────────────────── page localization
@@ -543,6 +545,8 @@ const FLAGS_FACT =
   "Their bases fly real national flags: the player's Azure Fleet base on the left flies the flag of Taiwan (Republic of China), and the enemy Ember Armada base on the right flies the flag of the People's Republic of China.";
 const RANKING_PRIVACY =
   'The online ranking stores only the commander name the player chooses, a random player ID and each finished battle\'s result, score, stars, time and language. There is no account, and no IP addresses are stored (only a one-way daily hash used to limit abuse).';
+const DIAGNOSTICS_PRIVACY =
+  "To fix bugs, the game sends anonymous diagnostics (errors, crashes, frame rate, the browser's User-Agent, device, screen and GPU details) to its own Cloudflare Worker, with a random ID that changes on every visit; IP addresses are not stored (only a one-way daily hash used to limit abuse), records are deleted after 90 days, and players can turn this off in Settings (Send diagnostics).";
 
 function llmsTxt(facts: GameFacts): string {
   const d = (k: string) => tr('en', k);
@@ -557,7 +561,7 @@ STEELWAKE is an original game: its name, the fictional factions (${FACTIONS[0].n
 - Genre: real-time naval lane strategy / siege, single player; ${STAGES.length} campaign stages plus skirmish.
 - Online ranking: every finished battle (victory or defeat) is registered automatically on a world ranking for its campaign stage or skirmish difficulty, under a commander name the player picks.
 - Languages: English, Japanese, Simplified Chinese, Korean, Vietnamese (follows the browser language).
-- Privacy: no cookies, no analytics, no third-party scripts; progress and settings are stored only in the browser. ${RANKING_PRIVACY}
+- Privacy: no cookies, no ads, no third-party scripts; progress and settings are stored only in the browser. ${DIAGNOSTICS_PRIVACY} ${RANKING_PRIVACY}
 
 ## Play
 

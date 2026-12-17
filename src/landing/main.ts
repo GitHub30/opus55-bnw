@@ -1,7 +1,8 @@
 /**
  * Landing page script (initial JS budget < 15 KB gzip). Progressive enhancement of the static,
  * pre-localized page: theme toggle, language menu, install button, Play → lazy game boot,
- * ?play=1 one-tap start prompt, idle prefetch of the game chunk, service worker + update toast.
+ * ?play=1 one-tap start prompt, idle prefetch of the game chunk, service worker + update toast,
+ * lazy diagnostics (errors / crashes, see src/app/telemetry.ts).
  */
 import { LANGS, type Lang } from '../app/contracts';
 import { enterGameMode, exitGameMode, isStandalone } from '../app/platform';
@@ -34,6 +35,58 @@ type InstallPromptEvent = Event & {
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector<T>(sel);
 const html = document.documentElement;
+
+// ───────────────────────────────────────────────────────────── diagnostics (lazy)
+
+/*
+ * Nothing is loaded or sent on a normal visit: the reporter (src/app/telemetry.ts) is imported only when an
+ * error happens here (buffered until it is loaded), when an earlier game session left a crash record, or
+ * when the game boots (the game chunk includes it). Settings → Send diagnostics off: never loaded from here.
+ */
+type Telemetry = (typeof import('../app/telemetry'))['telemetry'];
+const TM_LIVE = 'sw.tm.live';
+const tmEarly: Event[] = [];
+let tmLoad: Promise<Telemetry> | null = null;
+const diagnostics = (): boolean => settings.get().diagnostics;
+
+function loadTelemetry(): Promise<Telemetry> {
+  return (tmLoad ??= import('../app/telemetry').then(({ telemetry }) => {
+    removeEventListener('error', onEarlyError, true);
+    removeEventListener('unhandledrejection', onEarlyError);
+    telemetry.install(); // takes over error capture
+    for (const e of tmEarly.splice(0)) telemetry.handleEvent(e);
+    return telemetry;
+  }));
+}
+
+function onEarlyError(e: Event): void {
+  if (!diagnostics() || tmEarly.length >= 10) return;
+  tmEarly.push(e);
+  loadTelemetry().catch(() => {});
+}
+addEventListener('error', onEarlyError, true); // capture phase: failed resource loads too
+addEventListener('unhandledrejection', onEarlyError);
+
+function reportFailure(kind: 'chunk_load' | 'boot_fail' | 'sw_error', err: unknown): void {
+  if (!diagnostics()) return;
+  loadTelemetry().then(
+    (tm) => tm.error(err, undefined, kind),
+    // the reporter chunk cannot load either (offline, or an old page after a deploy): minimal beacon
+    () =>
+      navigator.sendBeacon?.(
+        `${import.meta.env.VITE_RANKING_API || 'https://steelwake-ranking.6j.workers.dev'}/v1/t`,
+        JSON.stringify({ s: 'l' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), page: location.pathname, events: [{ kind, message: String(err).slice(0, 300) }] }),
+      ),
+  );
+}
+
+/** A game page that died while visible left its record behind: report it (once). */
+function checkCrash(): void {
+  const rec = safeStorage.get(TM_LIVE);
+  if (!rec || rec.includes('"clean":true')) return;
+  if (diagnostics()) loadTelemetry().then((tm) => tm.checkUncleanExit(), () => {});
+  else safeStorage.remove(TM_LIVE);
+}
 const data: PageData = readData();
 const pageLang: Lang = fromHtmlLang(html.lang) ?? 'en';
 // Built pages carry their `ui.*` strings inline: seed them before any component reads a label.
@@ -258,8 +311,11 @@ async function startGame(btn: HTMLElement | null): Promise<void> {
   lastPlay = btn;
   setLoading(btn, true);
   setStatus(t('ui.play.loading'));
+  let loaded = false;
   try {
     const { bootGame } = await import('../app/main');
+    loaded = true;
+    loadTelemetry().catch(() => {}); // already part of the game chunk: hand error capture over to it
     scrollY = window.scrollY;
     html.classList.add('in-game');
     gameRoot.hidden = false;
@@ -267,6 +323,7 @@ async function startGame(btn: HTMLElement | null): Promise<void> {
     await bootGame({ root: gameRoot, onExit, stage: stageParam() });
   } catch (err) {
     console.warn('[steelwake] game failed to load', err);
+    reportFailure(loaded ? 'boot_fail' : 'chunk_load', err);
     html.classList.remove('in-game');
     gameRoot.hidden = true;
     gameRoot.replaceChildren();
@@ -384,8 +441,9 @@ function registerSW(): void {
         }
       });
     })
-    .catch(() => {
-      /* unsupported / blocked: the site still works online */
+    .catch((err: unknown) => {
+      // unsupported / blocked (SecurityError: private mode, policy): the site still works online
+      if ((err as Error)?.name !== 'SecurityError') reportFailure('sw_error', err);
     });
 }
 
@@ -437,6 +495,7 @@ async function init(): Promise<void> {
     warmSections();
     idle(prefetchGame, 4000);
     idle(registerSW, 6000);
+    idle(checkCrash, 5000);
   });
 }
 
