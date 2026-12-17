@@ -1,0 +1,48 @@
+{
+  "id": "/opus55-bnw/",
+  "name": "STEELWAKE - Naval Siege 3D",
+  "short_name": "STEELWAKE",
+  "description": "Free real-time naval siege strategy game in photoreal 3D. Build warships, submarines and aircraft, push across a living ocean and break the enemy fortress. Works offline.",
+  "lang": "en",
+  "dir": "ltr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "fullscreen",
+  "display_override": ["fullscreen", "standalone"],
+  "orientation": "landscape",
+  "background_color": "#050b12",
+  "theme_color": "#050b12",
+  "categories": ["games", "entertainment"],
+  "prefer_related_applications": false,
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
+    { "src": "icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "screenshots": [
+    {
+      "src": "screenshots/wide-1280x720.jpg",
+      "sizes": "1280x720",
+      "type": "image/jpeg",
+      "form_factor": "wide",
+      "label": "A naval battle in STEELWAKE: warships, submarines and aircraft fight across a photoreal strait"
+    },
+    {
+      "src": "screenshots/narrow-720x1280.jpg",
+      "sizes": "720x1280",
+      "type": "image/jpeg",
+      "form_factor": "narrow",
+      "label": "STEELWAKE on a phone: start a battle with one tap"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Play now",
+      "short_name": "Play",
+      "description": "Start STEELWAKE straight away",
+      "url": "./?play=1",
+      "icons": [{ "src": "icons/shortcut-play-96.png", "sizes": "96x96", "type": "image/png" }]
+    }
+  ]
+}

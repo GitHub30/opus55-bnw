@@ -1,0 +1,332 @@
+#!/usr/bin/env -S npx tsx
+/**
+ * STEELWAKE simulation balance + invariant + performance harness.
+ *
+ *   npx tsx scripts/simtest.ts                 # all stages, 4 seeds, competent + idle bots, perf
+ *   npx tsx scripts/simtest.ts --stages=1-4 --seeds=8
+ *   npx tsx scripts/simtest.ts --perf-only
+ *   npx tsx scripts/simtest.ts --no-perf --bots=competent
+ *
+ * (a) plays every stage with a scripted competent player and an idle player over several seeds and
+ *     prints win rate / duration / final fortress HP / unit counts;
+ * (b) asserts invariants every few ticks (no NaN, hp bounds, projectiles cleaned up, units inside the lane,
+ *     event consistency, removal after DEATH_TIME, games end before 20 min);
+ * (c) measures step() cost with 250 units + 400 projectiles.
+ * Exit code 1 when an invariant is violated or a balance target is missed.
+ */
+import { createSimulation, simDebug, STAGE_DEFS, makeSkirmish } from '../src/game/index';
+import { competentBot, idleBot, type Bot } from '../src/game/test/bots';
+import { DEATH_TIME, SIM_DT, WORLD } from '../src/game/world';
+import { BUILD_ORDER, UNIT_DEFS } from '../src/game/data/units';
+import type { SimEvent, Simulation, StageDef } from '../src/game/types';
+import type { UnitTypeId } from '../src/game/ids';
+
+const args = Object.fromEntries(
+  process.argv.slice(2).map((a) => {
+    const m = /^--([^=]+)(?:=(.*))?$/.exec(a);
+    return m ? [m[1], m[2] ?? 'true'] : [a, 'true'];
+  }),
+) as Record<string, string>;
+
+function parseRange(s: string | undefined, def: number[]): number[] {
+  if (!s) return def;
+  const out: number[] = [];
+  for (const part of s.split(',')) {
+    const m = /^(\d+)(?:-(\d+))?$/.exec(part.trim());
+    if (!m) continue;
+    const a = +m[1];
+    const b = m[2] ? +m[2] : a;
+    for (let i = a; i <= b; i++) out.push(i);
+  }
+  return out;
+}
+
+const STAGES = parseRange(args.stages, STAGE_DEFS.map((s) => s.id));
+const SEEDS = Math.max(1, +(args.seeds ?? 4));
+const MAX_TIME = 20 * 60;
+const FRAME = 1 / 30; // step() is called with frame-sized dt (2 fixed sub-steps)
+const BOTS = (args.bots ?? 'competent,idle').split(',');
+let failures = 0;
+
+function fail(msg: string): void {
+  failures++;
+  console.error('  ✗ ' + msg);
+}
+
+// ─────────────────────────────────────────────────────────────── invariant checker
+
+class Checker {
+  private spawned = new Map<number, { type: UnitTypeId; t: number }>();
+  private destroyedAt = new Map<number, number>();
+  private removed = new Set<number>();
+  private fired = new Set<number>();
+  private impacted = new Set<number>();
+  errors: string[] = [];
+  maxUnits = 0;
+  maxProj = 0;
+
+  private err(m: string): void {
+    if (this.errors.length < 12) this.errors.push(m);
+  }
+
+  events(sim: Simulation, events: SimEvent[]): void {
+    for (const e of events) {
+      switch (e.t) {
+        case 'spawn':
+          if (this.spawned.has(e.unitId)) this.err(`duplicate spawn ${e.unitId}`);
+          this.spawned.set(e.unitId, { type: e.type, t: sim.time });
+          break;
+        case 'destroyed':
+          if (!this.spawned.has(e.unitId)) this.err(`destroyed before spawn ${e.unitId}`);
+          if (this.destroyedAt.has(e.unitId)) this.err(`destroyed twice ${e.unitId}`);
+          this.destroyedAt.set(e.unitId, sim.time);
+          break;
+        case 'removed': {
+          const d = this.destroyedAt.get(e.unitId);
+          if (d === undefined) this.err(`removed without destroy ${e.unitId}`);
+          else {
+            const dom = UNIT_DEFS[this.spawned.get(e.unitId)!.type].domain;
+            const lived = sim.time - d;
+            if (lived < DEATH_TIME[dom] - 0.1 || lived > DEATH_TIME[dom] + 0.6) this.err(`removed ${e.unitId} after ${lived.toFixed(2)}s (DEATH_TIME ${DEATH_TIME[dom]})`);
+          }
+          if (this.removed.has(e.unitId)) this.err(`removed twice ${e.unitId}`);
+          this.removed.add(e.unitId);
+          if (sim.getUnit(e.unitId)) this.err(`getUnit still returns removed ${e.unitId}`);
+          break;
+        }
+        case 'damage':
+          if (!this.spawned.has(e.unitId)) this.err(`damage to unknown unit ${e.unitId}`);
+          if (!(e.amount >= 0) || !(e.hpFrac >= 0 && e.hpFrac <= 1)) this.err(`bad damage event ${JSON.stringify(e)}`);
+          break;
+        case 'fire':
+          if (this.fired.has(e.projectileId)) this.err(`duplicate fire ${e.projectileId}`);
+          this.fired.add(e.projectileId);
+          if (![e.x, e.y, e.z, e.dx, e.dy].every(Number.isFinite)) this.err(`non-finite fire ${JSON.stringify(e)}`);
+          if (Math.abs(Math.hypot(e.dx, e.dy) - 1) > 1e-3) this.err(`fire dir not normalized ${e.dx},${e.dy}`);
+          if (e.unitId >= 0 && !this.spawned.has(e.unitId)) this.err(`fire from unknown unit ${e.unitId}`);
+          break;
+        case 'impact':
+          if (!this.fired.has(e.projectileId)) this.err(`impact without fire ${e.projectileId}`);
+          if (this.impacted.has(e.projectileId)) this.err(`double impact ${e.projectileId}`);
+          this.impacted.add(e.projectileId);
+          if (![e.x, e.y, e.z, e.damage].every(Number.isFinite)) this.err(`non-finite impact ${JSON.stringify(e)}`);
+          if (e.hit !== e.damage > 0 && e.medium !== 'air') this.err(`impact hit flag mismatch ${JSON.stringify(e)}`);
+          break;
+        case 'fortressHit':
+          if (!(e.damage > 0) || !(e.hpFrac >= 0 && e.hpFrac <= 1)) this.err(`bad fortressHit ${JSON.stringify(e)}`);
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  state(sim: Simulation): void {
+    this.maxUnits = Math.max(this.maxUnits, sim.units.length);
+    this.maxProj = Math.max(this.maxProj, sim.projectiles.length);
+    for (const u of sim.units) {
+      const nums = [u.x, u.y, u.z, u.vx, u.vy, u.hp, u.bank, u.pitch, u.dying];
+      if (!nums.every(Number.isFinite)) this.err(`NaN unit ${u.id} ${u.type} ${JSON.stringify(nums)}`);
+      for (const a of u.aim) if (!Number.isFinite(a) || Math.abs(a) > Math.PI + 1e-6) this.err(`bad aim ${u.id} ${a}`);
+      if (u.hp < 0 || u.hp > u.maxHp + 1e-6) this.err(`hp out of bounds ${u.id} ${u.hp}/${u.maxHp}`);
+      if (u.alive !== u.hp > 0) this.err(`alive/hp mismatch ${u.id}`);
+      if (this.removed.has(u.id)) this.err(`removed unit still listed ${u.id}`);
+      if (u.alive) {
+        const xLim = u.domain === 'air' ? 337 : WORLD.laneMaxX + 0.01;
+        if (Math.abs(u.x) > xLim) this.err(`unit outside lane x ${u.id} ${u.type} ${u.x.toFixed(2)}`);
+        if (u.z < WORLD.laneMinZ - 1e-6 || u.z > WORLD.laneMaxZ + 1e-6) this.err(`unit outside lane z ${u.id} ${u.z}`);
+        const front = u.team === 0 ? u.x : -u.x;
+        if (front > WORLD.fortressFrontX) this.err(`unit passed enemy front ${u.id} ${u.type} ${u.x.toFixed(1)}`);
+        if (u.domain === 'sub' && (u.y > WORLD.sub.maxY + 0.5 || u.y < WORLD.sub.minY - 0.5) && sim.time - u.spawnT > 8) this.err(`sub out of depth band ${u.id} ${u.y.toFixed(2)}`);
+        if (u.domain === 'air' && (u.y > WORLD.air.maxY + 0.5 || u.y < 1) && sim.time - u.spawnT > 8) this.err(`aircraft out of band ${u.id} ${u.type} ${u.y.toFixed(2)}`);
+        if (u.domain === 'surface' && u.y !== 0) this.err(`surface unit y != 0 ${u.id}`);
+      }
+    }
+    for (const p of sim.projectiles) {
+      if (!p.alive) this.err(`dead projectile listed ${p.id}`);
+      if (![p.x, p.y, p.z, p.vx, p.vy, p.vz].every(Number.isFinite)) this.err(`NaN projectile ${p.id} ${p.kind}`);
+      if (p.age > 60) this.err(`projectile too old ${p.id} ${p.kind} ${p.age.toFixed(1)}`);
+    }
+    for (const tm of sim.teams) {
+      if (!(tm.resources >= 0 && tm.resources <= tm.maxResources + 1e-6)) this.err(`resources out of bounds ${tm.team} ${tm.resources}`);
+      if (!(tm.fortressHp >= 0 && tm.fortressHp <= tm.fortressMaxHp + 1e-6)) this.err(`fortress hp out of bounds ${tm.team}`);
+      for (const l of Object.values(tm.lines)) if (l.queue.length > 5 || l.progress < 0 || l.progress > 1) this.err(`bad line ${tm.team}`);
+    }
+  }
+}
+
+// ─────────────────────────────────────────────────────────────── game runner
+
+interface GameResult {
+  result: 'victory' | 'defeat' | 'timeout';
+  time: number;
+  hp0: number;
+  hp1: number;
+  built0: number;
+  built1: number;
+  lost0: number;
+  lost1: number;
+  maxUnits: number;
+  maxProj: number;
+  stars: number;
+  score: number;
+  errors: string[];
+  composition: Partial<Record<UnitTypeId, number>>;
+}
+
+function play(stage: StageDef, seed: number, bot: Bot, checkEvery = 1): GameResult {
+  const sim = createSimulation(stage, { seed });
+  const check = new Checker();
+  const composition: Partial<Record<UnitTypeId, number>> = {};
+  let frame = 0;
+  while (sim.result === 'playing' && sim.time < MAX_TIME) {
+    bot.update(sim, FRAME);
+    sim.step(FRAME);
+    const ev = sim.drainEvents();
+    check.events(sim, ev);
+    for (const e of ev) if (e.t === 'built' && e.team === 0) composition[e.type] = (composition[e.type] ?? 0) + 1;
+    if (++frame % checkEvery === 0) check.state(sim);
+  }
+  const endTime = sim.time;
+  const endResult = sim.result;
+  const stars = sim.stars;
+  const score = sim.score;
+  // let dying units finish and verify removal timing
+  for (let i = 0; i < 12 / FRAME; i++) {
+    sim.step(FRAME);
+    check.events(sim, sim.drainEvents());
+    if (i % 10 === 0) check.state(sim);
+  }
+  const s0 = sim.teams[0].stats;
+  const s1 = sim.teams[1].stats;
+  return {
+    result: endResult === 'playing' ? 'timeout' : endResult,
+    time: endResult === 'playing' ? MAX_TIME : endTime,
+    hp0: sim.teams[0].fortressHp / sim.teams[0].fortressMaxHp,
+    hp1: sim.teams[1].fortressHp / sim.teams[1].fortressMaxHp,
+    built0: s0.built,
+    built1: s1.built,
+    lost0: s0.losses,
+    lost1: s1.losses,
+    maxUnits: check.maxUnits,
+    maxProj: check.maxProj,
+    stars,
+    score,
+    errors: check.errors,
+    composition,
+  };
+}
+
+function fmtTime(s: number): string {
+  const m = Math.floor(s / 60);
+  return `${m}:${String(Math.round(s - m * 60)).padStart(2, '0')}`;
+}
+
+// ─────────────────────────────────────────────────────────────── balance runs
+
+if (!args['perf-only']) {
+  console.log(`STEELWAKE simtest — stages ${STAGES.join(',')} × ${SEEDS} seeds (${BOTS.join(' + ')})\n`);
+  const rows: string[] = [];
+  for (const id of STAGES) {
+    const stage = id === 0 ? makeSkirmish('noon', 0.5) : STAGE_DEFS.find((s) => s.id === id)!;
+    for (const botName of BOTS) {
+      const games: GameResult[] = [];
+      const t0 = performance.now();
+      for (let s = 0; s < SEEDS; s++) {
+        const seed = 1000 + s * 7919 + id * 31;
+        const bot = botName === 'idle' ? idleBot() : competentBot(0, seed ^ 0x5bd1);
+        games.push(play(stage, seed, bot, botName === 'idle' ? 4 : 2));
+      }
+      const wins = games.filter((g) => g.result === 'victory').length;
+      const timeouts = games.filter((g) => g.result === 'timeout').length;
+      const avg = (f: (g: GameResult) => number): number => games.reduce((a, g) => a + f(g), 0) / games.length;
+      const winTimes = games.filter((g) => g.result === 'victory').map((g) => g.time);
+      const lossTimes = games.filter((g) => g.result === 'defeat').map((g) => g.time);
+      const comp: Partial<Record<UnitTypeId, number>> = {};
+      for (const g of games) for (const [k, v] of Object.entries(g.composition)) comp[k as UnitTypeId] = (comp[k as UnitTypeId] ?? 0) + v / games.length;
+      const compStr = BUILD_ORDER.filter((u) => (comp[u] ?? 0) >= 0.5).map((u) => `${u}:${(comp[u] ?? 0).toFixed(0)}`).join(' ');
+      const row =
+        `stage ${String(id).padStart(2)} ${stage.key.padEnd(13)} ${botName.padEnd(9)} win ${wins}/${games.length}` +
+        (timeouts ? ` (timeouts ${timeouts})` : '') +
+        ` | win t ${winTimes.length ? winTimes.map(fmtTime).join(',') : '-'} | loss t ${lossTimes.length ? lossTimes.map(fmtTime).join(',') : '-'}` +
+        ` | hp ${(avg((g) => g.hp0) * 100).toFixed(0)}%/${(avg((g) => g.hp1) * 100).toFixed(0)}%` +
+        ` | built ${avg((g) => g.built0).toFixed(0)}/${avg((g) => g.built1).toFixed(0)} lost ${avg((g) => g.lost0).toFixed(0)}/${avg((g) => g.lost1).toFixed(0)}` +
+        ` | max units ${Math.max(...games.map((g) => g.maxUnits))} proj ${Math.max(...games.map((g) => g.maxProj))}` +
+        ` | stars ${avg((g) => g.stars).toFixed(1)} | ${((performance.now() - t0) / 1000).toFixed(1)}s` +
+        (botName === 'competent' ? `\n        mix: ${compStr}` : '');
+      console.log(row);
+      rows.push(row);
+      for (const g of games) for (const e of g.errors) fail(`stage ${id} ${botName}: ${e}`);
+      // balance targets
+      if (botName === 'idle' && wins > 0) fail(`stage ${id}: idle bot won ${wins} games`);
+      if (timeouts > 0) fail(`stage ${id} ${botName}: ${timeouts} games stalled past 20 min`);
+      if (botName === 'competent' && id >= 1 && id <= 4) {
+        if (wins < games.length) fail(`stage ${id}: competent bot must win reliably (won ${wins}/${games.length})`);
+        for (const tt of winTimes) if (tt < 180 || tt > 420) fail(`stage ${id}: win time ${fmtTime(tt)} outside 3-7 min`);
+      }
+    }
+  }
+}
+
+// ─────────────────────────────────────────────────────────────── performance
+
+if (!args['no-perf']) {
+  console.log('\nperformance: 250 units + ~400 projectiles');
+  const stage = STAGE_DEFS[11];
+  const sim = createSimulation(stage, { seed: 99, enemyAI: false });
+  const dbg = simDebug(sim)!;
+  // weighted toward heavy shooters (battleship volleys, rocket pods, CIWS bursts) to load the projectile pool
+  const mix: UnitTypeId[] = [
+    'battleship', 'helicopter', 'cruiser', 'destroyer', 'battleship', 'helicopter', 'corvette', 'attackSub',
+    'missileSub', 'fighter', 'patrolPlane', 'bomber', 'carrier', 'patrol', 'battleship', 'helicopter', 'cruiser',
+  ];
+  const populate = (): void => {
+    let n0 = 0;
+    let n1 = 0;
+    for (const u of sim.units) if (u.alive) u.team === 0 ? n0++ : n1++;
+    let i = 0;
+    while (n0 < 125 || n1 < 125) {
+      const team = n0 <= n1 ? 0 : 1;
+      const type = mix[(i++ * 7 + (team ? 3 : 0)) % mix.length];
+      // packed around mid-lane so (almost) every unit is in combat and firing
+      const x = (team === 0 ? -1 : 1) * (8 + ((i * 37) % 70));
+      dbg.debugSpawn(type, team, x);
+      if (team === 0) n0++;
+      else n1++;
+    }
+  };
+  // keep fortresses alive for the stress run
+  populate();
+  for (let i = 0; i < 600; i++) {
+    dbg.debugSetFortressHp(0, 1e9);
+    dbg.debugSetFortressHp(1, 1e9);
+    sim.step(SIM_DT);
+    sim.drainEvents();
+    if (i % 30 === 0) populate();
+  }
+  const samples: number[] = [];
+  let projSum = 0;
+  let unitSum = 0;
+  for (let i = 0; i < 1200; i++) {
+    if (i % 20 === 0) populate();
+    dbg.debugSetFortressHp(0, 1e9);
+    dbg.debugSetFortressHp(1, 1e9);
+    const t0 = performance.now();
+    sim.step(SIM_DT);
+    samples.push(performance.now() - t0);
+    sim.drainEvents();
+    projSum += sim.projectiles.length;
+    unitSum += sim.units.filter((u) => u.alive).length;
+  }
+  samples.sort((a, b) => a - b);
+  const mean = samples.reduce((a, b) => a + b, 0) / samples.length;
+  const p95 = samples[Math.floor(samples.length * 0.95)];
+  console.log(
+    `  step (1 tick): mean ${mean.toFixed(3)} ms, median ${samples[samples.length >> 1].toFixed(3)} ms, p95 ${p95.toFixed(3)} ms` +
+      ` — avg ${(unitSum / samples.length).toFixed(0)} live units, ${(projSum / samples.length).toFixed(0)} projectiles`,
+  );
+  if (mean > 1.5) fail(`step cost ${mean.toFixed(3)} ms > 1.5 ms`);
+}
+
+console.log(failures ? `\n${failures} problem(s)` : '\nall checks passed');
+process.exit(failures ? 1 : 0);

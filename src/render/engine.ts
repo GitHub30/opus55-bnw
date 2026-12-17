@@ -39,8 +39,9 @@ export interface Engine {
   onBeforeRender(cb: (r: THREE.WebGLRenderer, s: THREE.Scene, c: THREE.PerspectiveCamera) => void): () => void;
   start(): void;
   stop(): void;
-  /** Render one frame immediately (used for thumbnails / captures). */
-  renderFrame(dt?: number): void;
+  /** Run the frame callbacks and render one frame immediately (thumbnails / captures).
+   *  With draw=false only the callbacks run (fast-forwarding a capture without rendering). */
+  renderFrame(dt?: number, draw?: boolean): void;
   readonly running: boolean;
   /** Approx draw calls / triangles of the last frame. */
   stats(): { calls: number; triangles: number; frameMs: number; pixelRatio: number };
@@ -198,12 +199,13 @@ export function createEngine(canvas: HTMLCanvasElement, opts: EngineOptions): En
     }
   }
 
-  function renderFrame(dtRaw = 1 / 60): void {
+  function renderFrame(dtRaw = 1 / 60, draw = true): void {
     const t0 = performance.now();
     const dt = Math.min(0.1, Math.max(0, dtRaw));
     elapsed += dt;
     const info: FrameInfo = { time: elapsed, dt, camera };
     for (const cb of frameCbs) cb(info);
+    if (!draw) return;
     renderer.info.reset();
     for (const cb of beforeCbs) cb(renderer, scene, camera);
     if (gradePass) gradePass.uniforms.uTime.value = elapsed;

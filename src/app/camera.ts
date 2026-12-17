@@ -111,6 +111,12 @@ export class CameraRig {
     this.tyOff += dy;
   }
 
+  /** Absolute vertical pan offset (clamped to the zoom slack on the next update). */
+  setYOffset(y: number, immediate = false): void {
+    this.tyOff = y;
+    if (immediate) this.yOff = y;
+  }
+
   addShake(amount: number): void {
     if (!this.shakeEnabled) return;
     this.shake = Math.min(1.5, this.shake + amount);

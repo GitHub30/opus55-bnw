@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en" dir="ltr" data-root data-theme="dark" data-theme-pref="system">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<script id="sw-boot">
+/* Before first paint: theme from the saved preference (or the OS), then — on the root page only —
+   route to the saved / browser language page. Crawlers (en-US, no saved preference) stay here. */
+(function (d, w) {
+  var s = {}, r = d.documentElement;
+  r.classList.add('js');
+  try { s = JSON.parse(localStorage.getItem('sw.settings') || '{}') || {}; } catch (e) {}
+  var p = s.theme === 'light' || s.theme === 'dark' ? s.theme : 'system';
+  r.setAttribute('data-theme-pref', p);
+  r.setAttribute('data-theme', p !== 'system' ? p : w.matchMedia && w.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+  if (!r.hasAttribute('data-root') || /[?&]lang=/.test(location.search) || /\/(ja|zh|ko|vi)\/(index\.html)?$/.test(location.pathname)) return;
+  var L = ['ja', 'zh', 'ko', 'vi', 'en'], l = s.lang, n, i, c;
+  if (L.indexOf(l) < 0) {
+    l = 'en';
+    n = w.navigator.languages || [w.navigator.language || ''];
+    for (i = 0; i < n.length; i++) { c = String(n[i]).toLowerCase().split('-')[0]; if (L.indexOf(c) >= 0) { l = c; break; } }
+  }
+  if (l !== 'en') location.replace(l + '/' + location.search + location.hash);
+})(document, window);
+</script>
+<title data-i18n="meta.title">STEELWAKE — Photoreal 3D Naval Siege Strategy | Free Browser Game</title>
+<meta name="description" content="STEELWAKE is a free photoreal 3D naval strategy game for your browser. Build warships, submarines and aircraft and break the enemy fortress across the strait." data-i18n-attr="content:meta.description">
+<link rel="canonical" href="https://github30.github.io/opus55-bnw/">
+<link rel="alternate" hreflang="en" href="https://github30.github.io/opus55-bnw/">
+<link rel="alternate" hreflang="ja" href="https://github30.github.io/opus55-bnw/ja/">
+<link rel="alternate" hreflang="zh-Hans" href="https://github30.github.io/opus55-bnw/zh/">
+<link rel="alternate" hreflang="ko" href="https://github30.github.io/opus55-bnw/ko/">
+<link rel="alternate" hreflang="vi" href="https://github30.github.io/opus55-bnw/vi/">
+<link rel="alternate" hreflang="x-default" href="https://github30.github.io/opus55-bnw/">
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
+<meta name="application-name" content="STEELWAKE">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="STEELWAKE">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#eef3f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#050b12" media="(prefers-color-scheme: dark)">
+<meta name="color-scheme" content="dark light">
+<meta name="format-detection" content="telephone=no">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/icons/icon-192.png" sizes="192x192" type="image/png">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<link rel="alternate" type="text/markdown" href="/llms.txt" title="STEELWAKE for AI assistants (llms.txt)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="STEELWAKE">
+<meta property="og:title" content="STEELWAKE — Naval Siege Strategy in Photoreal 3D" data-i18n-attr="content:meta.ogTitle">
+<meta property="og:description" content="Command the Azure Fleet: build warships, submarines and aircraft, push across a living ocean and bring down the Ember Armada’s citadel. Free in your browser, no download." data-i18n-attr="content:meta.ogDescription">
+<meta property="og:url" content="https://github30.github.io/opus55-bnw/">
+<meta property="og:image" content="https://github30.github.io/opus55-bnw/og/og-image.jpg">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Warships, aircraft and a submarine clash across a photoreal 3D strait in STEELWAKE." data-i18n-attr="content:meta.ogImageAlt">
+<meta property="og:locale" content="en_US">
+<meta property="og:locale:alternate" content="ja_JP">
+<meta property="og:locale:alternate" content="zh_CN">
+<meta property="og:locale:alternate" content="ko_KR">
+<meta property="og:locale:alternate" content="vi_VN">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="STEELWAKE — Naval Siege Strategy in Photoreal 3D" data-i18n-attr="content:meta.ogTitle">
+<meta name="twitter:description" content="Command the Azure Fleet: build warships, submarines and aircraft, push across a living ocean and bring down the Ember Armada’s citadel. Free in your browser, no download." data-i18n-attr="content:meta.ogDescription">
+<meta name="twitter:image" content="https://github30.github.io/opus55-bnw/og/og-image.jpg">
+<meta name="twitter:image:alt" content="Warships, aircraft and a submarine clash across a photoreal 3D strait in STEELWAKE." data-i18n-attr="content:meta.ogImageAlt">
+<script type="application/ld+json" id="sw-ld">{}</script>
+<style>
+@import '/src/styles/tokens.css';
+@import '/src/styles/landing.css';
+@import '/src/landing/lang-menu.css';
+</style>
+<script type="module" src="/src/landing/main.ts"></script>
+</head>
+<body>
+<div class="page" id="top">
+<a class="skip-link" href="#main" data-i18n="nav.skip">Skip to content</a>
+
+<header class="site-header on-hero">
+  <div class="header-inner wrap">
+    <a class="brand" href="#top" aria-label="STEELWAKE — back to top" data-i18n-attr="aria-label:nav.home">
+      <svg class="mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path class="m1" d="M32 5Q22.5 29 3 57h13Q26 39 32 27q6 12 16 30h13Q41.5 29 32 5Z"/><path class="m2" d="M32 36q-4.5 10-11 21h7q2.6-5.6 4-9 1.4 3.4 4 9h7q-6.5-11-11-21Z"/></svg>
+      <span class="brand-name">STEELWAKE</span>
+    </a>
+    <nav class="site-nav" aria-label="Main" data-i18n-attr="aria-label:nav.label">
+      <ul>
+        <li><a href="#features" data-i18n="nav.features">Features</a></li>
+        <li><a href="#how-to-play" data-i18n="nav.howto">How to play</a></li>
+        <li><a href="#units" data-i18n="nav.units">Fleet</a></li>
+        <li><a href="#faq" data-i18n="nav.faq">FAQ</a></li>
+      </ul>
+    </nav>
+    <button class="icon-btn install-btn" id="install" type="button" hidden aria-label="Install STEELWAKE as an app" data-i18n-attr="aria-label:ui.install.label">
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path d="M12 3.5v11m0 0l-4.5-4.5M12 14.5l4.5-4.5M4.5 15.5v2.5a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-2.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span class="install-label" data-i18n="ui.install">Install</span>
+    </button>
+    <div class="header-actions">
+      <button class="icon-btn theme-btn" id="theme-toggle" type="button" aria-label="Color theme" data-i18n-attr="aria-label:ui.theme.button">
+        <svg class="i-auto" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8.25" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 3.75a8.25 8.25 0 0 1 0 16.5z" fill="currentColor"/></svg>
+        <svg class="i-sun" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.55 1.55M17.15 17.15l1.55 1.55M5.3 18.7l1.55-1.55M17.15 6.85l1.55-1.55" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <svg class="i-moon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false"><path d="M20 14.6A8.5 8.5 0 0 1 9.4 4a8.5 8.5 0 1 0 10.6 10.6z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="lang-slot" id="lang-menu"><div class="sw-lang sw-lang--responsive"><button type="button" class="sw-lang-btn" id="swlang-btn" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="swlang-label swlang-name swlang-code"><span class="sw-vh" id="swlang-label">Language</span><span class="sw-flag"></span><span class="sw-lang-name" id="swlang-name" lang="en">English</span><span class="sw-lang-code" id="swlang-code" aria-hidden="true">EN</span><svg class="sw-lang-chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div></div>
+    </div>
+  </div>
+</header>
+
+<main id="main" tabindex="-1">
+  <section class="hero" aria-labelledby="hero-title">
+    <picture class="hero-media">
+      <source type="image/avif" srcset="/hero/hero-640.avif 640w, /hero/hero-960.avif 960w, /hero/hero-1280.avif 1280w, /hero/hero-1920.avif 1920w" sizes="(orientation: portrait) 100vh, 100vw">
+      <source type="image/webp" srcset="/hero/hero-640.webp 640w, /hero/hero-960.webp 960w, /hero/hero-1280.webp 1280w, /hero/hero-1920.webp 1920w" sizes="(orientation: portrait) 100vh, 100vw">
+      <img src="/hero/hero-1280.jpg" srcset="/hero/hero-640.jpg 640w, /hero/hero-960.jpg 960w, /hero/hero-1280.jpg 1280w, /hero/hero-1920.jpg 1920w" sizes="(orientation: portrait) 100vh, 100vw" width="1920" height="1080" fetchpriority="high" decoding="async" alt="A STEELWAKE battle: warships ride the swell across a sunlit strait while aircraft streak overhead and a submarine glides beneath the surface." data-i18n-attr="alt:hero.alt">
+    </picture>
+    <div class="hero-inner wrap">
+      <div class="hero-copy">
+        <p class="eyebrow" data-i18n="hero.eyebrow">Real-time naval siege · Photoreal 3D</p>
+        <h1 class="wordmark" id="hero-title">
+          <svg class="mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path class="m1" d="M32 5Q22.5 29 3 57h13Q26 39 32 27q6 12 16 30h13Q41.5 29 32 5Z"/><path class="m2" d="M32 36q-4.5 10-11 21h7q2.6-5.6 4-9 1.4 3.4 4 9h7q-6.5-11-11-21Z"/></svg>
+          <span>STEELWAKE</span>
+        </h1>
+        <p class="tagline" data-i18n="hero.tagline">Hold the strait. Break the citadel.</p>
+        <p class="lede" data-i18n="hero.lede">Build warships, submarines and aircraft, send them across a living ocean and bring down the Ember Armada’s fortress — in cinematic 3D, right in your browser.</p>
+        <div class="cta-row">
+          <button class="btn btn-primary btn-xl js-play" id="play" type="button">
+            <svg class="btn-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path d="M8 5.6v12.8a1 1 0 0 0 1.53.85l10.1-6.4a1 1 0 0 0 0-1.7L9.53 4.75A1 1 0 0 0 8 5.6z" fill="currentColor"/></svg>
+            <svg class="spinner" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-opacity=".25" stroke-width="3"/><path d="M21 12a9 9 0 0 0-9-9" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
+            <span data-i18n="hero.play">Play now</span>
+          </button>
+          <a class="btn btn-ghost" href="#how-to-play" data-i18n="hero.howto">How to play</a>
+        </div>
+        <p class="play-status" id="play-status" role="status" aria-live="polite"></p>
+        <ul class="hero-facts">
+          <li><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-i18n="hero.fact.free">Free to play</span></li>
+          <li><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-i18n="hero.fact.instant">No download</span></li>
+          <li><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-i18n="hero.fact.offline">Works offline</span></li>
+          <li><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-i18n="hero.fact.langs">5 languages</span></li>
+        </ul>
+      </div>
+    </div>
+    <a class="scroll-cue" href="#features" aria-label="Scroll to features" data-i18n-attr="aria-label:hero.scroll"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false"><path d="M6 9.5l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
+  </section>
+
+  <section class="section" id="features" aria-labelledby="features-title">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="eyebrow" data-i18n="features.eyebrow">Why STEELWAKE</p>
+        <h2 id="features-title" data-i18n="features.title">Naval warfare, rendered like cinema</h2>
+        <p data-i18n="features.intro">A fast lane-strategy game with the look of a film. Every hull, wave and explosion is generated in real time on your own device.</p>
+      </div>
+      <div class="grid grid-3">
+        <article class="card feature">
+          <div class="ficon"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false"><path d="M2.5 8.5c1.6 0 2.4-1.5 4.75-1.5S10.4 8.5 12 8.5s2.4-1.5 4.75-1.5 3.15 1.5 4.75 1.5M2.5 13c1.6 0 2.4-1.5 4.75-1.5S10.4 13 12 13s2.4-1.5 4.75-1.5S19.9 13 21.5 13M2.5 17.5c1.6 0 2.4-1.5 4.75-1.5s3.15 1.5 4.75 1.5 2.4-1.5 4.75-1.5 3.15 1.5 4.75 1.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></div>
+          <h3 data-i18n="features.ocean.title">A living, photoreal ocean</h3>
+          <p data-i18n="features.ocean.text">Rolling swells, foam and spray above the waterline — and a cutaway view of the deep below, where submarines hunt in the blue.</p>
+        </article>
+        <article class="card feature">
+          <div class="ficon"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false"><path d="M12 3.5l9 4.5-9 4.5-9-4.5 9-4.5zM3 12.2l9 4.5 9-4.5M3 16.4l9 4.5 9-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></svg></div>
+          <h3 data-i18n="features.fronts.title">Three fronts at once</h3>
+          <p data-i18n="features.fronts.text">Run a shipyard, a submarine pen and an airfield in parallel. Mix hulls, hunters and wings to crack any defence.</p>
+        </article>
+        <article class="card feature">
+          <div class="ficon"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false"><path d="M12 2.8l7.5 3v5.6c0 4.6-3.1 8.4-7.5 9.8-4.4-1.4-7.5-5.2-7.5-9.8V5.8l7.5-3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 8v7M8.5 11.5H15.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></div>
+          <h3 data-i18n="features.fortress.title">Upgrade your fortress</h3>
+          <p data-i18n="features.fortress.text">Invest in income, storage, build speed, armour, coastal batteries and new technology that unlocks heavier tiers.</p>
+        </article>
+        <article class="card feature">
+          <div class="ficon"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="2.2" fill="currentColor"/><path d="M12 1.8v4M12 18.2v4M1.8 12h4M18.2 12h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></div>
+          <h3 data-i18n="features.specials.title">Decisive special strikes</h3>
+          <p data-i18n="features.specials.text">Call in an artillery barrage, a cruise-missile salvo, a sonar pulse or a fleet-wide repair at exactly the right moment.</p>
+        </article>
+        <article class="card feature">
+          <div class="ficon"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false"><path d="M7 15.5a5 5 0 0 1 10 0M2.5 15.5h19M5 19.5h14M12 4.5v2.5M5.3 8.3l1.6 1.6M18.7 8.3l-1.6 1.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></div>
+          <h3 data-i18n="features.campaign.title">Twelve stages, seven skies</h3>
+          <p data-i18n="features.campaign.text">Fight from first light to nightfall through squalls, golden hours and storms, then test yourself in skirmish mode.</p>
+        </article>
+        <article class="card feature">
+          <div class="ficon"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false"><rect x="2.5" y="4.5" width="14" height="10" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6.5 18.5h6M9.5 14.5v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><rect x="15.5" y="9" width="6" height="11" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"/></svg></div>
+          <h3 data-i18n="features.anywhere.title">Play anywhere</h3>
+          <p data-i18n="features.anywhere.text">Keyboard, mouse or touch. Install it as an app, play full-screen in landscape and keep playing offline.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section section-alt" id="how-to-play" aria-labelledby="howto-title">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="eyebrow" data-i18n="howto.eyebrow">How to play</p>
+        <h2 id="howto-title" data-i18n="howto.title">Four steps to command the strait</h2>
+        <p data-i18n="howto.intro">Battles take a few minutes. Your ships fight on their own — your job is the economy, production and timing.</p>
+      </div>
+      <ol class="steps cv">
+        <li class="card step"><h3 data-i18n="howto.step1.title">Grow your economy</h3><p data-i18n="howto.step1.text">Resources arrive every second. Upgrade the refinery early so your income keeps pace with the battle.</p></li>
+        <li class="card step"><h3 data-i18n="howto.step2.title">Build a balanced fleet</h3><p data-i18n="howto.step2.text">Queue surface ships, submarines and aircraft on three lines. Each one counters something different, so mix them.</p></li>
+        <li class="card step"><h3 data-i18n="howto.step3.title">Push the lane</h3><p data-i18n="howto.step3.text">Your units advance toward the enemy and engage whatever they meet. Watch the front and reinforce wherever it bends.</p></li>
+        <li class="card step"><h3 data-i18n="howto.step4.title">Strike and finish</h3><p data-i18n="howto.step4.text">Use specials to break a stalemate, research heavier tiers, and sink the Ember Armada’s citadel to win.</p></li>
+      </ol>
+
+      <h3 class="controls-title" id="controls" data-i18n="controls.title">Controls</h3>
+      <div class="grid grid-3">
+        <section class="card controls cv" aria-labelledby="ctl-kb">
+          <h4 id="ctl-kb"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><rect x="2.5" y="6" width="19" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 10h.01M9 10h.01M12 10h.01M15 10h.01M18 10h.01M8 14h8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span data-i18n="controls.keyboard">Keyboard</span></h4>
+          <dl class="keys">
+            <div><dt><kbd data-key="Digit1">1</kbd>–<kbd data-key="Digit8">8</kbd></dt><dd data-i18n="controls.k.units">Build ships and submarines</dd></div>
+            <div><dt><kbd data-key="KeyQ">Q</kbd><kbd data-key="KeyW">W</kbd><kbd data-key="KeyE">E</kbd><kbd data-key="KeyR">R</kbd></dt><dd data-i18n="controls.k.air">Build aircraft</dd></div>
+            <div><dt><kbd data-key="KeyA">A</kbd><kbd data-key="KeyS">S</kbd><kbd data-key="KeyD">D</kbd><kbd data-key="KeyF">F</kbd><kbd data-key="KeyG">G</kbd><kbd data-key="KeyH">H</kbd></dt><dd data-i18n="controls.k.upgrades">Fortress upgrades</dd></div>
+            <div><dt><kbd data-key="KeyZ">Z</kbd><kbd data-key="KeyX">X</kbd><kbd data-key="KeyC">C</kbd><kbd data-key="KeyV">V</kbd></dt><dd data-i18n="controls.k.specials">Special strikes</dd></div>
+            <div><dt><kbd data-key="Space">Space</kbd><kbd data-key="KeyP">P</kbd></dt><dd data-i18n="controls.k.pause">Pause</dd></div>
+            <div><dt><kbd data-key="KeyT">T</kbd></dt><dd data-i18n="controls.k.speed">Game speed</dd></div>
+            <div><dt><kbd data-key="ArrowLeft">←</kbd><kbd data-key="ArrowRight">→</kbd></dt><dd data-i18n="controls.k.pan">Pan along the lane</dd></div>
+            <div><dt><kbd data-key="Home">Home</kbd><kbd data-key="End">End</kbd></dt><dd data-i18n="controls.k.jump">Jump to your or the enemy fortress</dd></div>
+            <div><dt><kbd data-key="Equal">+</kbd><kbd data-key="Minus">−</kbd></dt><dd data-i18n="controls.k.zoom">Zoom</dd></div>
+            <div><dt><kbd data-key="Escape">Esc</kbd></dt><dd data-i18n="controls.k.menu">Menu or cancel</dd></div>
+          </dl>
+        </section>
+        <section class="card controls cv" aria-labelledby="ctl-mouse">
+          <h4 id="ctl-mouse"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><rect x="6" y="2.8" width="12" height="18.4" rx="6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 6.5v3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg><span data-i18n="controls.mouse">Mouse</span></h4>
+          <dl class="keys">
+            <div><dt data-i18n="controls.m.click">Click</dt><dd data-i18n="controls.m.clickText">Build, upgrade or fire a special</dd></div>
+            <div><dt data-i18n="controls.m.drag">Drag</dt><dd data-i18n="controls.m.dragText">Pan along the battle lane</dd></div>
+            <div><dt data-i18n="controls.m.wheel">Wheel</dt><dd data-i18n="controls.m.wheelText">Zoom in and out</dd></div>
+            <div><dt data-i18n="controls.m.aim">Click the sea</dt><dd data-i18n="controls.m.aimText">Aim a targeted special</dd></div>
+            <div><dt data-i18n="controls.m.right">Right-click</dt><dd data-i18n="controls.m.rightText">Cancel targeting</dd></div>
+          </dl>
+        </section>
+        <section class="card controls cv" aria-labelledby="ctl-touch">
+          <h4 id="ctl-touch"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path d="M9 11.5V5.2a1.7 1.7 0 0 1 3.4 0v5.3l4.3.9a2 2 0 0 1 1.6 2.2l-.6 4.6a3 3 0 0 1-3 2.6h-3.4a3 3 0 0 1-2.4-1.2L5.3 15.2a1.6 1.6 0 0 1 2.4-2.1L9 14.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-i18n="controls.touch">Touch</span></h4>
+          <dl class="keys">
+            <div><dt data-i18n="controls.t.tap">Tap</dt><dd data-i18n="controls.t.tapText">Build, upgrade or fire a special</dd></div>
+            <div><dt data-i18n="controls.t.swipe">Swipe</dt><dd data-i18n="controls.t.swipeText">Pan along the battle lane</dd></div>
+            <div><dt data-i18n="controls.t.pinch">Pinch</dt><dd data-i18n="controls.t.pinchText">Zoom in and out</dd></div>
+            <div><dt data-i18n="controls.t.aim">Tap the sea</dt><dd data-i18n="controls.t.aimText">Aim a targeted special</dd></div>
+            <div><dt data-i18n="controls.t.map">Tap the minimap</dt><dd data-i18n="controls.t.mapText">Jump the camera there</dd></div>
+          </dl>
+        </section>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="units" aria-labelledby="units-title">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="eyebrow" data-i18n="units.eyebrow">The fleet</p>
+        <h2 id="units-title" data-i18n="units.title">Twelve units across sea, depth and sky</h2>
+        <p data-i18n="units.intro">Three production lines build in parallel. Unlock heavier tiers with technology and combine domains — every unit has a counter.</p>
+      </div>
+
+      <div class="domain cv">
+        <div class="domain-head">
+          <span class="domain-icon"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false"><path d="M2.5 14.5h19l-2.6 4.2a1.6 1.6 0 0 1-1.4.8H6.8a1.6 1.6 0 0 1-1.4-.8L2.5 14.5zM6.5 14.5v-3h11v3M9.5 11.5V8h5v3.5M12 8V4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></svg></span>
+          <div><h3 data-i18n="units.surface.title">Surface fleet</h3><p data-i18n="units.surface.line">Built at the shipyard</p></div>
+        </div>
+        <div class="units-grid">
+          <article class="card unit t1"><div class="unit-top"><h4 data-i18n="units.patrol.name">Patrol Boat</h4><kbd data-unit="patrol" title="Hotkey" data-i18n-attr="title:units.hotkey">1</kbd></div><div class="unit-meta"><span class="tier"><span class="pips" aria-hidden="true"><i></i><i></i><i></i></span><span data-i18n="units.tier1">Tier 1</span></span></div><p data-i18n="units.patrol.text">Fast and cheap. A 30 mm autocannon screens the lane in the opening minutes.</p></article>
+          <article class="card unit t1"><div class="unit-top"><h4 data-i18n="units.corvette.name">Corvette</h4><kbd data-unit="corvette" title="Hotkey" data-i18n-attr="title:units.hotkey">2</kbd></div><div class="unit-meta"><span class="tier"><span class="pips" aria-hidden="true"><i></i><i></i><i></i></span><span data-i18n="units.tier1">Tier 1</span></span></div><p data-i18n="units.corvette.text">A 76 mm gun, anti-submarine rockets and a short-range missile shield.</p></article>
+          <article class="card unit t2"><div class="unit-top"><h4 data-i18n="units.destroyer.name">Destroyer</h4><kbd data-unit="destroyer" title="Hotkey" data-i18n-attr="title:units.hotkey">3</kbd></div><div class="unit-meta"><span class="tier"><span class="pips" aria-hidden="true"><i></i><i></i><i></i></span><span data-i18n="units.tier2">Tier 2</span></span></div><p data-i18n="units.destroyer.text">The all-rounder: 127 mm gun, torpedoes, vertical-launch missiles and close-in defence.</p></article>
+          <article class="card unit t2"><div class="unit-top"><h4 data-i18n="units.cruiser.name">Cruiser</h4><kbd data-unit="cruiser" title="Hotkey" data-i18n-attr="title:units.hotkey">4</kbd></div><div class="unit-meta"><span class="tier"><span class="pips" aria-hidden="true"><i></i><i></i><i></i></span><span data-i18n="units.tier2">Tier 2</span></span></div><p data-i18n="units.cruiser.text">Long-range anti-ship missiles under a wide air-defence umbrella.</p></article>
+          <article class="card unit t3"><div class="unit-top"><h4 data-i18n="units.battleship.name">Battleship</h4><kbd data-unit="battleship" title="Hotkey" data-i18n-attr="title:units.hotkey">5</kbd></div><div class="unit-meta"><span class="tier"><span class="pips" aria-hidden="true"><i></i><i></i><i></i></span><span data-i18n="units.tier3">Tier 3</span></span></div><p data-i18n="units.battleship.text">Three heavy triple turrets and armour that shrugs off punishment.</p></article>
+          <article class="card unit t3"><div class="unit-top"><h4 data-i18n="units.carrier.name">Carrier</h4><kbd data-unit="carrier" title="Hotkey" data-i18n-attr="title:units.hotkey">6</kbd></div><div class="unit-meta"><span class="tier"><span class="pips" aria-hidden="true"><i></i><i></i><i></i></span><span data-i18n="units.tier3">Tier 3</span></span></div><p data-i18n="units.carrier.text">A floating airfield that launches strike drones while its guns guard the deck.</p></article>
+        </div>
+      </div>
+
+      <div class="domain cv">
+        <div class="domain-head">
+          <span class="domain-icon"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false"><path d="M3 14.5c0-2.2 2.6-3.5 6.5-3.5h7c2.6 0 4.5 1.6 4.5 3.5s-1.9 3.5-4.5 3.5h-7C5.6 18 3 16.7 3 14.5zM9.5 11V8.5h4.5l1 2.5M11.5 8.5V5.5M2 12.5l1.4 2-1.4 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></svg></span>
+          <div><h3 data-i18n="units.sub.title">Submarines</h3><p data-i18n="units.sub.line">Built at the sub pen</p></div>
+        </div>
+        <div class="units-grid">
+          <article class="card unit t1"><div class="unit-top"><h4 data-i18n="units.attackSub.name">Attack Submarine</h4><kbd data-unit="attackSub" title="Hotkey" data-i18n-attr="title:units.hotkey">7</kbd></div><div class="unit-meta"><span class="tier"><span class="pips" aria-hidden="true"><i></i><i></i><i></i></span><span data-i18n="units.tier1">Tier 1</span></span></div><p data-i18n="units.attackSub.text">A silent hunter that torpedoes ships and other submarines.</p></article>
+          <article class="card unit t3"><div class="unit-top"><h4 data-i18n="units.missileSub.name">Missile Submarine</h4><kbd data-unit="missileSub" title="Hotkey" data-i18n-attr="title:units.hotkey">8</kbd></div><div class="unit-meta"><span class="tier"><span class="pips" aria-hidden="true"><i></i><i></i><i></i></span><span data-i18n="units.tier3">Tier 3</span></span></div><p data-i18n="units.missileSub.text">Fires cruise missiles at ships and fortresses from the deep, with torpedoes in reserve.</p></article>
+        </div>
+      </div>
+
+      <div class="domain cv">
+        <div class="domain-head">
+          <span class="domain-icon"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false"><path d="M12 2.8c.9 0 1.4 1 1.4 2.3v4.4l7.6 4.4v2l-7.6-2.2v4.1l2.3 1.7v1.6L12 20.2l-3.7.9v-1.6l2.3-1.7v-4.1L3 15.9v-2l7.6-4.4V5.1c0-1.3.5-2.3 1.4-2.3z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg></span>
+          <div><h3 data-i18n="units.air.title">Air wing</h3><p data-i18n="units.air.line">Built at the airfield</p></div>
+        </div>
+        <div class="units-grid">
+          <article class="card unit t1"><div class="unit-top"><h4 data-i18n="units.helicopter.name">Helicopter</h4><kbd data-unit="helicopter" title="Hotkey" data-i18n-attr="title:units.hotkey">Q</kbd></div><div class="unit-meta"><span class="tier"><span class="pips" aria-hidden="true"><i></i><i></i><i></i></span><span data-i18n="units.tier1">Tier 1</span></span></div><p data-i18n="units.helicopter.text">Rockets for surface targets and a dipping torpedo for submarines.</p></article>
+          <article class="card unit t2"><div class="unit-top"><h4 data-i18n="units.fighter.name">Fighter</h4><kbd data-unit="fighter" title="Hotkey" data-i18n-attr="title:units.hotkey">W</kbd></div><div class="unit-meta"><span class="tier"><span class="pips" aria-hidden="true"><i></i><i></i><i></i></span><span data-i18n="units.tier2">Tier 2</span></span></div><p data-i18n="units.fighter.text">Air-to-air missiles and a cannon to clear the skies.</p></article>
+          <article class="card unit t2"><div class="unit-top"><h4 data-i18n="units.patrolPlane.name">Patrol Plane</h4><kbd data-unit="patrolPlane" title="Hotkey" data-i18n-attr="title:units.hotkey">E</kbd></div><div class="unit-meta"><span class="tier"><span class="pips" aria-hidden="true"><i></i><i></i><i></i></span><span data-i18n="units.tier2">Tier 2</span></span></div><p data-i18n="units.patrolPlane.text">A maritime hunter with anti-submarine torpedoes and an anti-ship missile.</p></article>
+          <article class="card unit t3"><div class="unit-top"><h4 data-i18n="units.bomber.name">Bomber</h4><kbd data-unit="bomber" title="Hotkey" data-i18n-attr="title:units.hotkey">R</kbd></div><div class="unit-meta"><span class="tier"><span class="pips" aria-hidden="true"><i></i><i></i><i></i></span><span data-i18n="units.tier3">Tier 3</span></span></div><p data-i18n="units.bomber.text">Slow and tough, with heavy bombs for warships and fortress walls.</p></article>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section section-alt" id="faq" aria-labelledby="faq-title">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="eyebrow" data-i18n="faq.eyebrow">FAQ</p>
+        <h2 id="faq-title" data-i18n="faq.title">Questions, answered</h2>
+      </div>
+      <div class="faq-list">
+        <details class="card faq-item" name="faq"><summary data-i18n="faq.q.free">Is STEELWAKE free?</summary><div class="faq-a"><p data-i18n="faq.a.free">Yes. STEELWAKE is completely free to play, with no ads, no in-app purchases and no account to create.</p></div></details>
+        <details class="card faq-item" name="faq"><summary data-i18n="faq.q.offline">Can I play offline?</summary><div class="faq-a"><p data-i18n="faq.a.offline">Yes. After your first visit the game is stored on your device, so it starts and plays without a connection. Updates download automatically the next time you are online.</p></div></details>
+        <details class="card faq-item" name="faq"><summary data-i18n="faq.q.devices">Which devices and browsers are supported?</summary><div class="faq-a"><p data-i18n="faq.a.devices">Any recent browser with WebGL 2 — Chrome, Edge, Safari or Firefox — on Windows, macOS, Linux, Android, iPhone and iPad. Graphics quality adapts to your device automatically.</p></div></details>
+        <details class="card faq-item" name="faq"><summary data-i18n="faq.q.languages">Which languages are available?</summary><div class="faq-a"><p data-i18n="faq.a.languages">English, Japanese, Simplified Chinese, Korean and Vietnamese. STEELWAKE follows your browser language, and you can switch at any time from the language menu.</p></div></details>
+        <details class="card faq-item" name="faq" id="install-help"><summary data-i18n="faq.q.install">How do I install it as an app?</summary><div class="faq-a"><p data-i18n="faq.a.install">In Chrome or Edge, use the Install button on this page or in the address bar. On iPhone or iPad, open the Share menu in Safari and choose Add to Home Screen. The installed app opens full-screen in landscape.</p></div></details>
+        <details class="card faq-item" name="faq"><summary data-i18n="faq.q.save">Where is my progress saved?</summary><div class="faq-a"><p data-i18n="faq.a.save">Stage progress and settings are stored only in your browser on this device. Nothing is sent to a server, and clearing the site data resets your progress.</p></div></details>
+        <details class="card faq-item" name="faq"><summary data-i18n="faq.q.privacy">Does STEELWAKE use cookies or tracking?</summary><div class="faq-a"><p data-i18n="faq.a.privacy">No. There are no cookies, no analytics and no third-party scripts — the game never phones home.</p></div></details>
+      </div>
+    </div>
+  </section>
+
+  <section class="section section-cta" aria-labelledby="cta-title">
+    <div class="wrap">
+      <div class="cta-band">
+        <svg class="wake" viewBox="0 0 520 360" aria-hidden="true" focusable="false"><path d="M500 10C380 120 230 220 20 340M500 10C430 150 360 250 300 350M470 60c-60 30-130 40-190 30M420 130c-70 40-160 55-240 45M360 210c-80 45-180 60-270 50" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
+        <h2 id="cta-title" data-i18n="cta.title">The strait is waiting.</h2>
+        <p data-i18n="cta.text">Free, instant and built for every screen. Launch STEELWAKE and take command of the Azure Fleet.</p>
+        <button class="btn btn-primary btn-xl js-play" id="play-2" type="button">
+          <svg class="btn-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path d="M8 5.6v12.8a1 1 0 0 0 1.53.85l10.1-6.4a1 1 0 0 0 0-1.7L9.53 4.75A1 1 0 0 0 8 5.6z" fill="currentColor"/></svg>
+          <svg class="spinner" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-opacity=".25" stroke-width="3"/><path d="M21 12a9 9 0 0 0-9-9" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
+          <span data-i18n="cta.play">Play now</span>
+        </button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="#top" aria-label="STEELWAKE — back to top" data-i18n-attr="aria-label:nav.home"><svg class="mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path class="m1" d="M32 5Q22.5 29 3 57h13Q26 39 32 27q6 12 16 30h13Q41.5 29 32 5Z"/><path class="m2" d="M32 36q-4.5 10-11 21h7q2.6-5.6 4-9 1.4 3.4 4 9h7q-6.5-11-11-21Z"/></svg><span class="brand-name">STEELWAKE</span></a>
+        <p data-i18n="footer.tagline">An original naval siege strategy game in photoreal 3D, made for the open web.</p>
+      </div>
+      <nav class="footer-col" aria-labelledby="ft-explore">
+        <h2 id="ft-explore" data-i18n="footer.explore">Explore</h2>
+        <ul>
+          <li><a href="#features" data-i18n="nav.features">Features</a></li>
+          <li><a href="#how-to-play" data-i18n="nav.howto">How to play</a></li>
+          <li><a href="#units" data-i18n="nav.units">Fleet</a></li>
+          <li><a href="#faq" data-i18n="nav.faq">FAQ</a></li>
+        </ul>
+      </nav>
+      <nav class="footer-col" aria-labelledby="ft-langs">
+        <h2 id="ft-langs" data-i18n="footer.languages">Languages</h2>
+        <ul class="lang-links">
+          <li class="cv"><a href="%BASE_URL%" hreflang="en" lang="en" data-lang-link="en" aria-current="page">English</a></li>
+          <li class="cv"><a href="%BASE_URL%ja/" hreflang="ja" lang="ja" data-lang-link="ja">日本語</a></li>
+          <li class="cv"><a href="%BASE_URL%zh/" hreflang="zh-Hans" lang="zh-Hans" data-lang-link="zh">简体中文</a></li>
+          <li class="cv"><a href="%BASE_URL%ko/" hreflang="ko" lang="ko" data-lang-link="ko">한국어</a></li>
+          <li class="cv"><a href="%BASE_URL%vi/" hreflang="vi" lang="vi" data-lang-link="vi">Tiếng Việt</a></li>
+        </ul>
+      </nav>
+    </div>
+    <div class="footer-bottom">
+      <ul>
+        <li><a href="https://threejs.org/" rel="noopener" data-i18n="footer.credits">Built with three.js</a></li>
+        <li data-i18n="footer.privacy">No cookies, no tracking</li>
+        <li><span data-i18n="footer.version">Version</span> <span id="sw-version">1.0.0</span></li>
+      </ul>
+      <a href="#top" data-i18n="footer.top">Back to top</a>
+    </div>
+  </div>
+</footer>
+</div>
+
+<div id="game-root" hidden></div>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<noscript><div class="noscript" data-i18n="noscript">STEELWAKE needs JavaScript to run. Please enable it in your browser settings and reload the page.</div></noscript>
+<script type="application/json" id="sw-data">{}</script>
+</body>
+</html>

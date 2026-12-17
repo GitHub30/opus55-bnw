@@ -1,0 +1,90 @@
+/**
+ * Global tuning constants of the STEELWAKE simulation (original values).
+ * Distances in world units (1 unit ≈ 10 m for ships), times in seconds.
+ */
+import type { ProjectileKind } from '../ids';
+
+/** Gravity used for ballistic shells, bombs, falling wrecks (game scale, not real scale). */
+export const GRAVITY = 30;
+/** Rockets drop much less than shells (motor burn). */
+export const ROCKET_GRAVITY = 6;
+
+/** Highest point of a fortress silhouette: projectiles crossing the front plane below this hit it. */
+export const FORTRESS_TOP_Y = 48;
+/** Lowest point of the fortress foundations (caissons / cliff foot) that torpedoes can hit. */
+export const FORTRESS_BOTTOM_Y = -30;
+/** Aim point depth behind the front face used when a weapon targets the fortress. */
+export const FORTRESS_AIM_DEPTH = 10;
+
+/** Aircraft never fly further back than this (own-side x, positive toward the enemy) — just behind the airfield. */
+export const AIR_BACK_LIMIT = -336;
+/** Units keep this far from the enemy front face (in addition to half their length). */
+export const FRONT_MARGIN = 3;
+
+/** Base storage before logistics upgrades. */
+export const BASE_STORAGE = 1500;
+
+/** Specials start partially charged so they cannot be used in the first seconds. */
+export const SPECIAL_INITIAL_CHARGE = 0.4;
+
+/**
+ * Armour effectiveness per projectile kind: effective armour = unit armour × factor.
+ * Torpedoes / bombs / heavy shells defeat armour, bullets are stopped by it.
+ */
+export const ARMOR_EFFECT: Record<ProjectileKind, number> = {
+  bullet: 1.6,
+  shell: 1,
+  heavyShell: 0.45,
+  rocket: 1,
+  missile: 0.55,
+  sam: 1,
+  cruiseMissile: 0.35,
+  torpedo: 0.3,
+  bomb: 0.4,
+  depthCharge: 0.5,
+};
+/** Damage never drops below this fraction of the raw damage, whatever the armour. */
+export const MIN_DAMAGE_FRACTION = 0.2;
+
+/** Damage multiplier when a projectile kind hits a fortress (concrete, rock, caissons). */
+export const FORTRESS_DAMAGE: Record<ProjectileKind, number> = {
+  bullet: 0.5,
+  shell: 1.4,
+  heavyShell: 1.6,
+  rocket: 1,
+  missile: 1.3,
+  sam: 0,
+  cruiseMissile: 1.5,
+  torpedo: 1,
+  bomb: 1.2,
+  depthCharge: 0,
+};
+
+/** Fraction of a projectile's damage dealt by splash at the centre of the blast (falls off to 40 %). */
+export const SPLASH_FACTOR = 0.6;
+
+/** Seconds between target re-evaluations for units / turrets (staggered per id). */
+export const RETARGET_PERIOD = 0.2;
+export const TURRET_RETARGET_PERIOD = 0.25;
+
+/**
+ * Escalation of the Ember Armada's income in long games so no battle stalls: from
+ * max(start, stage par time + afterPar) seconds its income grows by `perMinute` × its base income every minute
+ * (added to the refinery multiplier).
+ */
+export const ENEMY_ESCALATION = { start: 360, afterPar: 60, perMinute: 0.6 } as const;
+
+/**
+ * Overtime (anti-stall): from `start` seconds both fortresses lose 1/`drainTime` of their max HP per second
+ * (no fortressHit events): every battle ends by start + drainTime (18 min) plus whatever repairs buy.
+ */
+export const OVERTIME = { start: 900, drainTime: 180 } as const;
+
+/** Score tuning. */
+export const SCORE = {
+  damage: 0.25,
+  victory: 1500,
+  perStar: 600,
+  fortressHp: 2000,
+  timeBonusPerSecond: 4,
+} as const;

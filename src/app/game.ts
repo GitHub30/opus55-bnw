@@ -17,16 +17,15 @@ import { WORLD } from '../game/world';
 import { createHud } from '../ui/hud';
 import { createMenus } from '../ui/menus';
 import { createAudio } from '../audio';
-import { settings } from './settings';
+import { applyTheme, settings } from './settings';
 import { progress } from './progress';
-import { enterGameMode, exitGameMode, isFullscreen, landscape } from './platform';
+import { enterGameMode, exitGameMode, isFullscreen, landscape, toggleFullscreen } from './platform';
 import { getLang, loadNamespace, setLang, t } from '../i18n';
 import type { AudioEngine, Hud, Lang, Menus, ResultInfo, Settings } from './contracts';
 import { CameraRig } from './camera';
 import { InputController } from './input';
 import { WorldView } from './world';
 import { autoQuality } from './quality';
-import { DemoBot } from './demoBot';
 import './game.css';
 
 type State = 'loading' | 'menu' | 'playing' | 'result';
@@ -43,6 +42,23 @@ function resolveQuality(level: Settings['quality'], renderer: THREE.WebGLRendere
 export interface GameAppOptions {
   root: HTMLElement;
   onExit(): void;
+  stage?: number;
+  /** Capture tooling (dev only): fixed quality, no dynamic resolution, no audio. */
+  capture?: { quality: QualityLevel };
+}
+
+/** Options of {@link GameApp.captureScene} (asset rendering: hero, OG image, store screenshots). */
+export interface CaptureSceneOptions {
+  preset: EnvPresetId;
+  /** Seconds of battle to fast-forward before framing. */
+  seconds: number;
+  /** Camera centre (lane x) and zoom (1 = default framing). */
+  x: number;
+  zoom: number;
+  /** Vertical pan in world units (see CameraRig.panY). */
+  yOff?: number;
+  seed?: number;
+  /** Play a real stage with the HUD visible (player side driven by a bot) instead of the attract battle. */
   stage?: number;
 }
 
@@ -67,7 +83,6 @@ export class GameApp {
   private hud: Hud | null = null;
   private sim: Simulation | null = null;
   private stage: StageDef | null = null;
-  private demoBots: [DemoBot, DemoBot] | null = null;
   private state: State = 'loading';
   private paused = false;
   private speed: 1 | 2 | 3 = 1;
@@ -126,8 +141,10 @@ export class GameApp {
       this.menus.showLoading(1, t('menu.noWebgl'));
       throw new Error('WebGL2 not available');
     }
-    this.engine = createEngine(this.canvas, { quality: QUALITY_PRESETS.medium, adaptive: true });
-    const quality = resolveQuality(settings.get().quality, this.engine.renderer);
+    this.engine = createEngine(this.canvas, { quality: QUALITY_PRESETS.medium, adaptive: !this.opts.capture });
+    const quality = this.opts.capture
+      ? { ...QUALITY_PRESETS[this.opts.capture.quality] }
+      : resolveQuality(settings.get().quality, this.engine.renderer);
     this.engine.setQuality(quality);
     this.rig = new CameraRig(this.engine.camera);
     this.rig.shakeEnabled = settings.get().cameraShake && !matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -259,6 +276,7 @@ export class GameApp {
   }
 
   private applyQuality(): void {
+    if (this.opts.capture) return;
     const q = resolveQuality(settings.get().quality, this.engine.renderer);
     this.engine.setQuality(q);
     this.env.setQuality(q);
@@ -294,11 +312,11 @@ export class GameApp {
     this.audio.setMusic(0);
   }
 
-  private startAttract(): void {
+  private startAttract(seed = 1234 + (Math.floor(performance.now()) % 1000)): void {
     const env = this.env.preset;
-    this.sim = createSimulation(makeSkirmish(env, 0.35), { seed: 1234 + Math.floor(performance.now()) % 1000 });
+    // AI vs AI: the built-in commander drives both fleets (team 0 at a moderate skill)
+    this.sim = createSimulation(makeSkirmish(env, 0.35), { seed, playerAI: 0.55 });
     this.stage = this.sim.stage;
-    this.demoBots = [new DemoBot(0, 11), new DemoBot(1, 29)];
     this.world.reset();
     this.world.attract = true;
     this.rig.autopilot = { x: -120, zoom: 0.9 };
@@ -322,7 +340,7 @@ export class GameApp {
 
   // ───────────────────────────────────────────────────────────── stages
 
-  async startStage(stageId: number, o?: { skirmish?: { env: EnvPresetId; difficulty: number } }): Promise<void> {
+  async startStage(stageId: number, o?: { skirmish?: { env: EnvPresetId; difficulty: number }; playerAI?: number }): Promise<void> {
     this.audio.unlock();
     if (settings.get().autoFullscreen && !isFullscreen()) enterGameMode().catch(() => {});
     this.skirmish = o?.skirmish ?? null;
@@ -340,9 +358,8 @@ export class GameApp {
     for (const u of UNIT_IDS) roster.add(u);
     await this.prebuild([...roster], 0.1, 0.9);
 
-    this.sim = createSimulation(def, { seed: (def.id * 7919 + Math.floor(performance.now())) >>> 0 });
+    this.sim = createSimulation(def, { seed: (def.id * 7919 + Math.floor(performance.now())) >>> 0, playerAI: o?.playerAI });
     this.stage = def;
-    this.demoBots = null;
     this.world.reset();
     this.world.attract = false;
     this.rig.autopilot = null;
@@ -378,7 +395,7 @@ export class GameApp {
           if (next && !this.skirmish) void this.startStage(next.id);
           else this.enterMenu();
         },
-        toggleFullscreen: () => void (isFullscreen() ? exitGameMode() : enterGameMode()).catch(() => {}),
+        toggleFullscreen: () => void Promise.resolve(toggleFullscreen()).catch(() => {}),
       },
     });
     this.hud.setSpeed(this.speed);
@@ -514,9 +531,7 @@ export class GameApp {
     const dt = f.dt;
     let events: SimEvent[] = [];
     if (sim) {
-      if (this.state === 'menu' && this.demoBots) {
-        this.demoBots[0].update(sim, dt);
-        this.demoBots[1].update(sim, dt);
+      if (this.state === 'menu') {
         sim.step(dt);
         this.attractTimer += dt;
         // cinematic camera: drift toward the front line
@@ -610,6 +625,51 @@ export class GameApp {
     this.audio.setMusic(0.05);
   }
 
+  // ───────────────────────────────────────────────────────────── capture tooling
+
+  /**
+   * Fast-forward a battle without drawing, frame the camera, then draw one still into the canvas.
+   * Used by scripts/render-assets.ts (dev/capture.html) to render the hero / OG / store images from the real game.
+   */
+  async captureScene(o: CaptureSceneOptions): Promise<void> {
+    this.engine.stop();
+    this.audio.suspend(true);
+    if (this.env.preset !== o.preset) {
+      this.env.setPreset(o.preset);
+      this.applyEnvLook();
+    }
+    await this.prebuild(UNIT_IDS, 0, 1);
+    if (o.stage) {
+      await this.startStage(o.stage, { playerAI: 0.6 });
+    } else {
+      this.state = 'menu';
+      this.hud?.dispose();
+      this.hud = null;
+      this.startAttract(o.seed ?? 1234);
+      this.rig.autopilot = null;
+    }
+    this.menus.hideAll();
+    this.resize();
+    const step = 1 / 30;
+    const n = Math.round(o.seconds / step);
+    for (let i = 0; i < n; i++) {
+      this.engine.renderFrame(step, false);
+      if (i % 150 === 149) await yieldFrame();
+    }
+    this.rig.panTo(o.x, true);
+    this.rig.setZoom(o.zoom, true);
+    if (o.yOff !== undefined) this.rig.setYOffset(o.yOff, true);
+    // let emitters, foam and camera settle at a normal frame rate before the still
+    for (let i = 0; i < 60; i++) this.engine.renderFrame(1 / 60, false);
+    try {
+      await this.engine.renderer.compileAsync(this.engine.scene, this.engine.camera);
+    } catch {
+      /* optional */
+    }
+    this.engine.renderFrame(1 / 60, true);
+    this.engine.renderFrame(1 / 60, true);
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -631,8 +691,3 @@ export class GameApp {
 }
 
 const NOOP_PAUSE = { resume() {}, restart() {}, settings() {}, quit() {} };
-
-export function applyTheme(pref: Settings['theme']): void {
-  const dark = pref === 'dark' || (pref === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
-  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-}
