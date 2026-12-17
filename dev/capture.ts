@@ -78,6 +78,13 @@ async function scene(): Promise<void> {
   });
   if (q.get('overlay') === '1') {
     const ov = document.getElementById('overlay')!;
+    // the game root is a fixed layer with z-index 50 (src/app/game.css): stack the poster overlay above it,
+    // and undo the landing page's header `.brand` (inline-flex row) that capture.html also pulls in
+    ov.style.zIndex = '100';
+    const st = document.createElement('style');
+    st.textContent =
+      '#overlay .brand{display:block;min-height:0;font:inherit;letter-spacing:normal;color:inherit}' + '#overlay .mark{display:block}';
+    document.head.append(st);
     if (q.has('tagline')) document.getElementById('tagline')!.textContent = q.get('tagline');
     if (q.has('chip')) document.getElementById('chip')!.textContent = q.get('chip');
     ov.classList.add('on');

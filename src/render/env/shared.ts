@@ -35,6 +35,8 @@ export function createSharedUniforms() {
     uEnvReflPass: { value: 0 },
     /** Lightning flash 0..1 */
     uEnvFlash: { value: 0 },
+    /** Distant terrain detail (see terrain.ts): x = max relief octaves, y = relief strength, z = snowline, w = enable */
+    uEnvTerrain: { value: new THREE.Vector4(7, 1, 285, 1) },
   };
 }
 export type SharedUniforms = ReturnType<typeof createSharedUniforms>;
@@ -61,6 +63,7 @@ uniform sampler2D uEnvCaustics;
 uniform vec4 uEnvCausticParams;
 uniform float uEnvReflPass;
 uniform float uEnvFlash;
+uniform vec4 uEnvTerrain;
 
 #define ENV_PI 3.14159265359
 

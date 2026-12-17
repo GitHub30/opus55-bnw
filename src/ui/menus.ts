@@ -15,11 +15,13 @@ import { STAGE_DEFS } from '../game/data/stages';
 import { getLang } from '../i18n';
 import { createLangMenu, type LangMenu } from '../i18n/langMenu';
 import { envBackground } from './art';
-import { button, el, fmtInt, fmtTime, FocusTrap, nextId, reducedMotion, setProp, VH } from './dom';
+import { button, coarsePointer, el, fmtInt, fmtTime, FocusTrap, nextId, reducedMotion, rotatedRangeDrag, rotatedRangeTouchGuard, setProp, VH } from './dom';
 import { emblem, icon, logoMark, type IconName } from './icons';
 import { createSettingsForm, type SettingsForm } from './settingsForm';
+import { createRankingPanel, type RankingPanel } from './ranking';
+import { campaignBoard, skirmishBoard } from '../app/ranking';
 
-type View = 'main' | 'campaign' | 'skirmish' | 'settings' | 'howto' | 'pause';
+type View = 'main' | 'campaign' | 'skirmish' | 'settings' | 'howto' | 'pause' | 'ranking';
 type PauseActions = { resume(): void; restart(): void; settings(): void; quit(): void };
 
 /** Skirmish difficulty steps → makeSkirmish() difficulty (0..1). */
@@ -56,10 +58,13 @@ class MenusImpl implements Menus {
   private loadingShown = false;
   private settingsForm: SettingsForm | null = null;
   private cornerLang: LangMenu | null = null;
+  private rankingPanel: RankingPanel | null = null;
   private skEnv: EnvPresetId = 'golden';
   private skDiff = 2;
   private layout = '';
   private lastFocus = new Map<View, string>();
+  private announceTimer = 0;
+  private disposed = false;
 
   constructor(
     host: HTMLElement,
@@ -132,7 +137,7 @@ class MenusImpl implements Menus {
     this.loadBar.setAttribute('aria-valuenow', String(Math.round(p * 100)));
     this.loadBar.setAttribute('aria-label', label);
     this.loadLabel.textContent = label;
-    if (!this.loadingShown) {
+    if (!this.loadingShown && !this.disposed) {
       this.loadingShown = true;
       this.loading.hidden = false;
       this.hideViews();
@@ -173,18 +178,30 @@ class MenusImpl implements Menus {
     this.loading.setAttribute('aria-label', BRAND);
   }
 
+  /** Tear down everything the menus created: listeners (document ones included), the resize observer,
+   *  the pending announcement, the focus trap, the settings form, the language picker and the DOM. */
   dispose(): void {
+    this.rankingPanel?.dispose();
+    this.rankingPanel = null;
+    if (this.disposed) return;
+    this.disposed = true;
     this.ro?.disconnect();
     for (const d of this.disposers.splice(0)) d();
+    clearTimeout(this.announceTimer);
     this.trap.release(false);
     this.settingsForm?.destroy();
+    this.settingsForm = null;
     this.cornerLang?.destroy();
+    this.cornerLang = null;
+    this.views.clear();
+    this.pauseActions = null;
     this.root.remove();
   }
 
   // ───────────────────────────────────────────────────────────── view switching
 
   private show(v: View): void {
+    if (this.disposed) return;
     const prev = this.view;
     if (prev && prev !== v) {
       const prevNode = this.views.get(prev);
@@ -260,7 +277,8 @@ class MenusImpl implements Menus {
 
   private announce(text: string): void {
     this.live.textContent = '';
-    window.setTimeout(() => {
+    clearTimeout(this.announceTimer);
+    this.announceTimer = window.setTimeout(() => {
       this.live.textContent = text;
     }, 30);
   }
@@ -274,6 +292,8 @@ class MenusImpl implements Menus {
 
   private bind(): void {
     this.on(this.root, 'click', (e) => this.onClick(e));
+    // sliders (skirmish difficulty, volumes) stay draggable in the CSS-rotated portrait fallback
+    this.disposers.push(rotatedRangeDrag(this.root));
     this.on(
       document,
       'keydown',
@@ -309,7 +329,7 @@ class MenusImpl implements Menus {
       const to = nav.dataset.nav;
       if (to === 'continue') return void this.opts.onStart(this.nextStageId());
       if (to === 'title') return void this.opts.onBackToTitle();
-      if (to === 'campaign' || to === 'skirmish' || to === 'settings' || to === 'howto') {
+      if (to === 'campaign' || to === 'skirmish' || to === 'settings' || to === 'howto' || to === 'ranking') {
         if (this.view === 'main') this.returnTo = 'main';
         return void this.show(to);
       }
@@ -392,6 +412,8 @@ class MenusImpl implements Menus {
         return this.buildHowto();
       case 'pause':
         return this.buildPause();
+      case 'ranking':
+        return this.buildRanking();
     }
   }
 
@@ -444,6 +466,7 @@ class MenusImpl implements Menus {
       item('continue', progress ? 'next' : 'play', t(progress ? 'menu.continue' : 'menu.deploy'), t('menu.continueSub', { n: nextDef.id, name: t(`stage.${nextDef.key}.name`) }), true) +
       item('campaign', 'route', t('menu.campaign'), t('menu.campaignSub')) +
       item('skirmish', 'target', t('menu.skirmish'), t('menu.skirmishSub')) +
+      item('ranking', 'star', t('ranking.title'), t('ranking.menuSub')) +
       item('settings', 'gear', t('menu.settings'), t('menu.settingsSub')) +
       item('howto', 'book', t('menu.howto'), t('menu.howtoSub')) +
       `</nav>` +
@@ -462,6 +485,18 @@ class MenusImpl implements Menus {
       placement: 'down',
       onSelect: (lang: Lang) => this.opts.onLanguage(lang),
     });
+    return node;
+  }
+
+  private buildRanking(): HTMLElement {
+    const { node, body } = this.sheet('ranking', this.t('ranking.title'));
+    const boards = [...STAGE_DEFS.map((d) => campaignBoard(d.id)), ...SKIRMISH_DIFFICULTY.map((d) => skirmishBoard(d))];
+    const first = campaignBoard(Math.max(1, this.nextStageId() - 1));
+    this.rankingPanel?.dispose();
+    const panel = createRankingPanel({ boards, board: first, nameEditor: true, limit: 20 });
+    this.rankingPanel = panel;
+    body.append(panel.el);
+    void panel.load(first);
     return node;
   }
 
@@ -493,7 +528,9 @@ class MenusImpl implements Menus {
         if (rec.bestScore) label += `. ${t('menu.bestScore')} ${fmtInt(rec.bestScore)}`;
         if (rec.bestTime) label += `. ${t('menu.bestTime')} ${fmtTime(rec.bestTime)}`;
       } else label += `. ${t('menu.notCleared')}`;
-      b.setAttribute('aria-label', label);
+      // The name is the button's own (visually hidden) content rather than an aria-label: the card shows a
+      // lot of secondary text (environment, brief, records) that does not belong in the name; the brief
+      // stays the description.
       b.setAttribute('aria-describedby', briefId);
       const records = rec?.cleared
         ? `<span class="swm-stage-rec"><span><small>${esc(t('menu.bestScore'))}</small> ${fmtInt(rec.bestScore)}</span>` +
@@ -501,16 +538,22 @@ class MenusImpl implements Menus {
           `</span>`
         : `<span class="swm-stage-rec swm-stage-rec--none">${esc(locked ? t('menu.unlockHint', { n: s.id - 1 }) : t('menu.par', { time: fmtTime(s.parTime) }))}</span>`;
       b.innerHTML =
-        `<span class="swm-stage-art" style="background:${envBackground(s.env, 46, 70)}">` +
+        `<span class="${VH}">${esc(label)}</span>` +
+        `<span class="swm-stage-art" aria-hidden="true" style="background:${envBackground(s.env, 46, 70)}">` +
         `<span class="swm-stage-no">${s.id}</span><span class="swm-stage-env">${esc(t(`env.${s.env}`))}</span>` +
         (locked ? `<span class="swm-stage-lock">${icon('lock')}</span>` : rec?.cleared ? `<span class="swm-stage-done">${icon('check')}</span>` : '') +
         `</span>` +
-        `<span class="swm-stage-body">` +
+        `<span class="swm-stage-body" aria-hidden="true">` +
         `<span class="swm-stage-name">${esc(name)}</span>` +
-        `<span class="swm-stage-brief" id="${briefId}">${esc(t(`stage.${s.key}.brief`))}</span>` +
+        `<span class="swm-stage-brief">${esc(t(`stage.${s.key}.brief`))}</span>` +
         `<span class="swm-stage-meta">${starRow(rec?.stars ?? 0)}${records}</span>` +
         `</span>`;
-      li.append(b);
+      // the description lives outside the button: Chrome would otherwise fold the referenced brief into the
+      // name it computes from the button's content
+      const desc = el('span', '', { id: briefId });
+      desc.hidden = true;
+      desc.textContent = t(`stage.${s.key}.brief`);
+      li.append(b, desc);
       list.append(li);
     }
     body.append(list);
@@ -539,6 +582,8 @@ class MenusImpl implements Menus {
       `<div class="swm-diff-ticks" aria-hidden="true">${ticks}</div></div>` +
       `<button type="button" class="swm-cta" data-act="skirmish" data-focus-key="start">${icon('play')}<span>${esc(t('menu.skirmishStart'))}</span></button>` +
       `</div></div>`;
+    const range = node.querySelector<HTMLInputElement>('.swm-diff-range');
+    if (range) rotatedRangeTouchGuard(range);
     this.syncDiff(node);
     return node;
   }
@@ -606,14 +651,18 @@ class MenusImpl implements Menus {
       ['target', t('howto.touch.special')],
     ];
     const tipIcons: IconName[] = ['surface', 'refinery', 'logistics', 'dockyard', 'barrage', 'star'];
-    body.innerHTML =
-      `<div class="swm-howto-grid">` +
+    const keyboardCard =
       `<section class="swm-card"><h3 class="swm-card-title">${icon('keyboard')}<span>${esc(t('howto.keyboard'))}</span></h3>` +
       `<table class="swm-keys"><caption class="${VH}">${esc(t('howto.controls'))}</caption><tbody>` +
       rows.map(([a, k]) => `<tr><th scope="row">${esc(a)}</th><td>${k}</td></tr>`).join('') +
-      `</tbody></table></section>` +
+      `</tbody></table></section>`;
+    const touchCard =
       `<section class="swm-card"><h3 class="swm-card-title">${icon('touch')}<span>${esc(t('howto.touch'))}</span></h3>` +
-      `<ul class="swm-list">${touch.map(([ic, s]) => `<li>${icon(ic)}<span>${esc(s)}</span></li>`).join('')}</ul></section>` +
+      `<ul class="swm-list">${touch.map(([ic, s]) => `<li>${icon(ic)}<span>${esc(s)}</span></li>`).join('')}</ul></section>`;
+    // the controls of the device in hand come first (on a phone the keyboard table alone fills the screen)
+    body.innerHTML =
+      `<div class="swm-howto-grid">` +
+      (coarsePointer() ? touchCard + keyboardCard : keyboardCard + touchCard) +
       `<section class="swm-card swm-card--wide"><h3 class="swm-card-title">${icon('hint')}<span>${esc(t('howto.tips'))}</span></h3>` +
       `<ol class="swm-list swm-list--tips">${[1, 2, 3, 4, 5, 6].map((i) => `<li>${icon(tipIcons[i - 1])}<span>${esc(t(`howto.tip${i}`))}</span></li>`).join('')}</ol></section>` +
       `</div>`;

@@ -49,15 +49,20 @@ uniform sampler2D uFoamTex;
 uniform sampler2D uFoamMap;
 uniform vec4 uFoamRect;
 uniform sampler2D uReflTex;
+uniform sampler2D uReflDepth;
 uniform mat4 uReflMatrix;
+uniform mat4 uReflInv;
 uniform float uReflStrength;
+uniform vec4 uOcean4;        // x: sub-pixel (capillary) slope variance, y: reflection taps, z: reflection exposure
+uniform sampler2D uSkyline;  // per azimuth around uSkylineC.xy: r = terrain skyline height, g = its distance
+uniform vec4 uSkylineC;      // xy: skyline centre (world x, z), z: 1 when terrain exists
 uniform sampler2D uCloudTex;
 uniform float uCloudMode;
 uniform vec3 uSunRadiance;   // glint source (light irradiance)
 uniform vec3 uSunLight;      // directional irradiance for diffuse terms
 uniform vec3 uSkyIrr;        // sky irradiance (foam ambient)
 uniform vec4 uOcean;         // detail, whitecaps, maxAmp, sun angular radius
-uniform vec4 uOcean2;        // shore x, sss strength, glint scale, rain ripples
+uniform vec4 uOcean2;        // (unused), sss strength, glint scale, rain ripples
 uniform vec4 uOcean3;        // xy: whitecap field drift (uv/s)
 uniform vec3 uShallow;
 ${ENV_COMMON_GLSL}
@@ -83,6 +88,7 @@ vec2 detailSlope(vec2 uv, float s) {
 }
 // spread: angular radius (rad) of the reflected lobe left unresolved by the normals → blurred cloud mip
 vec3 skyReflection(vec3 R, float spread) {
+  R.y = max(R.y, 0.0005);
   vec3 sky = envSkyColor(R) * envHorizonTint(R);
   vec4 cl;
   if (uCloudMode > 0.5) {
@@ -93,11 +99,148 @@ vec3 skyReflection(vec3 R, float spread) {
     float texels = spread * float(textureSize(uCloudTex, 0).y) * projectionMatrix[1][1] * 0.5;
     float lod = clamp(log2(max(texels, 1.0)), 0.0, 6.0);
     cl = inside > 0.0 ? textureLod(uCloudTex, clamp(suv, 0.001, 0.999), lod) : vec4(0.0, 0.0, 0.0, 1.0);
-    if (inside < 1.0) cl = mix(envCloud2D(R), cl, inside);
+    if (inside < 1.0) cl = mix(envCloud2DL(R, spread), cl, inside);
   } else {
-    cl = envCloud2D(R);
+    cl = envCloud2DL(R, spread);
   }
   return sky * cl.a + cl.rgb;
+}
+
+// Planar reflection (premultiplied: rgb, coverage) of what a ray leaving the sea point Pf along R meets at
+// distance 1/invS. Written as uReflMatrix · (Pf·invS + R, invS) so that very far objects (and empty sky,
+// invS → 0) project as a direction without precision loss.
+vec4 planarReflection(vec3 Pf, vec3 R, float invS, float lod) {
+  vec4 rc = uReflMatrix * vec4(Pf * invS + R, invS);
+  if (rc.w <= 1e-6) return vec4(0.0);
+  vec2 uv = rc.xy / rc.w;
+  vec2 e = min(uv, 1.0 - uv);
+  float inside = clamp(min(e.x, e.y) * 24.0, 0.0, 1.0);
+  if (inside <= 0.0) return vec4(0.0);
+  return textureLod(uReflTex, clamp(uv, 0.0005, 0.9995), lod) * inside;
+}
+
+// Distance (world units) from xz to the waterline of the Azure headland (team 0, x < 0): its front edge, the tip
+// and the +X shore receding to the back (simplified copy of the COAST polyline in fortress/headland.ts). The
+// Ember citadel (x > 0) stands offshore on caissons and the open sea behind the headland has no shore.
+float azureCoastDist(vec2 p) {
+  // bounds: the polyline's box grown by the 80-unit reach of the shallow tint (no seam where it stops)
+  if (p.x > -205.0 || p.x < -790.0 || p.y < -240.0 || p.y > 95.0) return 1e4;
+  vec2 c[15] = vec2[15](
+    vec2(-700.0, 7.2), vec2(-388.0, 7.4), vec2(-328.0, 7.6), vec2(-311.0, 6.6), vec2(-303.1, 2.0),
+    vec2(-300.9, -5.5), vec2(-302.4, -15.0), vec2(-307.6, -28.0), vec2(-318.0, -45.0), vec2(-336.0, -65.0),
+    vec2(-362.0, -87.0), vec2(-402.0, -110.0), vec2(-470.0, -132.0), vec2(-600.0, -148.0), vec2(-700.0, -152.0));
+  float d = 1e4;
+  for (int i = 0; i < 14; i++) {
+    vec2 pa = p - c[i];
+    vec2 ba = c[i + 1] - c[i];
+    float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    d = min(d, length(pa - ba * h));
+  }
+  return d;
+}
+
+// Tangent of the terrain skyline's elevation seen from the sea point Pxz along the horizontal direction d,
+// re-read once at the azimuth (from the baked centre) of the first hit for parallax; dist: its distance.
+// Returns < 0 where no terrain stands in that direction.
+float skylineTan(vec2 Pxz, vec2 d, out float dist) {
+  vec2 o = Pxz - uSkylineC.xy;
+  float b = dot(o, d);
+  float oo = dot(o, o);
+  dist = 1e4;
+  vec2 s = texture2D(uSkyline, vec2(atan(d.x, -d.y) * 0.15915494 + 0.5, 0.5)).rg;
+  float disc = b * b - oo + s.y * s.y;
+  if (disc <= 0.0) return -1.0;
+  vec2 h = o + d * (sqrt(disc) - b);
+  s = texture2D(uSkyline, vec2(atan(h.x, -h.y) * 0.15915494 + 0.5, 0.5)).rg;
+  disc = b * b - oo + s.y * s.y;
+  if (disc <= 0.0 || s.x <= 0.0) return -1.0;
+  dist = max(sqrt(disc) - b, 1.0);
+  return s.x / dist;
+}
+// Radiance of distant land (mixed rock / forest / snow, lit by sun and sky) seen through the haze from the sea.
+vec3 reflectedLand(vec3 Pf, vec2 d, float dist, float tanS) {
+  vec3 X = vec3(Pf.x + d.x * dist, tanS * dist * 0.55, Pf.z + d.y * dist);
+  vec3 nl = normalize(vec3(-d.x * 0.55, 0.8, -d.y * 0.55));
+  vec3 E = uSunLight * max(dot(nl, uEnvSunDir), 0.0) * smoothstep(-0.02, 0.08, uEnvSunDir.y) + uSkyIrr * 0.8;
+  return envHazeAir(vec3(0.16, 0.155, 0.15) * E / 3.14159265, X, Pf);
+}
+
+/**
+ * Reflected radiance of a wind-roughened sea (sky + clouds + planar scene reflection) for the resolved facet
+ * normal N, filtered over the slope variance left unresolved inside the pixel (varU: capillaries, faded
+ * normal-map layers, faded Gerstner waves). Physically:
+ *  - visible-facet bias: at grazing incidence the facets turned toward the viewer dominate, so the mean
+ *    reflected ray rises (reflects higher, darker sky) and the effective Fresnel drops;
+ *  - a normal tilt in the plane of incidence moves the reflected ray by twice the tilt in elevation, a
+ *    sideways tilt only by ~2·tilt·sin(grazing): reflections smear into vertical streaks, integrated here
+ *    with a few taps along elevation (planar target: mip-filtered horizontally, depth-aware parallax).
+ * Without the planar pass (low / medium quality) low rays toward the land reflect the baked terrain skyline
+ * (hazy land) instead of the bright horizon sky.
+ * Returns the reflected radiance; F (out) is the facet-averaged Fresnel factor.
+ */
+vec3 roughReflection(vec3 P, vec3 V, vec3 N, float varU, out float F) {
+  float NV = clamp(dot(N, V), 1e-3, 1.0);
+  float sinT = sqrt(max(1.0 - NV * NV, 1e-6));
+  float sig = sqrt(max(varU, 1e-6));
+  // mean slope (toward the viewer) of the visible sub-pixel facets: E[s·w]/E[w], w = max(0, tanθ + s)
+  float tanT = NV / sinT;
+  float shiftS = sig * 1.25 / (1.0 + 1.25 * tanT / sig);
+  F = fresnelWater(clamp(NV + shiftS * sinT, 1e-3, 1.0));
+  vec3 R = reflect(-V, N);
+  // rays sent below the horizon by facets tilted away hit the next wave: reflect them back up
+  R.y = abs(R.y);
+  R = normalize(vec3(R.x, R.y + 2.0 * shiftS + 0.004, R.z));
+  // elevation spread (2σ in the plane of incidence) and the much smaller azimuthal spread
+  float sv = 2.0 * sig * 0.85;
+  float sh = 2.0 * sig * max(V.y, 0.05) + 0.002;
+  int taps = int(uOcean4.y + 0.5);
+  float pxPerRad = projectionMatrix[1][1] * 0.5;   // texels per radian / texture height
+  // planar reflection: distance of the reflected object (depth of the flat-mirror texel) for parallax
+  vec3 Pf = vec3(P.x, 0.0, P.z);
+  float invS = 0.0;
+  float lodP = 0.0;
+  bool planar = uReflStrength > 0.0;
+  if (planar) {
+    vec4 rc0 = uReflMatrix * vec4(Pf, 1.0);
+    vec2 uv0 = clamp(rc0.xy / rc0.w, 0.0, 1.0);
+    float zb = textureLod(uReflDepth, uv0, 0.0).r;
+    vec4 wo = uReflInv * vec4(uv0 * 2.0 - 1.0, zb * 2.0 - 1.0, 1.0);
+    vec3 X = wo.xyz / wo.w;
+    invS = zb >= 0.99999 ? 0.0 : 1.0 / max(length(X - Pf), 1.0);
+    float texH = float(textureSize(uReflTex, 0).y);
+    float spacing = taps > 1 ? sv * 2.0 / float(taps) : 0.0;
+    lodP = log2(max(max(sh, spacing * 0.6) * texH * pxPerRad, 1.0));
+  }
+  // no planar pass: distant land from the baked skyline (all taps share the azimuth)
+  float tanS = -1.0;
+  vec3 landCol = vec3(0.0);
+  float tapW = taps > 1 ? sv / float(taps) : sv;
+  if (!planar && uSkylineC.z > 0.5) {
+    vec2 dh = normalize(R.xz + vec2(1e-6, 0.0));
+    float dist;
+    tanS = skylineTan(Pf.xz, dh, dist);
+    if (tanS > 0.0) landCol = reflectedLand(Pf, dh, dist, tanS);
+  }
+  vec3 acc = vec3(0.0);
+  float wsum = 0.0;
+  for (int k = 0; k < 6; k++) {
+    if (k >= taps) break;
+    // stratified offsets over ±σv (tent-weighted toward the centre)
+    float u = taps > 1 ? (float(k) + 0.5) / float(taps) * 2.0 - 1.0 : 0.0;
+    float w = 1.0 - 0.55 * abs(u);
+    vec3 Rk = normalize(vec3(R.x, max(R.y + u * sv, 0.0005), R.z));
+    vec3 c = skyReflection(Rk, sh + tapW);
+    if (planar) {
+      vec4 ob = planarReflection(Pf, Rk, invS, lodP);
+      c = c * (1.0 - ob.a * uReflStrength) + ob.rgb * uReflStrength;
+    } else if (tanS > 0.0) {
+      float e = 0.5 * tapW + 0.002;
+      c = mix(c, landCol, smoothstep(-e, e, tanS - Rk.y / max(length(Rk.xz), 1e-4)));
+    }
+    acc += c * w;
+    wsum += w;
+  }
+  return acc / wsum * uOcean4.z;
 }
 
 void main() {
@@ -155,20 +298,10 @@ void main() {
   }
 
   float NV = max(dot(N, V), 1e-3);
-  float F = fresnelWater(NV);
-  vec3 R = reflect(-V, N);
-  R.y = abs(R.y);
-  R = normalize(R + vec3(0.0, 0.004, 0.0));
-  vec3 refl = skyReflection(R, 2.0 * sqrt(vWave.z + lostDetail + 0.0004));
-
-  // planar reflection of the scene (ships, aircraft, fortresses)
-  if (uReflStrength > 0.0) {
-    vec4 rc = uReflMatrix * vec4(P.x, 0.0, P.z, 1.0);
-    vec2 ruv = rc.xy / rc.w;
-    ruv += (N.xz - Ng.xz * 0.5) * vec2(0.6, 0.35) * (6.0 / (6.0 + dist * 0.02)) * 0.06;
-    vec4 ob = texture2D(uReflTex, ruv);
-    refl = mix(refl, ob.rgb, ob.a * uReflStrength);
-  }
+  // ── reflection (sky, clouds, planar scene) filtered over the unresolved slope variance
+  float varU = vWave.z + lostDetail * 0.6 + uOcean4.x;
+  float F;
+  vec3 refl = roughReflection(P, V, N, varU, F);
 
   // ── sun / moon glints: sharp HDR lobe + broad lobe (roughness from unresolved slope variance)
   vec3 L = uEnvSunDir;
@@ -194,10 +327,9 @@ void main() {
   vec3 a = uEnvWaterAbsorb + uEnvWaterKd * m;
   vec3 up = uEnvWaterScatter * envPhase(dot(rt, uEnvRefract.xyz)) / a + uEnvWaterDeep;
   // shallow coastal shelves: turquoise, brighter
-  float shore = uOcean2.x;
-  // coastline only on the Azure headland side (x < 0); the Ember citadel stands offshore on caissons
-  float ax = max(-P.x, 0.0);
-  float shallow = smoothstep(shore - 70.0, shore + 10.0, ax);
+  // coastline only along the Azure headland (x < 0); the Ember citadel stands offshore on caissons
+  float dCoast = azureCoastDist(P.xz);
+  float shallow = 1.0 - smoothstep(4.0, 80.0, dCoast);
   up = mix(up, uShallow * (uSkyIrr.g * 0.35 + uSunLight.g * max(uEnvSunDir.y, 0.0) * 0.12) * 0.35, shallow * 0.75);
 
   // ── crest subsurface scattering (backlit thin crests glow turquoise)
@@ -226,10 +358,10 @@ void main() {
   if (fuv.x > 0.0 && fuv.x < 1.0 && fuv.y > 0.0 && fuv.y < 1.0) fm = texture2D(uFoamMap, fuv).r;
   fm = 1.0 - exp(-fm * 1.3);
   float sh = 0.0;
-  if (ax > shore - 40.0) {
-    float wob = sin(P.z * 0.35 + 1.3) * 3.0 + sin(P.z * 0.11 + 4.0) * 5.0;
-    float dshore = (shore + wob) - ax;
-    float surge = 0.5 + 0.5 * sin(t * 0.9 - ax * 0.35 + P.z * 0.05);
+  if (dCoast < 45.0) {
+    float wob = sin((P.z - P.x) * 0.35 + 1.3) * 2.0 + sin((P.z + P.x) * 0.11 + 4.0) * 3.0;
+    float dshore = dCoast + wob;
+    float surge = 0.5 + 0.5 * sin(t * 0.9 + dCoast * 0.35 + (P.z - P.x) * 0.05);
     sh = smoothstep(9.0 + surge * 6.0, 0.0, dshore) * 0.95 + smoothstep(25.0, 2.0, dshore) * 0.25;
   }
   float amount = clamp(wc + fm + sh, 0.0, 1.6);
@@ -387,8 +519,13 @@ export class Ocean {
         uFoamMap: { value: null },
         uFoamRect: { value: new THREE.Vector4(-460, -40, 1 / 920, 1 / 54) },
         uReflTex: { value: null },
+        uReflDepth: { value: null },
         uReflMatrix: { value: new THREE.Matrix4() },
+        uReflInv: { value: new THREE.Matrix4() },
         uReflStrength: { value: 0 },
+        uOcean4: { value: new THREE.Vector4(0.003, 4, 1, 0) },
+        uSkyline: { value: null as THREE.Texture | null },
+        uSkylineC: { value: new THREE.Vector4(0, 0, 0, 0) },
         uCloudTex: { value: null },
         uCloudMode: { value: 0 },
         uSunRadiance: { value: new THREE.Vector3(3, 3, 3) },

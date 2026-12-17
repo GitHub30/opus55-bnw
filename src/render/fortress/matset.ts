@@ -6,6 +6,7 @@ import * as THREE from 'three';
 import type { Team } from '../../game/ids';
 import { makeBeamMaterial, makeDepthMaterial, makeFortMaterial, makeLightMaterial, type FortUniforms } from './materials';
 import type { FortressTextures } from './textures';
+import { flagTextureHeight, nationalFlagTexture } from './flags';
 
 export type MatKey =
   | 'rock'
@@ -36,57 +37,11 @@ export interface MaterialSet {
 
 /** Livery: Azure = cool haze grey + teal; Ember = warm dark gunmetal + amber. */
 export const LIVERY = {
-  0: { paint: 0x8a949c, accent: 0x1fb5a2, concrete: 0xa29f98, flagBg: '#0f5f63', flagFg: '#5eead4' },
-  1: { paint: 0x4a4744, accent: 0xe08a12, concrete: 0x968f86, flagBg: '#6b2a0c', flagFg: '#fbbf24' },
+  0: { paint: 0x8a949c, accent: 0x1fb5a2, concrete: 0xa29f98 },
+  1: { paint: 0x4a4744, accent: 0xe08a12, concrete: 0x968f86 },
 } as const;
 
-function flagTexture(team: Team): THREE.CanvasTexture {
-  const c = document.createElement('canvas');
-  c.width = 256;
-  c.height = 160;
-  const g = c.getContext('2d')!;
-  const L = LIVERY[team];
-  g.fillStyle = L.flagBg;
-  g.fillRect(0, 0, 256, 160);
-  // hoist stripe
-  g.fillStyle = 'rgba(255,255,255,0.9)';
-  g.fillRect(0, 0, 22, 160);
-  g.strokeStyle = L.flagFg;
-  g.fillStyle = L.flagFg;
-  g.lineCap = 'round';
-  g.lineJoin = 'round';
-  if (team === 0) {
-    // Azure emblem: double wave chevron
-    g.lineWidth = 14;
-    for (let k = 0; k < 2; k++) {
-      const y = 62 + k * 34;
-      g.beginPath();
-      g.moveTo(70, y + 18);
-      g.quadraticCurveTo(105, y - 26, 140, y + 2);
-      g.quadraticCurveTo(170, y + 24, 205, y - 18);
-      g.stroke();
-    }
-  } else {
-    // Ember emblem: stylised flame over an anchor crown
-    g.beginPath();
-    g.moveTo(138, 26);
-    g.bezierCurveTo(180, 64, 176, 104, 138, 126);
-    g.bezierCurveTo(108, 108, 104, 76, 124, 58);
-    g.bezierCurveTo(124, 80, 134, 88, 140, 92);
-    g.bezierCurveTo(150, 72, 150, 50, 138, 26);
-    g.fill();
-    g.lineWidth = 10;
-    g.beginPath();
-    g.arc(138, 104, 34, Math.PI * 0.15, Math.PI * 0.85);
-    g.stroke();
-  }
-  const t = new THREE.CanvasTexture(c);
-  t.colorSpace = THREE.SRGBColorSpace;
-  t.anisotropy = 4;
-  return t;
-}
-
-export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: Team): MaterialSet {
+export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: Team, lod: 0 | 1 | 2 = 0): MaterialSet {
   const L = LIVERY[team];
   const map = new Map<MatKey, THREE.Material>();
   const all: THREE.Material[] = [];
@@ -262,13 +217,16 @@ export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: 
       metalness: 0.1,
     }),
   );
-  const flagTex = flagTexture(team);
+  // national flag (team 0: Republic of China / Taiwan, team 1: People's Republic of China): woven
+  // polyester bunting — matte, a soft grazing sheen, thin enough to glow when back-lit
   const flag = makeFortMaterial(u, {
     name: 'fortress.flag',
     color: 0xffffff,
-    roughness: 0.85,
+    roughness: 0.78,
     metalness: 0,
-    flag: { map: flagTex, pole: 0 },
+    envMapIntensity: 0.9,
+    flag: { map: nationalFlagTexture(team, flagTextureHeight(lod)), pole: 0, translucency: 0.3 },
+    physical: { sheen: 0.45, sheenRoughness: 0.55, sheenColor: 0xffffff },
     side: THREE.DoubleSide,
     vertexColors: false,
   });

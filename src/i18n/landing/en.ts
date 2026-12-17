@@ -18,6 +18,14 @@ export default {
   'meta.appDescription':
     'Free real-time naval siege strategy game in photoreal 3D. Runs in any modern web browser with WebGL 2, installs as an app and works offline.',
   'meta.howtoName': 'How to play STEELWAKE',
+  'manifest.description':
+    'Free real-time naval siege strategy game in photoreal 3D. Build warships, submarines and aircraft, push across a living ocean and break the enemy fortress. Works offline.',
+  'manifest.shot.wide':
+    'A naval battle in STEELWAKE: warships, submarines and aircraft fight across a photoreal strait',
+  'manifest.shot.narrow': 'STEELWAKE on a phone: start a battle with one tap',
+  'manifest.shortcut.name': 'Play now',
+  'manifest.shortcut.short': 'Play',
+  'manifest.shortcut.description': 'Start STEELWAKE straight away',
 
   // ── navigation
   'nav.skip': 'Skip to content',
@@ -82,7 +90,7 @@ export default {
     'Call in an artillery barrage, a cruise-missile salvo, a sonar pulse or a fleet-wide repair at exactly the right moment.',
   'features.campaign.title': 'Twelve stages, seven skies',
   'features.campaign.text':
-    'Fight from first light to nightfall through squalls, golden hours and storms, then test yourself in skirmish mode.',
+    'Fight from first light to nightfall through squalls, golden hours and storms, then test yourself in skirmish mode. Every finished battle is ranked online.',
   'features.anywhere.title': 'Play anywhere',
   'features.anywhere.text':
     'Keyboard, mouse or touch. Install it as an app, play full-screen in landscape and keep playing offline.',
@@ -93,7 +101,8 @@ export default {
   'howto.intro':
     'Battles take a few minutes. Your ships fight on their own — your job is the economy, production and timing.',
   'howto.step1.title': 'Grow your economy',
-  'howto.step1.text': 'Resources arrive every second. Upgrade the refinery early so your income keeps pace with the battle.',
+  'howto.step1.text':
+    'Supply arrives every second. Upgrade the refinery early so your income keeps pace with the battle.',
   'howto.step2.title': 'Build a balanced fleet',
   'howto.step2.text':
     'Queue surface ships, submarines and aircraft on three lines. Each one counters something different, so mix them.',
@@ -197,9 +206,13 @@ export default {
     'In Chrome or Edge, use the Install button on this page or in the address bar. On iPhone or iPad, open the Share menu in Safari and choose Add to Home Screen. The installed app opens full-screen in landscape.',
   'faq.q.save': 'Where is my progress saved?',
   'faq.a.save':
-    'Stage progress and settings are stored only in your browser on this device. Nothing is sent to a server, and clearing the site data resets your progress.',
+    'Stage progress and settings are stored only in your browser on this device; clearing the site data resets them. The only thing sent to a server is each finished battle’s result, for the online ranking.',
+  'faq.q.ranking': 'Is there an online ranking?',
+  'faq.a.ranking':
+    'Yes. Every finished battle, win or lose, is registered automatically on a world ranking for its campaign stage or skirmish difficulty, under a commander name you choose. Results of battles played offline are sent the next time you are online.',
   'faq.q.privacy': 'Does STEELWAKE use cookies or tracking?',
-  'faq.a.privacy': 'No. There are no cookies, no analytics and no third-party scripts — the game never phones home.',
+  'faq.a.privacy':
+    'No. There are no cookies, no analytics and no third-party scripts. The online ranking stores only the commander name you choose, a random player ID and each battle’s result, score, stars, time and language — no account and no IP addresses (only a one-way daily hash to stop abuse).',
 
   // ── call to action
   'cta.title': 'The strait is waiting.',
@@ -211,6 +224,7 @@ export default {
   'footer.explore': 'Explore',
   'footer.languages': 'Languages',
   'footer.credits': 'Built with three.js',
+  'footer.licenses': 'Licenses',
   'footer.privacy': 'No cookies, no tracking',
   'footer.version': 'Version',
   'footer.top': 'Back to top',

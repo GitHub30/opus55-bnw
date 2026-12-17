@@ -13,6 +13,7 @@
 import type * as THREE from 'three';
 import { Material } from 'three';
 import { ENV_COMMON_GLSL, type SharedUniforms } from './shared';
+import { TERRAIN_FRAG_GLSL, TERRAIN_PARS_GLSL } from './terrain';
 
 const KEY = 'steelwake-env-1';
 
@@ -56,12 +57,24 @@ const FRAG_FOG = /* glsl */ `
 gl_FragColor.rgb = envFog(gl_FragColor.rgb, vEnvWorldPos);
 `;
 
-export function createPatcher(shared: SharedUniforms) {
+/** Materials that get the procedural distant-terrain detail (opt-in flag, or the scenery landmass material). */
+function isTerrain(m: THREE.Material): boolean {
+  const ud = m.userData as { envTerrain?: boolean };
+  if (ud.envTerrain !== undefined) return ud.envTerrain;
+  return m.name === 'scenery.land' && (m as THREE.MeshStandardMaterial).isMeshStandardMaterial === true;
+}
+
+/**
+ * @param onTerrainDraw called (from the material's onBeforeRender) with every object drawn with a terrain
+ *        material, so the environment can refine its geometry / bake its skyline outside the render.
+ */
+export function createPatcher(shared: SharedUniforms, onTerrainDraw?: (object: THREE.Object3D) => void) {
   const uniforms = shared as unknown as Record<string, THREE.IUniform>;
   function patch<T extends THREE.Material>(m: T): T {
     const ud = m.userData as { envPatched?: boolean };
     if (ud.envPatched) return m;
     ud.envPatched = true;
+    const terrain = isTerrain(m);
     const prevCompile = m.onBeforeCompile;
     const prevKey = m.customProgramCacheKey;
     m.onBeforeCompile = function (shader, renderer) {
@@ -72,7 +85,10 @@ export function createPatcher(shared: SharedUniforms) {
       vs = vs.replace('#include <common>', '#include <common>\n' + VERT_PARS);
       if (vs.includes('#include <fog_vertex>')) vs = vs.replace('#include <fog_vertex>', '#include <fog_vertex>\n' + VERT_MAIN);
       else vs = vs.replace(/}\s*$/, VERT_MAIN + '\n}');
-      fs = fs.replace('#include <common>', '#include <common>\n' + FRAG_PARS);
+      fs = fs.replace('#include <common>', '#include <common>\n' + FRAG_PARS + (terrain ? TERRAIN_PARS_GLSL : ''));
+      if (terrain && fs.includes('#include <normal_fragment_maps>')) {
+        fs = fs.replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n' + TERRAIN_FRAG_GLSL);
+      }
       if (fs.includes('#include <lights_fragment_end>')) {
         fs = fs.replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\n' + FRAG_LIGHTS);
       }
@@ -86,8 +102,15 @@ export function createPatcher(shared: SharedUniforms) {
     const defaultKey = prevKey === Material.prototype.customProgramCacheKey;
     const prevSrc = prevCompile === Material.prototype.onBeforeCompile ? '' : prevCompile.toString();
     m.customProgramCacheKey = function (this: THREE.Material) {
-      return (defaultKey ? prevSrc : prevKey.call(this)) + '|' + KEY;
+      return (defaultKey ? prevSrc : prevKey.call(this)) + '|' + KEY + (terrain ? '|terrain' : '');
     };
+    if (terrain && onTerrainDraw) {
+      const prevDraw = m.onBeforeRender;
+      m.onBeforeRender = function (renderer, scene, camera, geometry, object, group) {
+        prevDraw.call(this, renderer, scene, camera, geometry, object, group);
+        onTerrainDraw(object);
+      };
+    }
     m.needsUpdate = true;
     return m;
   }

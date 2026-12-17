@@ -64,6 +64,13 @@ body {
 :is(h1, h2, h3, h4):lang(ja) {
   word-break: auto-phrase;
 }
+/* short table cells (controls): no one-character last line, and (ja) no break inside a word or phrase */
+dd {
+  text-wrap: pretty;
+}
+dd:lang(ja) {
+  word-break: auto-phrase;
+}
 img,
 svg,
 picture {
@@ -417,6 +424,24 @@ html[data-theme-pref='dark'] .theme-btn .i-moon {
 }
 .hero-copy {
   max-width: 40rem;
+}
+@media (max-width: 767px) {
+  /* phones: the copy sits over the brightest mist of the render, wherever the text happens to wrap — a
+     scrim that follows the copy block (fades in just above the eyebrow) keeps every line ≥ 4.5:1 */
+  .hero-copy {
+    position: relative;
+  }
+  .hero-copy::before {
+    content: '';
+    position: absolute;
+    z-index: -1;
+    top: -56px;
+    bottom: 0;
+    left: -50vw;
+    right: -50vw;
+    background: linear-gradient(180deg, rgba(2, 7, 12, 0), rgba(2, 7, 12, 0.62) 56px);
+    pointer-events: none;
+  }
 }
 .eyebrow {
   display: inline-flex;
@@ -1024,6 +1049,21 @@ html[data-theme-pref='dark'] .theme-btn .i-moon {
   from {
     opacity: 0;
     transform: translateY(10px);
+  }
+}
+/* short landscape phones: the hero's Play / How to play buttons sit bottom-left (they end ≈ 355px from
+   the left edge), so toasts move to the bottom-right corner, narrow enough to stay clear of them */
+@media (max-height: 520px) and (orientation: landscape) {
+  .toasts {
+    left: auto;
+    right: calc(12px + var(--sw-safe-right));
+    bottom: calc(12px + var(--sw-safe-bottom));
+    width: clamp(190px, calc(100vw - 380px - var(--sw-safe-right)), 360px);
+    transform: none;
+  }
+  .toast {
+    padding: 10px 8px 10px 14px;
+    font-size: 0.9rem;
   }
 }
 .start-prompt {

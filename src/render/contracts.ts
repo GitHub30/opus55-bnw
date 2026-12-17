@@ -38,6 +38,8 @@ export interface QualitySettings {
   smaa: boolean;
   /** Vignette / grain / grade pass. */
   grade: boolean;
+  /** Minimum render pixel ratio (supersampling on low-DPI screens): max(devicePixelRatio, this), capped by maxPixelRatio. */
+  supersample?: number;
 }
 
 export const QUALITY_PRESETS: Record<QualityLevel, QualitySettings> = {
@@ -59,7 +61,7 @@ export const QUALITY_PRESETS: Record<QualityLevel, QualitySettings> = {
   ultra: {
     level: 'ultra', maxPixelRatio: 2, shadows: true, shadowMapSize: 4096, reflections: true,
     oceanDetail: 1.35, clouds: true, underwaterFx: true, particleBudget: 14000, modelLod: 0,
-    bloom: true, msaa: 4, smaa: false, grade: true,
+    bloom: true, msaa: 4, smaa: false, grade: true, supersample: 1.5,
   },
 };
 

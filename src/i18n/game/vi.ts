@@ -73,8 +73,8 @@ export default {
   'upgrade.defense.desc': 'Kích hoạt thêm tháp pháo của pháo đài.',
   'upgrade.defense.effect': '{value} tháp pháo',
   'upgrade.tech.name': 'Công nghệ',
-  'upgrade.tech.desc': 'Mở khóa đơn vị cấp 2, rồi cấp 3.',
-  'upgrade.tech.effect': 'Cấp {value}',
+  'upgrade.tech.desc': 'Mở khóa đơn vị bậc 2, rồi bậc 3.',
+  'upgrade.tech.effect': 'Bậc {value}',
 
   // ── đòn đặc biệt
   'special.barrage.name': 'Pháo kích',
@@ -106,7 +106,8 @@ export default {
   'stage.redHorizon.name': 'Chân trời đỏ',
   'stage.redHorizon.brief': 'Lúc hoàng hôn, tuần dương hạm, tàu ngầm và máy bay cùng tấn công. Đọc đội hình của chúng và khắc chế.',
   'stage.wolfpack.name': 'Bầy sói',
-  'stage.wolfpack.brief': 'Biển động và một bầy tàu ngầm được tàu khu trục che chắn. Cấp 3 đã mở: tung ra những đòn nặng ký nhất.',
+  'stage.wolfpack.brief':
+    'Biển động và một bầy tàu ngầm được tàu khu trục che chắn. Bậc 3 đã mở: tung ra những đòn nặng ký nhất.',
   'stage.carrierStrike.name': 'Đột kích mẫu hạm',
   'stage.carrierStrike.brief': 'Cụm tàu sân bay Ember đang áp sát. Bắn hạ UAV của nó và đánh chìm tàu sân bay trước khi nó vào tầm.',
   'stage.stormFront.name': 'Mặt trận bão',
@@ -162,7 +163,7 @@ export default {
   'hud.longPressHint': 'Nhấn giữ một nút để xem chi tiết',
   'hud.queued': '{n} đang chờ',
   'hud.building': 'Đang đóng, {pct}%',
-  'hud.tier': 'Cấp {n}',
+  'hud.tier': 'Bậc {n}',
   'hud.locked': 'Đã khóa',
   'hud.needTech': 'Cần Công nghệ cấp {n}',
   'hud.notInStage': 'Không có trong màn này',
@@ -349,7 +350,7 @@ export default {
 
   // ── thông báo
   'toast.upgraded': '{name} đã lên cấp {level}',
-  'toast.techUnlocked': 'Đã mở khóa đơn vị cấp {level}',
+  'toast.techUnlocked': 'Đã mở khóa đơn vị bậc {level}',
   'toast.enemyCapital': 'Phát hiện chiến hạm chủ lực của địch',
   'toast.fortressCritical': 'Pháo đài nguy kịch!',
   'toast.enemyWave': 'Đợt tấn công của địch đang tới',

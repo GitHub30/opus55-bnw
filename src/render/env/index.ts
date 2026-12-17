@@ -32,6 +32,7 @@ import { FoamMap } from './foam';
 import { PlanarReflection } from './reflection';
 import { Underwater } from './underwater';
 import { Weather } from './weather';
+import { TerrainSystem } from './terrain';
 
 export { PRESETS } from './presets';
 
@@ -93,7 +94,11 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
   const foam = new FoamMap(waves, lowSpec);
   ou.uFoamMap.value = foam.target.texture;
   (ou.uFoamRect.value as THREE.Vector4).copy(foam.rect);
-  const patch = createPatcher(shared);
+  // far landmasses: geometry refined per quality, skyline baked for the sea's non-planar reflections
+  const terrain = new TerrainSystem(0, LANE_Z);
+  ou.uSkyline.value = terrain.skyline;
+  ou.uSkylineC.value = terrain.skylineInfo;
+  const patch = createPatcher(shared, (o) => terrain.note(o));
   const seabed = new Seabed({ lowSpec, sand: textures.sand, sandNormal: textures.sandNormal });
   for (const m of seabed.materials) patch(m);
   const underwater = new Underwater(shared, lowSpec ? 700 : 2000);
@@ -175,6 +180,12 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
     // reflections
     if (q.reflections && !reflection) reflection = new PlanarReflection();
     if (!q.reflections) ou.uReflStrength.value = 0;
+    // distant terrain relief octaves (pixel-footprint faded; fewer on small GPUs)
+    shared.uEnvTerrain.value.x = q.level === 'low' ? 4 : q.level === 'medium' ? 5 : q.level === 'high' ? 7 : 8;
+    // distant terrain mesh refinement: target edge length (world units) of the subdivided landmasses
+    terrain.setDetail(q.level === 'low' ? Infinity : q.level === 'medium' ? 20 : q.level === 'high' ? 10 : 7);
+    // rough-sea reflection taps along elevation (vertical-streak filtering)
+    (ou.uOcean4.value as THREE.Vector4).y = q.level === 'low' ? 2 : q.level === 'medium' ? 3 : q.level === 'high' ? 4 : 5;
     // underwater effects
     underwater.group.visible = q.underwaterFx;
     shared.uEnvCausticParams.value.x = q.underwaterFx ? current.water.caustics : 0;
@@ -332,6 +343,8 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
     (ou.uOcean2.value as THREE.Vector4).set(305, p.night ? 0.5 : 1, p.glint, p.rain * 0.6);
     const wdir = deg(p.sea.windDir);
     (ou.uOcean3.value as THREE.Vector4).set(Math.cos(wdir) * (1.2 / 61), Math.sin(wdir) * (1.2 / 61), 0, 0);
+    // slope variance of the capillary / short gravity waves no pixel resolves (Cox–Munk-like, grows with wind)
+    (ou.uOcean4.value as THREE.Vector4).x = 0.0008 + 0.002 * p.sea.detail * p.sea.detail + 0.004 * p.sea.whitecaps;
     setVec(ou.uShallow, w.shallow);
     (ou.uSunLight.value as THREE.Vector3).copy(lightIrr);
     (ou.uSunRadiance.value as THREE.Vector3).copy(lightIrr);
@@ -451,6 +464,7 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
     preparedFrame = frameNo;
     preparing = true;
     try {
+      terrain.update();
       camera.updateMatrixWorld();
       const cx = camera.matrixWorld.elements[12];
       heightField.render(r, cx, WORLD.zFront);
@@ -483,7 +497,9 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
           },
         );
         ou.uReflTex.value = reflection.target.texture;
+        ou.uReflDepth.value = reflection.target.depthTexture;
         (ou.uReflMatrix.value as THREE.Matrix4).copy(reflection.textureMatrix);
+        (ou.uReflInv.value as THREE.Matrix4).copy(reflection.inverseMatrix);
         ou.uReflStrength.value = 1;
       } else {
         ou.uReflStrength.value = 0;
@@ -621,6 +637,7 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
       cloudPass?.dispose();
       noise3D?.dispose();
       reflection?.dispose();
+      terrain.dispose();
       sun.shadow.map?.dispose();
       sun.dispose();
       hemi.dispose();

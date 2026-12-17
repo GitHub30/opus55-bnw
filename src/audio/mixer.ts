@@ -11,6 +11,10 @@
  *   music bus ─► musicVerb ─────────┘
  *   uwSend  (gain = sfx volume) ──► lowpass ─► underwater convolver ─► uwReturn ─► trim
  *
+ *   stream ─► streamVol (music volume) ─► drive   (streamed, already mastered music — the result tracks:
+ *                                                   no trim / compressor / reverb, but the soft limiter,
+ *                                                   master volume and mute still apply)
+ *
  * The DC blocker (1st-order IIR high-pass, fc ≈ 10 Hz) removes the slow offset that decaying sub-bass
  * drops and asymmetric transients leave behind, so the limiter's headroom is never wasted on DC.
  * Master volume is applied AFTER the limiter, so whatever the mix does the output peak stays ≤ 0.98·volume.
@@ -47,6 +51,11 @@ export interface Mixer {
   readonly ambience: GainNode;
   /** Music engine output goes here (ducking stage → music volume bus). */
   readonly musicIn: GainNode;
+  /**
+   * Streamed, already mastered music (result tracks): scaled by the music volume, then straight into the
+   * soft limiter (unity below its 0.7 knee), so master volume and mute apply but the compressor does not.
+   */
+  readonly stream: GainNode;
   /** Reverb sends (pre-scaled by the sfx volume). */
   readonly seaSend: GainNode;
   readonly uwSend: GainNode;
@@ -57,6 +66,8 @@ export interface Mixer {
   duckMusic(db: number, hold: number, release: number): void;
   /** Attach an analyser after the master (sandbox meters). */
   analyser(): AnalyserNode;
+  /** Analyser on the streamed-music bus after the music volume (diagnostics). */
+  streamAnalyser(): AnalyserNode;
   dispose(): void;
 }
 
@@ -101,6 +112,10 @@ export function createMixer(ctx: BaseAudioContext, out: AudioNode = ctx.destinat
   musicIn.connect(musicDuck);
   musicDuck.connect(music);
   music.connect(trim);
+  const stream = g(1);
+  const streamVol = g(1);
+  stream.connect(streamVol);
+  streamVol.connect(drive);
 
   // shared outdoor reverb (sfx + music)
   const seaVerb = ctx.createConvolver();
@@ -131,6 +146,7 @@ export function createMixer(ctx: BaseAudioContext, out: AudioNode = ctx.destinat
   uwReturn.connect(trim);
 
   let meter: AnalyserNode | null = null;
+  let streamMeter: AnalyserNode | null = null;
   let duckLevel = 1;
   let duckUntil = 0;
 
@@ -149,6 +165,7 @@ export function createMixer(ctx: BaseAudioContext, out: AudioNode = ctx.destinat
     ui,
     ambience,
     musicIn,
+    stream,
     seaSend,
     uwSend,
     compressor,
@@ -157,6 +174,7 @@ export function createMixer(ctx: BaseAudioContext, out: AudioNode = ctx.destinat
       const sfxG = sliderGain(v.sfx);
       ramp(master.gain, v.muted ? 0 : sliderGain(v.master), immediate);
       ramp(music.gain, sliderGain(v.music), immediate);
+      ramp(streamVol.gain, sliderGain(v.music), immediate);
       ramp(sfx.gain, sfxG, immediate);
       ramp(ui.gain, sfxG, immediate);
       ramp(ambience.gain, sfxG * AMBIENCE_SCALE, immediate);
@@ -183,8 +201,17 @@ export function createMixer(ctx: BaseAudioContext, out: AudioNode = ctx.destinat
       }
       return meter;
     },
+    streamAnalyser() {
+      if (!streamMeter) {
+        streamMeter = ctx.createAnalyser();
+        streamMeter.fftSize = 2048;
+        streamMeter.smoothingTimeConstant = 0.6;
+        streamVol.connect(streamMeter);
+      }
+      return streamMeter;
+    },
     dispose() {
-      for (const n of [trim, dcBlock, compressor, drive, limiter, master, sfx, ui, ambience, musicIn, musicDuck, music, seaVerb, seaSend, musicVerb, seaReturn, uwSend, uwLp, uwVerb, uwReturn, meter]) {
+      for (const n of [trim, dcBlock, compressor, drive, limiter, master, sfx, ui, ambience, musicIn, musicDuck, music, stream, streamVol, seaVerb, seaSend, musicVerb, seaReturn, uwSend, uwLp, uwVerb, uwReturn, meter, streamMeter]) {
         try {
           n?.disconnect();
         } catch {

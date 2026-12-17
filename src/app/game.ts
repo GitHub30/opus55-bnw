@@ -1,6 +1,13 @@
 /**
  * GameApp — owns the renderer, the 3D world, the simulation, input, HUD, menus and audio.
  * States: loading → menu (attract-mode battle behind the main menu) → playing ⇄ paused → result.
+ *
+ * Robustness:
+ *  - Browser/OS Back is routed here by src/app/main.ts (BackGuard → handleBack()).
+ *  - WebGL context loss stops the frame loop, pauses the battle and shows a localized notice; on restore
+ *    every GPU-backed part of the world is rebuilt (baked render targets do not survive a loss) while the
+ *    CPU-only simulation — the battle in progress — is kept.
+ *  - dispose() releases everything (menus, HUD, listeners, GPU resources, the GL context).
  */
 import * as THREE from 'three';
 import { createEngine, type Engine } from '../render/engine';
@@ -16,12 +23,17 @@ import type { SimEvent, Simulation, StageDef } from '../game/types';
 import { WORLD } from '../game/world';
 import { createHud } from '../ui/hud';
 import { createMenus } from '../ui/menus';
-import { createAudio } from '../audio';
+import { createAudio, type AudioEngineExt } from '../audio';
+import { campaignBoard, ranking, skirmishBoard } from './ranking';
+import { createRankingPanel } from '../ui/ranking';
 import { applyTheme, settings } from './settings';
 import { progress } from './progress';
 import { enterGameMode, exitGameMode, isFullscreen, landscape, toggleFullscreen } from './platform';
 import { getLang, loadNamespace, setLang, t } from '../i18n';
-import type { AudioEngine, Hud, Lang, Menus, ResultInfo, Settings } from './contracts';
+import { bootText } from '../i18n/boot';
+import { FocusTrap } from '../ui/dom';
+import type { Hud, Lang, Menus, ResultInfo, Settings } from './contracts';
+import type { BackResult } from './backGuard';
 import { CameraRig } from './camera';
 import { InputController } from './input';
 import { WorldView } from './world';
@@ -31,8 +43,24 @@ import './game.css';
 type State = 'loading' | 'menu' | 'playing' | 'result';
 
 const PLAYER: Team = 0;
+/** Camera zoom of the title-screen battle (1 = the in-game default framing). */
+const ATTRACT_ZOOM = 0.85;
+/** Models used by the title-screen battle (pre-built behind the loading screen). */
+const ATTRACT_UNITS = UNIT_IDS.filter((u) => u !== 'missileSub' && u !== 'carrier');
 const yieldFrame = () => new Promise<void>((r) => requestAnimationFrame(() => r()));
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** WebGL 2 probe; the probe's own context is released right away (browsers cap live contexts). */
+function webgl2Available(): boolean {
+  try {
+    const gl = document.createElement('canvas').getContext('webgl2');
+    if (!gl) return false;
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function resolveQuality(level: Settings['quality'], renderer: THREE.WebGLRenderer): QualitySettings {
   const lv: QualityLevel = level === 'auto' ? autoQuality(renderer) : level;
@@ -78,7 +106,7 @@ export class GameApp {
   private rig!: CameraRig;
   private world!: WorldView;
   private input!: InputController;
-  private audio!: AudioEngine;
+  private audio!: AudioEngineExt;
   private menus!: Menus;
   private hud: Hud | null = null;
   private sim: Simulation | null = null;
@@ -99,6 +127,24 @@ export class GameApp {
   /** Second commander for the attract battle (Ember side driven by the same autopilot as Azure). */
   private attractAI: AIController | null = null;
   private frontScratch: number[] = [];
+  /** Busiest stretch of the lane (see actionFocus), refreshed a few times per second. */
+  private focusX: number | null = null;
+  private focusTimer = 0;
+  /** Stage play: the camera rides with the battle until the player moves it themselves. */
+  private follow = false;
+  /** Unsubscribes the environment's before-render hook (reflections). */
+  private offEnvHook: (() => void) | null = null;
+  /** init() has built the world and started the frame loop. */
+  private ready = false;
+  /** WebGL context loss: lost flag, generation (bumped on every loss / dispose to abort a rebuild in flight). */
+  private gpuLost = false;
+  private gpuGen = 0;
+  /** The context came back while a load (init / stage) was running: rebuild when it finishes. */
+  private rebuildPending = false;
+  /** Environment preset to rebuild after a context loss (the world may already be torn down). */
+  private gpuPreset: EnvPresetId | null = null;
+  private gpuNotice: HTMLElement | null = null;
+  private gpuTrap: FocusTrap | null = null;
 
   constructor(private readonly opts: GameAppOptions) {
     this.root = opts.root;
@@ -113,7 +159,7 @@ export class GameApp {
     root.innerHTML = '';
     this.canvas = document.createElement('canvas');
     this.canvas.className = 'sw-canvas';
-    this.canvas.setAttribute('aria-label', 'Battle view');
+    this.canvas.setAttribute('aria-label', bootText('view.label'));
     this.canvas.tabIndex = -1;
     this.hudLayer = document.createElement('div');
     this.hudLayer.className = 'sw-hud-layer';
@@ -128,6 +174,7 @@ export class GameApp {
     this.cleanups.push(() => landscape.disable());
 
     await loadNamespace('game', getLang());
+    if (this.disposed) return;
     this.menus = createMenus(this.menuLayer, {
       t,
       settings,
@@ -139,71 +186,34 @@ export class GameApp {
     this.menus.showLoading(0.02, t('menu.loading'));
 
     // renderer
-    const probe = document.createElement('canvas');
-    if (!probe.getContext('webgl2')) {
+    if (!webgl2Available()) {
       this.menus.showLoading(1, t('menu.noWebgl'));
       throw new Error('WebGL2 not available');
     }
     this.engine = createEngine(this.canvas, { quality: QUALITY_PRESETS.medium, adaptive: !this.opts.capture });
+    this.bindContextLoss();
     const quality = this.opts.capture
       ? { ...QUALITY_PRESETS[this.opts.capture.quality] }
       : resolveQuality(settings.get().quality, this.engine.renderer);
     this.engine.setQuality(quality);
     this.rig = new CameraRig(this.engine.camera);
     this.rig.shakeEnabled = settings.get().cameraShake && !matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const deps = () => ({ renderer: this.engine.renderer, scene: this.engine.scene, camera: this.engine.camera, quality: this.engine.quality });
     this.resize();
     await yieldFrame();
+    if (this.disposed) return;
 
-    this.menus.showLoading(0.12, t('menu.loadingOcean'));
-    const firstEnv: EnvPresetId = this.opts.stage ? STAGES[Math.max(0, this.opts.stage - 1)]?.env ?? 'golden' : 'golden';
-    this.env = createEnvironment(deps(), firstEnv);
-    const offBefore = this.engine.onBeforeRender((r, s, c) => this.env.beforeRender(r, s, c));
-    this.cleanups.push(offBefore);
-    this.applyEnvLook();
-    await yieldFrame();
-
-    this.menus.showLoading(0.3, t('menu.loadingFleet'));
-    this.lib = createModelLibrary(deps());
-    this.units = createUnitRenderer(deps(), this.lib, this.env);
-    this.engine.scene.add(this.units.group);
-    await yieldFrame();
-
-    this.menus.showLoading(0.45, t('menu.loadingFortress'));
-    this.forts = [createFortress(deps(), 0), createFortress(deps(), 1)];
-    for (const f of this.forts) {
-      this.engine.scene.add(f.group);
-      for (const m of f.materials()) this.env.patchMaterial(m);
-    }
-    await yieldFrame();
-    this.scenery = createScenery(deps());
-    this.engine.scene.add(this.scenery.group);
-    for (const m of this.scenery.materials()) this.env.patchMaterial(m);
-
-    this.menus.showLoading(0.6, t('menu.loadingFx'));
-    this.fx = createFx(deps(), this.env);
-    this.engine.scene.add(this.fx.group);
+    const deepStage = this.deepLinkStage();
+    const firstEnv: EnvPresetId = deepStage ? (STAGES[deepStage - 1]?.env ?? 'golden') : 'golden';
     this.audio = createAudio(settings);
-    this.world = new WorldView({
-      env: this.env,
-      units: this.units,
-      fx: this.fx,
-      forts: this.forts,
-      audio: this.audio,
-      rig: this.rig,
-      settings: () => settings.get(),
-    });
-    await yieldFrame();
+    if (!(await this.buildWorld(firstEnv, true))) return;
 
     // pre-build the models used by the attract battle
-    await this.prebuild(UNIT_IDS.filter((u) => u !== 'missileSub' && u !== 'carrier'), 0.6, 0.85);
+    await this.prebuild(ATTRACT_UNITS, 0.6, 0.85);
+    if (this.disposed) return;
 
     this.menus.showLoading(0.88, t('menu.loadingShaders'));
-    try {
-      await this.engine.renderer.compileAsync(this.engine.scene, this.engine.camera);
-    } catch {
-      /* compileAsync is an optimisation only */
-    }
+    await this.warmShaders();
+    if (this.disposed) return;
 
     // input
     this.input = new InputController(this.canvas, this.rig, (x, y) => landscape.toLocal(x, y), {
@@ -219,18 +229,150 @@ export class GameApp {
       targetConfirm: (x) => this.targetConfirm(x),
       targetCancel: () => this.cancelTargeting(),
       gesture: () => this.audio.unlock(),
+      camera: () => {
+        this.follow = false;
+      },
     });
     this.input.attach();
     this.cleanups.push(() => this.input.detach());
 
     this.bindPlatform();
     this.engine.onFrame((f) => this.frame(f));
-    this.engine.start();
+    this.ready = true;
+    if (!this.gpuLost) this.engine.start();
 
     this.menus.showLoading(1, t('menu.ready'));
     await sleep(120);
-    if (this.opts.stage) await this.startStage(this.opts.stage);
-    else this.enterMenu();
+    if (this.disposed) return;
+    if (deepStage) await this.startStage(deepStage);
+    else {
+      this.enterMenu();
+      this.afterLoad();
+    }
+  }
+
+  /**
+   * ?stage=n deep link: honoured only for a stage the player has already unlocked, so a link can never
+   * skip (and, by winning it, unlock) the campaign. Anything else opens the main menu.
+   */
+  private deepLinkStage(): number | null {
+    const id = this.opts.stage;
+    if (!id || !Number.isInteger(id) || !STAGE_DEFS.some((s) => s.id === id)) return null;
+    return id <= progress.unlocked() ? id : null;
+  }
+
+  /**
+   * Create every GPU-backed part of the 3D world (environment, models, fortresses, scenery, FX) and the
+   * WorldView that maps the simulation onto it. Used by init() and after a WebGL context loss.
+   * Returns false when the app was disposed (or the context lost again) meanwhile.
+   */
+  private async buildWorld(preset: EnvPresetId, report: boolean): Promise<boolean> {
+    const gen = this.gpuGen;
+    const alive = () => !this.disposed && gen === this.gpuGen;
+    const step = (p: number, key: string) => {
+      if (report) this.menus.showLoading(p, t(key));
+    };
+    const deps = () => ({ renderer: this.engine.renderer, scene: this.engine.scene, camera: this.engine.camera, quality: this.engine.quality });
+
+    step(0.12, 'menu.loadingOcean');
+    this.env = createEnvironment(deps(), preset);
+    this.offEnvHook = this.engine.onBeforeRender((r, s, c) => this.env.beforeRender(r, s, c));
+    this.applyEnvLook();
+    await yieldFrame();
+    if (!alive()) return false;
+
+    step(0.3, 'menu.loadingFleet');
+    this.lib = createModelLibrary(deps());
+    this.units = createUnitRenderer(deps(), this.lib, this.env);
+    this.engine.scene.add(this.units.group);
+    this.builtModels.clear();
+    await yieldFrame();
+    if (!alive()) return false;
+
+    step(0.45, 'menu.loadingFortress');
+    this.forts = [createFortress(deps(), 0), createFortress(deps(), 1)];
+    for (const f of this.forts) {
+      this.engine.scene.add(f.group);
+      for (const m of f.materials()) this.env.patchMaterial(m);
+    }
+    await yieldFrame();
+    if (!alive()) return false;
+    this.scenery = createScenery(deps());
+    this.engine.scene.add(this.scenery.group);
+    for (const m of this.scenery.materials()) this.env.patchMaterial(m);
+
+    step(0.6, 'menu.loadingFx');
+    this.fx = createFx(deps(), this.env);
+    this.engine.scene.add(this.fx.group);
+    this.world = new WorldView({
+      env: this.env,
+      units: this.units,
+      fx: this.fx,
+      forts: this.forts,
+      audio: this.audio,
+      rig: this.rig,
+      settings: () => settings.get(),
+    });
+    await yieldFrame();
+    return alive();
+  }
+
+  /** Dispose the 3D world built by buildWorld() (also safe on a partially built one). */
+  private teardownWorld(): void {
+    this.offEnvHook?.();
+    this.offEnvHook = null;
+    const safe = (what: string, f: () => void) => {
+      try {
+        f();
+      } catch (err) {
+        console.warn(`[steelwake] ${what} dispose failed`, err);
+      }
+    };
+    const fx = this.fx as FxSystem | undefined;
+    const units = this.units as UnitRendererExt | undefined;
+    const lib = this.lib as ModelLibrary | undefined;
+    const forts = this.forts as FortressVisual[] | undefined;
+    const scenery = this.scenery as SceneryVisual | undefined;
+    const env = this.env as Environment | undefined;
+    if (fx) safe('fx', () => (fx.group.removeFromParent(), fx.dispose()));
+    if (units) safe('units', () => (units.group.removeFromParent(), units.dispose()));
+    if (lib) safe('models', () => lib.dispose());
+    for (const f of forts ?? []) safe('fortress', () => (f.group.removeFromParent(), f.dispose()));
+    if (scenery) safe('scenery', () => (scenery.group.removeFromParent(), scenery.dispose()));
+    if (env) safe('environment', () => env.dispose());
+    this.fx = undefined as never;
+    this.units = undefined as never;
+    this.lib = undefined as never;
+    this.forts = undefined as never;
+    this.scenery = undefined as never;
+    this.env = undefined as never;
+    this.world = undefined as never;
+    this.builtModels.clear();
+  }
+
+  /**
+   * Compile the scene's shader programs ahead of the first frame (an optimisation only). Never waits
+   * forever: compileAsync polls program status, which a lost context never reports — give up on a context
+   * loss, on dispose, or after 20 s and let the first frames compile the rest.
+   */
+  private async warmShaders(): Promise<void> {
+    const gen = this.gpuGen;
+    const t0 = performance.now();
+    let timer = 0;
+    const giveUp = new Promise<void>((resolve) => {
+      const poll = (): void => {
+        if (this.disposed || gen !== this.gpuGen || performance.now() - t0 > 20000) resolve();
+        else timer = window.setTimeout(poll, 200);
+      };
+      timer = window.setTimeout(poll, 200);
+    });
+    try {
+      await Promise.race([this.engine.renderer.compileAsync(this.engine.scene, this.engine.camera).then(() => undefined), giveUp]);
+    } catch {
+      /* optional */
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private applyEnvLook(): void {
@@ -239,7 +381,7 @@ export class GameApp {
     this.engine.setBloom(this.env.bloomStrength);
   }
 
-  private async prebuild(types: readonly UnitTypeId[], from: number, to: number): Promise<void> {
+  private async prebuild(types: readonly UnitTypeId[], from: number, to: number, report = true): Promise<void> {
     const lod = this.engine.quality.modelLod;
     const todo = types.filter((u) => !this.builtModels.has(`${u}:${lod}`));
     for (let i = 0; i < todo.length; i++) {
@@ -248,8 +390,9 @@ export class GameApp {
       // also build + upload the coarser screen-size LODs now, behind the loading screen
       this.units.prepare([u]);
       this.builtModels.add(`${u}:${lod}`);
-      this.menus.showLoading(from + ((to - from) * (i + 1)) / todo.length, t('menu.loadingFleet'));
+      if (report) this.menus.showLoading(from + ((to - from) * (i + 1)) / todo.length, t('menu.loadingFleet'));
       await yieldFrame();
+      if (this.disposed) return;
     }
     // make sure every material (incl. lazily created ones) is patched
     for (const m of this.lib.allMaterials()) this.env.patchMaterial(m);
@@ -286,6 +429,8 @@ export class GameApp {
     if (this.opts.capture) return;
     const q = resolveQuality(settings.get().quality, this.engine.renderer);
     this.engine.setQuality(q);
+    // while the GL context is lost the world is rebuilt from engine.quality on restore
+    if (this.gpuLost || !this.env) return;
     this.env.setQuality(q);
     this.fx.setQuality(q);
     this.units.setLod(q.modelLod);
@@ -301,7 +446,22 @@ export class GameApp {
   private updateInsets(): void {
     const { width, height } = landscape.size();
     const ins = this.hud && this.state !== 'menu' ? this.hud.insets() : { top: 0, bottom: 0, left: 0, right: 0 };
+    // title screen: frame the battle in the open water beside the menu column, not behind it
+    if (this.state === 'menu') ins.left = Math.min(width * 0.45, this.menuColumnRight());
     this.rig.setViewport(width, height, ins);
+  }
+
+  /** Right edge (game-root px, rotation-safe) of the main menu column, 0 when it is not shown. */
+  private menuColumnRight(): number {
+    if (!this.menus?.visible) return 0;
+    let n = this.menuLayer.querySelector<HTMLElement>('.swm-main:not([hidden]) .swm-main-col');
+    if (!n || !n.offsetWidth) return 0;
+    let x = n.offsetWidth;
+    while (n && n !== this.root) {
+      x += n.offsetLeft;
+      n = n.offsetParent as HTMLElement | null;
+    }
+    return x + 12;
   }
 
   // ───────────────────────────────────────────────────────────── menu / attract mode
@@ -326,8 +486,10 @@ export class GameApp {
     const base = makeSkirmish(env, 0.5);
     const def: StageDef = {
       ...base,
-      playerStart: { ...base.playerStart, resources: 2600, income: base.playerStart.income * 3.2, fortressHp: 40000 },
-      enemyStart: { ...base.enemyStart, resources: 2600, income: base.enemyStart.income * 4.4, fortressHp: 40000, techLevel: 3, defense: 2 },
+      // Ember fields fewer, pricier tier-3 hulls and spends on specials: it needs the richer purse to keep
+      // both fleets on the water (≈ 20 units alive on average, the fleets in contact ~85 % of the time).
+      playerStart: { ...base.playerStart, resources: 2600, income: base.playerStart.income * 4, fortressHp: 40000 },
+      enemyStart: { ...base.enemyStart, resources: 2600, income: base.enemyStart.income * 7, fortressHp: 40000, techLevel: 3, defense: 2 },
     };
     const sim = createSimulation(def, { seed, playerAI: 0.6, enemyAI: false });
     this.sim = sim;
@@ -341,41 +503,127 @@ export class GameApp {
     sim.drainEvents();
     this.world.reset();
     this.world.attract = true;
-    const front = this.battleFront(-160);
-    this.rig.autopilot = { x: front, zoom: 0.9 };
+    this.focusX = null;
+    const front = this.actionFocus(-160);
+    this.rig.autopilot = { x: front, zoom: ATTRACT_ZOOM };
     this.rig.panTo(front, true);
-    this.rig.setZoom(0.9, true);
+    this.rig.setZoom(ATTRACT_ZOOM, true);
+    this.rig.resetVertical(true);
     this.attractTimer = 0;
   }
 
-  /** Median x of the living units (the busiest part of the lane). */
-  private battleFront(fallback: number): number {
-    if (!this.sim) return fallback;
+  /**
+   * Lane x of the busiest stretch of the battle: the window of about one screen width holding the most
+   * units, where both fleets meeting (and shells in the air) count extra and ships that have only just
+   * left their own fortress count less. Sticky: the previous focus is kept unless another stretch is
+   * clearly busier, so the camera does not hop between skirmishes.
+   */
+  private actionFocus(fallback: number): number {
+    const sim = this.sim;
+    if (!sim) return fallback;
+    const half = Math.max(30, this.rig.viewWidth * 0.42);
     const xs = this.frontScratch;
     xs.length = 0;
-    for (const u of this.sim.units) if (u.alive) xs.push(u.x);
-    if (!xs.length) return fallback;
-    xs.sort((a, b) => a - b);
-    return xs[xs.length >> 1];
+    for (const u of sim.units) if (u.alive) xs.push(u.x);
+    if (!xs.length) return this.focusX ?? fallback;
+    const score = (c: number): number => {
+      let a = 0;
+      let e = 0;
+      for (const u of sim.units) {
+        if (!u.alive || Math.abs(u.x - c) > half) continue;
+        let w = u.domain === 'air' ? 0.8 : u.type === 'battleship' || u.type === 'carrier' || u.type === 'missileSub' ? 1.6 : 1;
+        // fresh reinforcements still under their own fortress are not where the battle is
+        if ((u.team === 0 ? -u.x : u.x) > WORLD.fortressFrontX - 75) w *= 0.35;
+        if (u.team === 0) a += w;
+        else e += w;
+      }
+      let p = 0;
+      for (const q of sim.projectiles) if (q.alive && Math.abs(q.x - c) <= half) p++;
+      // (+ a slight pull toward mid-lane, where the fleets meet, to break near-ties)
+      return a + e + 1.5 * Math.min(a, e) + 0.12 * Math.min(p, 40) - 0.002 * Math.abs(c);
+    };
+    let best = -1;
+    let bestX = xs[0];
+    for (const x of xs) {
+      const sc = score(x);
+      if (sc > best) {
+        best = sc;
+        bestX = x;
+      }
+    }
+    if (this.focusX !== null && score(this.focusX) >= best - Math.max(0.6, 0.25 * best)) bestX = this.focusX;
+    // centre on the units of the chosen window, not on the unit that anchored it
+    let sum = 0;
+    let n = 0;
+    for (const x of xs)
+      if (Math.abs(x - bestX) <= half) {
+        sum += x;
+        n++;
+      }
+    return n ? sum / n : bestX;
   }
 
   private async changeLanguage(lang: Lang): Promise<void> {
     await setLang(lang, { persist: true, updateUrl: true });
     await loadNamespace('game', lang);
+    if (this.disposed) return;
     this.menus.relabel();
     this.hud?.relabel();
+    this.canvas.setAttribute('aria-label', bootText('view.label'));
+    if (this.gpuNotice) this.showGpuNotice(this.gpuNotice.dataset.restoring === '1');
   }
 
   async exitToTitle(): Promise<void> {
+    if (this.disposed) return;
     if (isFullscreen()) await exitGameMode().catch(() => {});
     this.dispose();
     this.opts.onExit();
   }
 
+  // ───────────────────────────────────────────────────────────── browser / OS Back
+
+  /**
+   * Back button / gesture while the game runs (wired up by src/app/main.ts through BackGuard).
+   * Never loses a battle: in battle it opens the pause dialog; in menus it acts like Escape (one level
+   * up — from the pause dialog that resumes the battle); on the result screen it returns to the main
+   * menu. Only from the main menu itself does Back leave the game for the title page ('leave').
+   */
+  handleBack(): BackResult {
+    if (this.disposed) return 'leave';
+    if (this.gpuLost || this.state === 'loading') return 'stay';
+    if (this.state === 'playing' && !this.paused) {
+      this.togglePause(true);
+      return 'stay';
+    }
+    if (this.state === 'result') {
+      this.enterMenu();
+      return 'stay';
+    }
+    if (this.escape()) return 'stay';
+    if (this.state === 'menu') {
+      void this.exitToTitle();
+      return 'leave';
+    }
+    // paused battle whose dialog did not take the key: make sure the pause dialog is up
+    this.togglePause(true);
+    return 'stay';
+  }
+
+  /** Deliver an Escape key press to the focused element (menus, popovers, dropdowns); true if handled. */
+  private escape(): boolean {
+    const target = (document.activeElement as HTMLElement | null) ?? document.body;
+    const ev = new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true, composed: true });
+    target.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  }
+
   // ───────────────────────────────────────────────────────────── stages
 
-  async startStage(stageId: number, o?: { skirmish?: { env: EnvPresetId; difficulty: number }; playerAI?: number }): Promise<void> {
+  async startStage(stageId: number, o?: { skirmish?: { env: EnvPresetId; difficulty: number }; playerAI?: number; seed?: number }): Promise<void> {
+    // (no world while it is being rebuilt after a context loss — the notice blocks the UI meanwhile)
+    if (this.disposed || !this.env) return;
     this.audio.unlock();
+    this.audio.stopResultTrack();
     if (settings.get().autoFullscreen && !isFullscreen()) enterGameMode().catch(() => {});
     this.skirmish = o?.skirmish ?? null;
     const def = this.skirmish
@@ -384,6 +632,7 @@ export class GameApp {
     this.state = 'loading';
     this.menus.showLoading(0.05, t('menu.loadingStage'));
     await yieldFrame();
+    if (this.disposed) return;
     if (this.env.preset !== def.env) {
       this.env.setPreset(def.env);
       this.applyEnvLook();
@@ -391,8 +640,9 @@ export class GameApp {
     const roster = new Set<UnitTypeId>(def.enemyRoster);
     for (const u of UNIT_IDS) roster.add(u);
     await this.prebuild([...roster], 0.1, 0.9);
+    if (this.disposed) return;
 
-    this.sim = createSimulation(def, { seed: (def.id * 7919 + Math.floor(performance.now())) >>> 0, playerAI: o?.playerAI });
+    this.sim = createSimulation(def, { seed: (o?.seed ?? def.id * 7919 + Math.floor(performance.now())) >>> 0, playerAI: o?.playerAI });
     this.stage = def;
     this.attractAI = null;
     this.world.reset();
@@ -400,6 +650,9 @@ export class GameApp {
     this.rig.autopilot = null;
     this.rig.panTo(-WORLD.fortressFrontX + 40, true);
     this.rig.setZoom(1, true);
+    this.rig.resetVertical(true);
+    this.focusX = null;
+    this.follow = true;
     this.paused = false;
     this.resultShown = false;
     this.resultAt = 0;
@@ -422,7 +675,10 @@ export class GameApp {
         cancelTargeting: () => this.cancelTargeting(),
         togglePause: () => this.togglePause(),
         setSpeed: (s) => this.setSpeed(s),
-        jumpCamera: (x) => this.rig.panTo(x),
+        jumpCamera: (x) => {
+          this.follow = false;
+          this.rig.panTo(x);
+        },
         restart: () => void this.startStage(def.id, this.skirmish ? { skirmish: this.skirmish } : undefined),
         quit: () => this.enterMenu(),
         nextStage: () => {
@@ -440,6 +696,9 @@ export class GameApp {
     this.audio.setAmbience(def.env);
     this.audio.setMusic(0.15);
     if (def.id === 1 && !this.skirmish) this.hud.toast(t('tutorial.welcome'), 'info');
+    this.audio.prepareResultTracks();
+    void ranking.flush();
+    this.afterLoad();
   }
 
   private icons(): Partial<Record<UnitTypeId, string>> {
@@ -534,6 +793,8 @@ export class GameApp {
 
   private togglePause(force?: boolean): void {
     if (this.state !== 'playing') return;
+    // no resuming (hotkey, HUD) while the GL context is lost: the battle continues once the view is back
+    if (this.gpuLost && !(force ?? !this.paused)) return;
     this.paused = force ?? !this.paused;
     this.cancelTargeting();
     this.hud?.setPaused(this.paused);
@@ -570,9 +831,9 @@ export class GameApp {
         this.attractAI?.update(dt);
         sim.step(dt);
         this.attractTimer += dt;
-        // cinematic camera: drift toward the front line
-        const front = this.battleFront(-150);
-        const sweep = Math.sin(this.attractTimer * 0.05) * 60;
+        // cinematic camera: ride with the busiest part of the battle, drifting gently around it
+        const front = this.focusX ?? this.actionFocus(-150);
+        const sweep = Math.sin(this.attractTimer * 0.07) * this.rig.viewWidth * 0.12;
         if (this.rig.autopilot) this.rig.autopilot.x = Math.max(-300, Math.min(300, front + sweep));
         if (sim.result !== 'playing' || this.attractTimer > 600) this.startAttract(undefined, 20);
       } else if (this.state === 'playing' && !this.paused) {
@@ -583,6 +844,7 @@ export class GameApp {
     }
 
     this.input?.update(dt);
+    if (sim) this.frameCamera(sim, dt);
     this.insetTimer -= dt;
     if (this.insetTimer <= 0) {
       this.insetTimer = 0.5;
@@ -612,6 +874,19 @@ export class GameApp {
       if (!this.resultAt) this.resultAt = f.time + 4;
       if (f.time >= this.resultAt && !this.resultShown) this.showResult(sim);
     }
+  }
+
+  /** Battle focus + automatic vertical framing (a few times per second; the rig eases between updates). */
+  private frameCamera(sim: Simulation, dt: number): void {
+    this.focusTimer -= dt;
+    if (this.focusTimer > 0) return;
+    this.focusTimer = 0.25;
+    if (this.state === 'menu' || this.follow) this.focusX = this.actionFocus(this.focusX ?? this.rig.x);
+    if (this.state === 'playing' && this.follow && !this.paused) {
+      if (sim.result !== 'playing') this.follow = false;
+      else if (this.focusX !== null) this.rig.panTo(this.focusX);
+    }
+    this.rig.frameContent(sim.units);
   }
 
   private gameEvents(events: SimEvent[]): void {
@@ -656,6 +931,24 @@ export class GameApp {
     this.hud?.showResult(info);
     this.audio.play(result === 'victory' ? 'victory' : 'defeat');
     this.audio.setMusic(0.05);
+    this.submitRanking(info);
+  }
+
+  /** Register the finished battle in the online ranking and show the board on the result screen. */
+  private submitRanking(info: ResultInfo): void {
+    const hud = this.hud;
+    if (!hud?.mountRanking) return;
+    const board = this.skirmish ? skirmishBoard(this.skirmish.difficulty) : campaignBoard(info.stageId);
+    const panel = createRankingPanel({ board, nameEditor: true, limit: 10 });
+    hud.mountRanking(panel.el);
+    panel.loading();
+    void ranking
+      .submit({ board, result: info.result, score: info.score, stars: info.stars, time: info.time }, 10)
+      .then((view) => {
+        if (!panel.el.isConnected) return;
+        if (view) panel.show(view);
+        else void ranking.board(board, 10).then((v) => panel.el.isConnected && panel.show(v, { queued: true }));
+      });
   }
 
   // ───────────────────────────────────────────────────────────── capture tooling
@@ -673,7 +966,8 @@ export class GameApp {
     }
     await this.prebuild(UNIT_IDS, 0, 1);
     if (o.stage) {
-      await this.startStage(o.stage, { playerAI: 0.6 });
+      await this.startStage(o.stage, { playerAI: 0.6, seed: o.seed });
+      this.follow = false;
     } else {
       this.state = 'menu';
       this.hud?.dispose();
@@ -689,10 +983,18 @@ export class GameApp {
       this.engine.renderFrame(step, false);
       if (i % 150 === 149) await yieldFrame();
     }
-    const x = Number.isFinite(o.x) ? o.x : this.battleFront(-100);
-    this.rig.panTo(x, true);
     this.rig.setZoom(o.zoom, true);
+    this.rig.update(0);
+    this.focusX = null;
+    const x = Number.isFinite(o.x) ? o.x : this.actionFocus(-100);
+    this.rig.panTo(x, true);
     if (o.yOff !== undefined) this.rig.setYOffset(o.yOff, true);
+    else {
+      this.rig.resetVertical();
+      this.rig.update(0);
+      this.rig.frameContent(this.sim?.units ?? []);
+      this.rig.snapVertical();
+    }
     // let emitters, foam and camera settle at a normal frame rate before the still
     for (let i = 0; i < 60; i++) this.engine.renderFrame(1 / 60, false);
     try {
@@ -704,20 +1006,151 @@ export class GameApp {
     this.engine.renderFrame(1 / 60, true);
   }
 
+  // ───────────────────────────────────────────────────────────── WebGL context loss
+
+  private bindContextLoss(): void {
+    const canvas = this.canvas;
+    const lost = (e: Event): void => {
+      e.preventDefault(); // ask the browser to restore the context
+      this.onContextLost();
+    };
+    const restored = (): void => void this.onContextRestored();
+    canvas.addEventListener('webglcontextlost', lost);
+    canvas.addEventListener('webglcontextrestored', restored);
+    this.cleanups.push(() => {
+      canvas.removeEventListener('webglcontextlost', lost);
+      canvas.removeEventListener('webglcontextrestored', restored);
+    });
+  }
+
+  /** GPU reset / reclaimed memory: freeze everything (the sim only steps inside the frame loop). */
+  private onContextLost(): void {
+    if (this.disposed) return;
+    this.gpuGen++; // aborts a rebuild in flight
+    this.gpuLost = true;
+    this.rebuildPending = false;
+    this.engine.stop();
+    // Free the dead GPU objects now: while the context is lost deletes are silent no-ops, after a restore
+    // each one logs "object does not belong to this context". (Not while a load is still using them —
+    // recoverGraphics() tears down then.) The composer's targets/passes are rebuilt for the same reason.
+    if (this.ready && this.state !== 'loading' && this.env) {
+      this.gpuPreset = this.env.preset;
+      this.teardownWorld();
+      this.engine.setQuality(this.engine.quality);
+    }
+    if (this.state === 'playing' && !this.paused) {
+      this.paused = true;
+      this.cancelTargeting();
+      this.hud?.setPaused(true);
+      this.audio?.setMusic(0.1);
+    }
+    this.showGpuNotice(false);
+  }
+
+  private async onContextRestored(): Promise<void> {
+    if (this.disposed || !this.gpuLost) return;
+    // a load (init / stage) is still running on the old objects: rebuild when it is done (afterLoad)
+    if (!this.ready || this.state === 'loading') {
+      this.rebuildPending = true;
+      this.showGpuNotice(true);
+      return;
+    }
+    await this.recoverGraphics();
+  }
+
+  /** End of init() / startStage(): run a rebuild that was deferred while loading. */
+  private afterLoad(): void {
+    if (this.gpuLost && this.rebuildPending) void this.recoverGraphics();
+  }
+
+  /**
+   * Re-create everything that lived on the lost context — the environment bakes (PMREM, atmosphere LUT,
+   * clouds, textures), models, fortresses, scenery and the FX atlas — and keep the battle: the simulation
+   * is CPU-only, the WorldView re-creates unit visuals from it. A battle comes back paused.
+   */
+  private async recoverGraphics(): Promise<void> {
+    this.rebuildPending = false;
+    const gen = this.gpuGen;
+    const alive = () => !this.disposed && gen === this.gpuGen;
+    this.showGpuNotice(true);
+    const preset: EnvPresetId = this.env?.preset ?? this.gpuPreset ?? this.stage?.env ?? 'golden';
+    const attract = this.state === 'menu';
+    if (this.env) this.teardownWorld();
+    this.gpuPreset = preset;
+    try {
+      if (!(await this.buildWorld(preset, false))) return;
+      this.world.attract = attract;
+      await this.prebuild(attract ? ATTRACT_UNITS : UNIT_IDS, 0, 1, false);
+      if (!alive()) return;
+      await this.warmShaders();
+      if (!alive()) return;
+    } catch (err) {
+      // leave the notice (and its Reload button) up
+      console.error('[steelwake] could not rebuild the graphics', err);
+      return;
+    }
+    this.gpuLost = false;
+    this.gpuPreset = null;
+    this.focusTimer = 0;
+    this.resize();
+    this.hideGpuNotice();
+    this.engine.start();
+    // the player resumes deliberately
+    if (this.state === 'playing') this.togglePause(true);
+  }
+
+  /** Modal notice over the (black) view while the context is lost / being rebuilt. */
+  private showGpuNotice(restoring: boolean): void {
+    let n = this.gpuNotice;
+    if (!n) {
+      n = document.createElement('div');
+      n.className = 'sw-gpu-notice';
+      n.setAttribute('role', 'alertdialog');
+      n.setAttribute('aria-modal', 'true');
+      n.setAttribute('aria-labelledby', 'sw-gpu-title');
+      n.setAttribute('aria-describedby', 'sw-gpu-text');
+      n.innerHTML =
+        '<div class="sw-gpu-card"><h2 id="sw-gpu-title"></h2><p id="sw-gpu-text"></p>' +
+        '<p class="sw-gpu-status" role="status" aria-live="polite"></p><button type="button"></button></div>';
+      const reload = n.querySelector('button') as HTMLButtonElement;
+      reload.addEventListener('click', () => location.reload());
+      this.root.append(n);
+      this.gpuNotice = n;
+      this.gpuTrap = new FocusTrap();
+      this.gpuTrap.activate(n, reload);
+    }
+    n.dataset.restoring = restoring ? '1' : '0';
+    (n.querySelector('#sw-gpu-title') as HTMLElement).textContent = bootText('gpu.title');
+    (n.querySelector('#sw-gpu-text') as HTMLElement).textContent = bootText('gpu.text');
+    (n.querySelector('.sw-gpu-status') as HTMLElement).textContent = restoring ? bootText('gpu.restoring') : '';
+    (n.querySelector('button') as HTMLElement).textContent = bootText('gpu.reload');
+  }
+
+  private hideGpuNotice(): void {
+    this.gpuTrap?.release(!this.disposed);
+    this.gpuTrap = null;
+    this.gpuNotice?.remove();
+    this.gpuNotice = null;
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.gpuGen++;
+    this.ready = false;
     for (const c of this.cleanups.splice(0)) c();
+    this.hideGpuNotice();
     this.hud?.dispose();
+    this.hud = null;
+    // menus own document listeners, a focus trap, a ResizeObserver and the language/settings widgets
+    (this.menus as Menus | undefined)?.dispose();
     this.engine?.stop();
     this.audio?.dispose();
-    this.fx?.dispose();
-    this.units?.dispose();
-    this.lib?.dispose();
-    for (const f of this.forts ?? []) f.dispose();
-    this.scenery?.dispose();
-    this.env?.dispose();
+    this.teardownWorld();
     this.engine?.dispose();
+    this.sim = null;
+    this.attractAI = null;
+    this.stage = null;
     this.root.innerHTML = '';
     this.root.hidden = true;
     this.root.classList.remove('sw-game');

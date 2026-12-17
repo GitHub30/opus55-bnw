@@ -289,6 +289,33 @@ export async function runSuite(o: SuiteOptions = {}): Promise<SuiteReport> {
     }
   }
 
+  // ── 4b. streamed-music bus (result tracks): unity below the limiter knee, no compressor, music volume and
+  //        mute apply, peak-safe when overdriven
+  {
+    const probe = async (amp: number, music: number, muted: boolean) => {
+      const ctx = newCtx(0.5, sr);
+      const core = setup(ctx, 5);
+      core.mixer.setVolumes({ master: 1, music, sfx: 1, muted }, true);
+      const osc = ctx.createOscillator();
+      osc.frequency.value = 440;
+      const g = ctx.createGain();
+      g.gain.value = amp;
+      osc.connect(g);
+      g.connect(core.mixer.stream);
+      osc.start(0);
+      return bufferStats((await render(ctx)).buf);
+    };
+    const unity = await probe(0.5, 1, false);
+    const half = await probe(0.5, 0.5, false);
+    const hot = await probe(3, 1, false);
+    const muted = await probe(0.5, 1, true);
+    check(
+      'stream bus (result tracks)',
+      Math.abs(unity.peak - 0.5) < 0.02 && Math.abs(half.peak - 0.125) < 0.01 && hot.peak <= LIMIT_CEILING && hot.nonFinite === 0 && muted.peak < 1e-4,
+      `0.5 sine → peak ${fmt(unity.peak, 3)} · music 50 % → ${fmt(half.peak, 3)} · +9.5 dBFS → ${fmt(hot.peak, 3)} · muted → ${muted.peak.toExponential(1)}`,
+    );
+  }
+
   // ── 5. music at three intensities
   const music: Row[] = [];
   const musicBufs: AudioBuffer[] = [];

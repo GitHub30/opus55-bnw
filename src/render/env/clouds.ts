@@ -59,27 +59,41 @@ float clHG(float mu, float g) {
 float clRemap(float v, float a, float b, float c, float d) {
   return c + (v - a) / max(b - a, 1e-4) * (d - c);
 }
-/** x: coverage 0..1 (fraction of sky ≈ uCloudA.x), y: cell field (for deck undulation). */
-vec2 clCoverage(vec2 xz) {
+/**
+ * x: coverage 0..1 (fraction of sky ≈ uCloudA.x), y: cell field (for deck undulation). lod: weather-map
+ * mip (pre-filtered coverage for wide footprints, e.g. reflections off a rough sea).
+ */
+vec2 clCoverageL(vec2 xz, float lod) {
   vec2 uv = (xz + uCloudC.xy) / (26000.0 * uCloudB.y) + uCloudC.w * 0.173;
-  vec4 w = texture2D(uWeather, uv);
-  vec4 w2 = texture2D(uWeather, uv * 3.3 + 0.41);
+  vec4 w = textureLod(uWeather, uv, lod);
+  vec4 w2 = textureLod(uWeather, uv * 3.3 + 0.41, lod + 1.7);
   float raw = w.r * 0.45 + w.g * 0.42 + w2.g * 0.08 + w2.b * 0.05;
   float c = uCloudA.x;
   float th = 0.66 - 0.34 * c - smoothstep(0.92, 1.0, c) * 0.2;
-  return vec2(smoothstep(th, th + 0.1 + 0.08 * uCloudB.x, raw), w.g);
+  // a wide ramp: the density model erodes cells progressively toward their rim (rounded, noise-shaped flanks)
+  return vec2(smoothstep(th - 0.05, th + 0.17 + 0.02 * uCloudB.x, raw), w.g);
 }
+vec2 clCoverage(vec2 xz) { return clCoverageL(xz, 0.0); }
 
-/** Cheap single-layer clouds: premultiplied colour + transmittance. */
-vec4 envCloud2D(vec3 dir) {
+/**
+ * Cheap single-layer clouds: premultiplied colour + transmittance. spread: angular radius (rad) of the
+ * direction cone to average over (0 for a single ray): selects a pre-filtered weather-map mip.
+ */
+vec4 envCloud2DL(vec3 dir, float spread) {
   if (dir.y <= 0.002 || uCloudA.x <= 0.001) return vec4(0.0, 0.0, 0.0, 1.0);
   float hMid = uCloudA.z + uCloudA.w * 0.45;
   float t = clShell(dir, hMid);
   vec2 xz = dir.xz * t;
-  float d = clCoverage(xz).x;
+  // footprint on the layer (stretched along the view by 1/sin(elevation)) in weather-map texels
+  float lod = 0.0;
+  if (spread > 0.0) {
+    float texelW = 26000.0 * uCloudB.y / float(textureSize(uWeather, 0).x);
+    lod = log2(max(t * spread / max(dir.y, 0.06) / texelW, 1.0));
+  }
+  float d = clCoverageL(xz, lod).x;
   // self shadowing toward the sun (projected offset in the layer)
   vec2 so = uEnvSunDir.xz / max(uEnvSunDir.y, 0.08);
-  float ds = clCoverage(xz + so * (uCloudA.w * 0.35)).x;
+  float ds = clCoverageL(xz + so * (uCloudA.w * 0.35), lod).x;
   float slant = 1.0 / max(dir.y, 0.12);
   float od = d * uCloudA.y * (2.5 + 2.0 * uCloudB.x) * mix(1.0, slant, 0.35);
   float T = exp(-od);
@@ -105,6 +119,7 @@ vec4 envCloud2D(vec3 dir) {
   rgb = rgb + cirCol * smoothstep(0.0, 0.06, dir.y) * (1.0 - a);
   return vec4(rgb, (1.0 - a) * (1.0 - ac));
 }
+vec4 envCloud2D(vec3 dir) { return envCloud2DL(dir, 0.0); }
 `;
 
 // ─────────────────────────────────────────────────────────────── 3D noise volume
@@ -224,6 +239,12 @@ uniform vec2 uBufSize;
 #include <cloudcommon>
 
 // colH (out): normalised height of the cloud column above the sample × coverage (→ diffuse occlusion)
+//
+// Density model (Schneider-style): the 3D Perlin–Worley noise SHAPES the cloud everywhere and the weather-map
+// coverage ERODES it (remap(shape · profile, 1 − coverage, 1) · coverage). The previous model extruded the
+// 2D coverage map with a height profile and only let the noise nibble at the edges: inside covered areas the
+// density saturated at 1, so cells rendered as solid columns with vertical walls and flat lids at the slab
+// top — seen side-on from sea level they read as soft rectangles with straight vertical / horizontal edges.
 float clDensityC(vec3 p, float hf, float lod, out float colH) {
   colH = 0.0;
   vec2 cv = clCoverage(p.xz);
@@ -231,24 +252,25 @@ float clDensityC(vec3 p, float hf, float lod, out float colH) {
   if (cov <= 0.002) return 0.0;
   float layer = uCloudB.x;
   // stratiform decks: undulating base, thickness following the cell field (dark thick rolls, lighter seams);
-  // cumulus: towers taller where coverage is strong
+  // cumulus: domed tops whose height follows coverage and the cell field (never one flat lid)
   float h = clamp(hf - (0.5 - cv.y) * 0.22 * layer, 0.0, 1.0);
-  float topH = mix(0.28 + 0.72 * cov, 0.16 + 0.84 * cv.y * cv.y, layer);
+  float topH = mix(0.2 + 0.8 * cov * (0.5 + 0.5 * cv.y), 0.16 + 0.84 * cv.y * cv.y, layer);
   colH = max(topH - h, 0.0) * cov;
-  float prof = smoothstep(0.0, mix(0.05, 0.14, layer), h) * (1.0 - smoothstep(topH * mix(0.42, 0.62, layer), topH, h));
-  float base = cov * prof;
-  if (base <= 0.002) return 0.0;
+  // rounded base, anvil-free dome toward the top
+  float prof = smoothstep(0.0, mix(0.1, 0.14, layer), h) * (1.0 - smoothstep(topH * mix(0.3, 0.62, layer), topH, h));
+  if (prof <= 0.002) return 0.0;
   vec3 q = (p + vec3(uCloudC.x, 0.0, uCloudC.y) * 1.15 + vec3(0.0, uTimeC * 0.4, 0.0)) / (4200.0 * uCloudB.y);
   vec4 n = texture(uNoise3D, q);
-  float shape = clRemap(n.r, -(1.0 - n.g), 1.0, 0.0, 1.0);
-  float d = clamp(clRemap(base, 1.0 - shape * 0.92, 1.0, 0.0, 1.0), 0.0, 1.0);
-  // decks are not uniform slabs: denser and thinner patches inside (visible as structure on the base)
-  d *= mix(1.0, 0.25 + 0.75 * shape, layer * 0.85);
-  if (lod < 0.5 && d > 0.0 && d < 0.4) {
+  float shape = clamp(clRemap(n.r, -(1.0 - n.g), 1.0, 0.0, 1.0), 0.0, 1.0);
+  // decks keep a continuous (patchy) sheet; cumulus may break up completely
+  shape = mix(shape, 0.45 + 0.55 * shape, layer);
+  float base = shape * prof;
+  float d = clamp(clRemap(base, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0) * cov;
+  if (lod < 0.5 && d > 0.0 && d < 0.45) {
     // fine erosion of the wispy edges (skipped for far / light samples): billowy at the top, wispy at the base
     vec4 n2 = texture(uNoise3D, q * 4.7 + 0.17);
     float hfreq = mix(n2.g, 1.0 - n2.g, clamp(h * 4.0, 0.0, 1.0));
-    d = clamp(clRemap(d, hfreq * 0.3, 1.0, 0.0, 1.0), 0.0, 1.0);
+    d = clamp(clRemap(d, hfreq * 0.32, 1.0, 0.0, 1.0), 0.0, 1.0);
   }
   return d;
 }
@@ -373,6 +395,7 @@ export class CloudPass {
   readonly material: THREE.ShaderMaterial;
   private readonly lastProj = new THREE.Matrix4();
   private readonly lastRot = new THREE.Matrix4();
+  private lastTime = -1e9;
   private band = 0;
   private bands = 3;
   private scale = 0.5;
@@ -427,13 +450,18 @@ export class CloudPass {
       this.target.setSize(w, h);
       this.dirty = true;
     }
-    // projection / rotation changes invalidate the whole buffer
+    // projection changes, rotations larger than a fraction of a buffer texel (the handheld camera sway is
+    // far below that) and time jumps (captures fast-forwarding the battle, resumed tabs) invalidate the
+    // whole buffer; otherwise only one interleaved band is refreshed per frame
     _rot.extractRotation(camera.matrixWorld);
-    if (!_eq(this.lastProj, camera.projectionMatrix) || !_eq(this.lastRot, _rot)) {
+    const texelAngle = (2 * Math.atan(1 / Math.max(camera.projectionMatrix.elements[5], 1e-6))) / h;
+    const maxAngle = 0.35 * texelAngle;
+    if (!_eq(this.lastProj, camera.projectionMatrix) || _angle(this.lastRot, _rot) > maxAngle || Math.abs(time - this.lastTime) > 0.25) {
       this.lastProj.copy(camera.projectionMatrix);
       this.lastRot.copy(_rot);
       this.dirty = true;
     }
+    this.lastTime = time;
     const u = this.material.uniforms;
     u.uProjInv.value.copy(camera.projectionMatrixInverse);
     u.uCamWorld.value.copy(_rot);
@@ -468,6 +496,17 @@ export class CloudPass {
 
 const _v2 = new THREE.Vector2();
 const _rot = new THREE.Matrix4();
+/** Largest angle (rad) between the corresponding basis vectors of two rotation matrices. */
+function _angle(a: THREE.Matrix4, b: THREE.Matrix4): number {
+  const x = a.elements;
+  const y = b.elements;
+  let c = 1;
+  for (let k = 0; k < 3; k++) {
+    const o = k * 4;
+    c = Math.min(c, x[o] * y[o] + x[o + 1] * y[o + 1] + x[o + 2] * y[o + 2]);
+  }
+  return Math.acos(Math.min(1, Math.max(-1, c)));
+}
 function _eq(a: THREE.Matrix4, b: THREE.Matrix4): boolean {
   const x = a.elements;
   const y = b.elements;

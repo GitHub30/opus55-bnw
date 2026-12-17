@@ -24,6 +24,8 @@ export interface InputActions {
   targetCancel(): void;
   /** Any user gesture (unlocks audio). */
   gesture(): void;
+  /** The player panned the camera themselves (ends the automatic follow of the battle; zooming does not). */
+  camera?(): void;
 }
 
 interface PointerInfo {
@@ -106,6 +108,7 @@ export class InputController {
     for (const c of HOTKEYS.panLeft) if (this.held.has(c)) dir -= 1;
     for (const c of HOTKEYS.panRight) if (this.held.has(c)) dir += 1;
     if (dir) {
+      this.actions.camera?.();
       const fast = this.held.has('ShiftLeft') || this.held.has('ShiftRight');
       this.rig.panBy(dir * dt * this.rig.viewWidth * (fast ? 1.6 : 0.75));
     }
@@ -160,6 +163,7 @@ export class InputController {
         const mid = (a.x + b.x) / 2;
         if (this.pinchDist > 0 && d > 0) this.rig.zoomBy(this.pinchDist / d);
         this.rig.panBy(-(mid - this.pinchMid) * upp);
+        this.actions.camera?.();
         this.pinchDist = d;
         this.pinchMid = mid;
         this.dragging = true;
@@ -171,7 +175,10 @@ export class InputController {
     info.x = p.x;
     info.y = p.y;
     const moved = Math.hypot(p.x - info.sx, p.y - info.sy);
-    if (!this.dragging && moved > (info.type === 'mouse' ? 4 : 9)) this.dragging = true;
+    if (!this.dragging && moved > (info.type === 'mouse' ? 4 : 9)) {
+      this.dragging = true;
+      this.actions.camera?.();
+    }
     if (this.dragging) {
       this.rig.panBy(-dx * upp);
       this.rig.panY(dy * upp);
@@ -219,6 +226,7 @@ export class InputController {
     const dx = e.deltaX * scale;
     const dy = e.deltaY * scale;
     if (e.shiftKey || Math.abs(dx) > Math.abs(dy)) {
+      this.actions.camera?.();
       this.rig.panBy((e.shiftKey ? dy : dx) * this.rig.unitsPerPixel());
     } else if (e.ctrlKey) {
       this.rig.zoomBy(Math.exp(dy * 0.01)); // trackpad pinch
@@ -257,8 +265,14 @@ export class InputController {
     if (has(HOTKEYS.speed, code)) return void this.actions.cycleSpeed();
     if (has(HOTKEYS.zoomIn, code)) return void this.rig.zoomBy(0.85);
     if (has(HOTKEYS.zoomOut, code)) return void this.rig.zoomBy(1 / 0.85);
-    if (has(HOTKEYS.homeFortress, code)) return void this.rig.panTo(-WORLD.fortressFrontX - 25);
-    if (has(HOTKEYS.enemyFortress, code)) return void this.rig.panTo(WORLD.fortressFrontX + 25);
+    if (has(HOTKEYS.homeFortress, code)) {
+      this.actions.camera?.();
+      return void this.rig.panTo(-WORLD.fortressFrontX - 25);
+    }
+    if (has(HOTKEYS.enemyFortress, code)) {
+      this.actions.camera?.();
+      return void this.rig.panTo(WORLD.fortressFrontX + 25);
+    }
     const u = unitByCode.get(code);
     if (u) return void this.actions.build(u);
     const up = upgradeByCode.get(code);

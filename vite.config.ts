@@ -13,8 +13,12 @@ export default defineConfig(({ command }) => ({
     cssCodeSplit: true,
     modulePreload: { polyfill: false },
     chunkSizeWarningLimit: 2000,
+    // Third-party notices: every bundled dependency's licence text (three.js is MIT) in one file, linked
+    // from the page footer, and the libraries' own @license headers kept in the chunks that contain them.
+    license: { fileName: 'THIRD-PARTY-LICENSES.txt' },
     rolldownOptions: {
       input: { main: 'index.html' },
+      output: { comments: { legal: true, annotation: false, jsdoc: false } },
     },
   },
   server: { host: '127.0.0.1', strictPort: true },

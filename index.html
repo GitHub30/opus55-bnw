@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <script id="sw-boot">
 /* Before first paint: theme from the saved preference (or the OS), then — on the root page only —
-   route to the saved / browser language page. Crawlers (en-US, no saved preference) stay here. */
+   route to the saved / browser language page. Crawlers (en-US, no saved preference) stay here, and so does
+   anyone who followed a link from another STEELWAKE page (an explicit "English" link must not bounce). */
 (function (d, w) {
   var s = {}, r = d.documentElement;
   r.classList.add('js');
@@ -14,6 +15,7 @@
   r.setAttribute('data-theme-pref', p);
   r.setAttribute('data-theme', p !== 'system' ? p : w.matchMedia && w.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
   if (!r.hasAttribute('data-root') || /[?&]lang=/.test(location.search) || /\/(ja|zh|ko|vi)\/(index\.html)?$/.test(location.pathname)) return;
+  if (d.referrer.indexOf(location.origin + location.pathname.replace(/index\.html$/, '')) === 0) return;
   var L = ['ja', 'zh', 'ko', 'vi', 'en'], l = s.lang, n, i, c;
   if (L.indexOf(l) < 0) {
     l = 'en';
@@ -175,7 +177,7 @@
         <article class="card feature">
           <div class="ficon"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false"><path d="M7 15.5a5 5 0 0 1 10 0M2.5 15.5h19M5 19.5h14M12 4.5v2.5M5.3 8.3l1.6 1.6M18.7 8.3l-1.6 1.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></div>
           <h3 data-i18n="features.campaign.title">Twelve stages, seven skies</h3>
-          <p data-i18n="features.campaign.text">Fight from first light to nightfall through squalls, golden hours and storms, then test yourself in skirmish mode.</p>
+          <p data-i18n="features.campaign.text">Fight from first light to nightfall through squalls, golden hours and storms, then test yourself in skirmish mode. Every finished battle is ranked online.</p>
         </article>
         <article class="card feature">
           <div class="ficon"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false"><rect x="2.5" y="4.5" width="14" height="10" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6.5 18.5h6M9.5 14.5v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><rect x="15.5" y="9" width="6" height="11" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"/></svg></div>
@@ -194,7 +196,7 @@
         <p data-i18n="howto.intro">Battles take a few minutes. Your ships fight on their own — your job is the economy, production and timing.</p>
       </div>
       <ol class="steps cv">
-        <li class="card step"><h3 data-i18n="howto.step1.title">Grow your economy</h3><p data-i18n="howto.step1.text">Resources arrive every second. Upgrade the refinery early so your income keeps pace with the battle.</p></li>
+        <li class="card step"><h3 data-i18n="howto.step1.title">Grow your economy</h3><p data-i18n="howto.step1.text">Supply arrives every second. Upgrade the refinery early so your income keeps pace with the battle.</p></li>
         <li class="card step"><h3 data-i18n="howto.step2.title">Build a balanced fleet</h3><p data-i18n="howto.step2.text">Queue surface ships, submarines and aircraft on three lines. Each one counters something different, so mix them.</p></li>
         <li class="card step"><h3 data-i18n="howto.step3.title">Push the lane</h3><p data-i18n="howto.step3.text">Your units advance toward the enemy and engage whatever they meet. Watch the front and reinforce wherever it bends.</p></li>
         <li class="card step"><h3 data-i18n="howto.step4.title">Strike and finish</h3><p data-i18n="howto.step4.text">Use specials to break a stalemate, research heavier tiers, and sink the Ember Armada’s citadel to win.</p></li>
@@ -302,8 +304,9 @@
         <details class="card faq-item" name="faq"><summary data-i18n="faq.q.devices">Which devices and browsers are supported?</summary><div class="faq-a"><p data-i18n="faq.a.devices">Any recent browser with WebGL 2 — Chrome, Edge, Safari or Firefox — on Windows, macOS, Linux, Android, iPhone and iPad. Graphics quality adapts to your device automatically.</p></div></details>
         <details class="card faq-item" name="faq"><summary data-i18n="faq.q.languages">Which languages are available?</summary><div class="faq-a"><p data-i18n="faq.a.languages">English, Japanese, Simplified Chinese, Korean and Vietnamese. STEELWAKE follows your browser language, and you can switch at any time from the language menu.</p></div></details>
         <details class="card faq-item" name="faq" id="install-help"><summary data-i18n="faq.q.install">How do I install it as an app?</summary><div class="faq-a"><p data-i18n="faq.a.install">In Chrome or Edge, use the Install button on this page or in the address bar. On iPhone or iPad, open the Share menu in Safari and choose Add to Home Screen. The installed app opens full-screen in landscape.</p></div></details>
-        <details class="card faq-item" name="faq"><summary data-i18n="faq.q.save">Where is my progress saved?</summary><div class="faq-a"><p data-i18n="faq.a.save">Stage progress and settings are stored only in your browser on this device. Nothing is sent to a server, and clearing the site data resets your progress.</p></div></details>
-        <details class="card faq-item" name="faq"><summary data-i18n="faq.q.privacy">Does STEELWAKE use cookies or tracking?</summary><div class="faq-a"><p data-i18n="faq.a.privacy">No. There are no cookies, no analytics and no third-party scripts — the game never phones home.</p></div></details>
+        <details class="card faq-item" name="faq"><summary data-i18n="faq.q.save">Where is my progress saved?</summary><div class="faq-a"><p data-i18n="faq.a.save">Stage progress and settings are stored only in your browser on this device; clearing the site data resets them. The only thing sent to a server is each finished battle’s result, for the online ranking.</p></div></details>
+        <details class="card faq-item" name="faq"><summary data-i18n="faq.q.ranking">Is there an online ranking?</summary><div class="faq-a"><p data-i18n="faq.a.ranking">Yes. Every finished battle, win or lose, is registered automatically on a world ranking for its campaign stage or skirmish difficulty, under a commander name you choose. Results of battles played offline are sent the next time you are online.</p></div></details>
+        <details class="card faq-item" name="faq"><summary data-i18n="faq.q.privacy">Does STEELWAKE use cookies or tracking?</summary><div class="faq-a"><p data-i18n="faq.a.privacy">No. There are no cookies, no analytics and no third-party scripts. The online ranking stores only the commander name you choose, a random player ID and each battle’s result, score, stars, time and language — no account and no IP addresses (only a one-way daily hash to stop abuse).</p></div></details>
       </div>
     </div>
   </section>
@@ -354,6 +357,7 @@
     <div class="footer-bottom">
       <ul>
         <li><a href="https://threejs.org/" rel="noopener" data-i18n="footer.credits">Built with three.js</a></li>
+        <li><a href="%BASE_URL%THIRD-PARTY-LICENSES.txt" data-i18n="footer.licenses">Licenses</a></li>
         <li data-i18n="footer.privacy">No cookies, no tracking</li>
         <li><span data-i18n="footer.version">Version</span> <span id="sw-version">1.0.0</span></li>
       </ul>

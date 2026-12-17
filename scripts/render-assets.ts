@@ -37,10 +37,16 @@ const KEEP = args.keep ? resolve(args.keep) : null;
 const BASE = `http://127.0.0.1:${PORT}`;
 const LAUNCH_ARGS = ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--enable-webgl', '--autoplay-policy=no-user-gesture-required'];
 
-/** Cinematic stills (attract battle). Tuned by looking at the renders. */
-const HERO_SCENE = { preset: 'golden', seconds: 110, x: 'front', zoom: 0.72, seed: 7 };
-const OG_SCENE = { preset: 'golden', seconds: 110, x: 'front', zoom: 0.62, seed: 7 };
-const PLAY_SCENE = { preset: 'golden', seconds: 150, x: 'front', zoom: 1, seed: 99, stage: 5 };
+/**
+ * Cinematic stills (attract battle; zoom 1 = the in-game default framing). Tuned by looking at the renders:
+ * seed 7 at ≈ 165 s is a three-ship surface action around x ≈ -40 with subs below and aircraft / missile
+ * trails above. The OG frame sits a little further left so the action lands in the right half, clear of
+ * the title overlay. The wide store screenshot plays stage 9 (noon) with the HUD: two Ember cruisers
+ * trading missiles with an Azure destroyer, attack subs underneath.
+ */
+const HERO_SCENE = { preset: 'golden', seconds: 164, x: -40, zoom: 1.1, seed: 7 };
+const OG_SCENE = { preset: 'golden', seconds: 164, x: -48, zoom: 1.15, seed: 7 };
+const PLAY_SCENE = { preset: 'noon', seconds: 287, x: 'front', zoom: 1, seed: 5, stage: 9 };
 
 function out(path: string): string {
   mkdirSync(dirname(path), { recursive: true });

@@ -7,7 +7,7 @@
 import type { Lang, ProgressStore, Settings, SettingsStore, Translator } from '../app/contracts';
 import { createLangMenu, type LangMenu } from '../i18n/langMenu';
 import { getLang } from '../i18n';
-import { el, nextId } from './dom';
+import { el, nextId, rotatedRangeTouchGuard } from './dom';
 import { icon, type IconName } from './icons';
 import './settings.css';
 
@@ -165,6 +165,7 @@ export function createSettingsForm(opts: SettingsFormOptions): SettingsForm {
       const out = el('output', 'sws-range-out', { for: id });
       head.append(lab, out);
       const input = el('input', 'sws-range', { type: 'range', min: '0', max: '100', step: '5', id });
+      rotatedRangeTouchGuard(input);
       const paint = () => {
         input.style.setProperty('--v', `${input.value}%`);
         out.textContent = t('settings.percent', { n: Number(input.value) });

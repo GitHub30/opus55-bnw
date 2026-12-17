@@ -124,6 +124,13 @@ function relabel(): void {
 }
 onLangChange(relabel);
 
+// The footer language links are plain links (they work without JS and for crawlers). Following one is an
+// explicit choice: remember it, so the root page's browser-language redirect never bounces "English" back.
+document.addEventListener('click', (e) => {
+  const lang = (e.target as Element | null)?.closest?.<HTMLAnchorElement>('a[data-lang-link]')?.dataset.langLink;
+  if (isLang(lang)) settings.set({ lang });
+});
+
 // ───────────────────────────────────────────────────────────── install
 
 const installBtn = $<HTMLButtonElement>('#install');

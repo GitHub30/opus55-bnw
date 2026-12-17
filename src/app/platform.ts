@@ -8,7 +8,8 @@
  *  toggleFullscreen()  manual toggle (always works, ignores autoFullscreen) — use for HUD buttons.
  *  landscape         LandscapeGuard: rotates the game root 90° with CSS when a touch device is held in
  *                    portrait and the orientation lock did not take effect (iOS Safari, desktop-class
- *                    browsers without lock support). CSS lives in the landing critical CSS
+ *                    browsers without lock support) or no longer holds (fullscreen left through the
+ *                    system: Android back gesture, Esc). CSS lives in the landing critical CSS
  *                    (html.force-landscape #game-root / .sw-force-landscape).
  */
 import type { LandscapeGuard } from './contracts';
@@ -83,7 +84,19 @@ function exitFs(): Promise<void> {
   return Promise.resolve();
 }
 
+/**
+ * True while our screen.orientation.lock('landscape') is believed to hold. Browsers drop the lock when
+ * the document leaves fullscreen (Android back gesture / swipe, Esc, the browser's own UI), so the guard
+ * resets it on every fullscreen exit and never trusts it while the screen itself reports portrait.
+ */
 let lockedLandscape = false;
+
+/** The landscape lock is in effect: we hold it and the screen is not (or no longer) in a portrait orientation. */
+function lockHolds(): boolean {
+  if (!lockedLandscape) return false;
+  const type = orientation()?.type;
+  return !type || type.startsWith('landscape');
+}
 
 async function lockLandscape(): Promise<void> {
   const o = orientation();
@@ -165,6 +178,11 @@ class CssLandscapeGuard implements LandscapeGuard {
   private readonly listeners = new Set<() => void>();
   private raf = 0;
   private readonly onResize = () => this.schedule();
+  private readonly onFullscreen = () => {
+    // leaving fullscreen (also via the system: Android back, Esc) releases the browser's orientation lock
+    if (!isFullscreen()) lockedLandscape = false;
+    this.schedule();
+  };
   private coarse: MediaQueryList | null = null;
 
   get rotated(): boolean {
@@ -180,6 +198,9 @@ class CssLandscapeGuard implements LandscapeGuard {
       window.addEventListener('resize', this.onResize);
       window.addEventListener('orientationchange', this.onResize);
       window.visualViewport?.addEventListener('resize', this.onResize);
+      orientation()?.addEventListener?.('change', this.onResize);
+      document.addEventListener('fullscreenchange', this.onFullscreen);
+      document.addEventListener('webkitfullscreenchange', this.onFullscreen);
       this.coarse = matchMedia('(pointer: coarse)');
       this.coarse.addEventListener?.('change', this.onResize);
     }
@@ -191,7 +212,11 @@ class CssLandscapeGuard implements LandscapeGuard {
       window.removeEventListener('resize', this.onResize);
       window.removeEventListener('orientationchange', this.onResize);
       window.visualViewport?.removeEventListener('resize', this.onResize);
+      orientation()?.removeEventListener?.('change', this.onResize);
+      document.removeEventListener('fullscreenchange', this.onFullscreen);
+      document.removeEventListener('webkitfullscreenchange', this.onFullscreen);
       this.coarse?.removeEventListener?.('change', this.onResize);
+      this.coarse = null;
     }
     cancelAnimationFrame(this.raf);
     this.root?.classList.remove('sw-landscape-root', 'sw-force-landscape');
@@ -204,7 +229,7 @@ class CssLandscapeGuard implements LandscapeGuard {
     if (!this.root || typeof window === 'undefined') return;
     const portrait = window.innerHeight > window.innerWidth;
     const touch = (this.coarse ?? matchMedia('(pointer: coarse)')).matches;
-    const wantRotate = portrait && touch && !lockedLandscape;
+    const wantRotate = portrait && touch && !lockHolds();
     this.setRotated(wantRotate);
     this.emit();
   }

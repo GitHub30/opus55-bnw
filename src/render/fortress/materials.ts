@@ -97,6 +97,23 @@ varying float vWin;
 ${FALL_GLSL}
 `;
 
+/**
+ * Cloth wave of the flag (local space, hoist edge at x = uFlagPole): travelling waves whose amplitude
+ * grows from the hoist, folds slightly diagonal. Returns (z offset, ∂z/∂x, ∂z/∂y, phase).
+ */
+const FLAG_VERT_PARS = /* glsl */ `
+uniform float uFlagPole;
+vec4 fortFlagWave(vec3 p) {
+  float fx = max(p.x - uFlagPole, 0.0);
+  float ph = fx * 1.7 - uTime * 6.0 + p.y * 0.45;
+  float amp = fx * 0.16;
+  float w = sin(ph) + 0.35 * sin(ph * 2.3 + 1.0);
+  float dw = cos(ph) + 0.805 * cos(ph * 2.3 + 1.0);
+  float dx = p.x > uFlagPole ? 0.16 * w + amp * 1.7 * dw : 0.0;
+  return vec4(w * amp, dx, amp * 0.45 * dw, ph);
+}
+`;
+
 const VERT_FALL_NORMAL = /* glsl */ `
 #include <beginnormal_vertex>
 vec3 fortFallP = position;
@@ -116,11 +133,9 @@ vWin = aWin;
 #endif
 #ifdef FORT_FLAG
 {
-  float fx = max(position.x - uFlagPole, 0.0);
-  float ph = fx * 1.7 - uTime * 6.0;
-  float amp = fx * 0.16;
-  transformed.z += sin(ph) * amp + sin(ph * 2.3 + 1.0) * amp * 0.35;
-  transformed.y += sin(ph * 0.7 + 0.5) * amp * 0.25;
+  vec4 fw = fortFlagWave(position);
+  transformed.z += fw.x;
+  transformed.y += sin(fw.w * 0.7 + 0.5) * max(position.x - uFlagPole, 0.0) * 0.04;
 }
 #endif
 #ifdef FORT_KELP
@@ -292,6 +307,14 @@ const FRAG_NORMAL = /* glsl */ `
 
 const FRAG_EMISSIVE = /* glsl */ `
 #include <emissivemap_fragment>
+#if defined(FORT_FLAG) && NUM_DIR_LIGHTS > 0
+{
+  // thin cloth: sun light falling on the far side diffuses through the weave (unshadowed — the flag
+  // flies clear of the structures, and its own shadow-map texel would otherwise block it)
+  float fBack = max(dot(-normal, directionalLights[0].direction), 0.0);
+  totalEmissiveRadiance += uFlagTrans * diffuseColor.rgb * directionalLights[0].color * fBack * RECIPROCAL_PI;
+}
+#endif
 #ifdef FORT_GLASS
 totalEmissiveRadiance *= vWin * mix(0.05, 1.0, uNight) * (1.0 - smoothstep(0.55, 0.95, uDamage + vWin * 0.05));
 #endif
@@ -322,8 +345,9 @@ export interface TriOpts {
   emissiveIntensity?: number;
   side?: THREE.Side;
   vertexColors?: boolean;
-  physical?: { clearcoat?: number; clearcoatRoughness?: number };
-  flag?: { map: THREE.Texture; pole: number };
+  physical?: { clearcoat?: number; clearcoatRoughness?: number; sheen?: number; sheenRoughness?: number; sheenColor?: THREE.ColorRepresentation };
+  /** Cloth: albedo map, local x of the hoist edge, back-light transmission (0..1, thin fabric ≈ 0.3). */
+  flag?: { map: THREE.Texture; pole: number; translucency?: number };
   kelp?: boolean;
 }
 
@@ -342,7 +366,11 @@ export function makeFortMaterial(u: FortUniforms, o: TriOpts): THREE.MeshStandar
     params.emissiveIntensity = o.emissiveIntensity ?? 1;
   }
   if (o.flag) params.map = o.flag.map;
-  const m = o.physical ? new THREE.MeshPhysicalMaterial({ ...params, ...o.physical }) : new THREE.MeshStandardMaterial(params);
+  let m: THREE.MeshStandardMaterial;
+  if (o.physical) {
+    const { sheenColor, ...rest } = o.physical;
+    m = new THREE.MeshPhysicalMaterial({ ...params, ...rest, ...(sheenColor !== undefined ? { sheenColor: new THREE.Color(sheenColor) } : {}) });
+  } else m = new THREE.MeshStandardMaterial(params);
   const defines: Record<string, string> = {};
   if (o.surface) defines.FORT_TRI = '';
   if (o.rock) defines.FORT_ROCK = '';
@@ -368,6 +396,7 @@ export function makeFortMaterial(u: FortUniforms, o: TriOpts): THREE.MeshStandar
     tFGB: { value: o.ground?.b ?? null },
     uGrass: { value: new THREE.Color(o.grass ?? 0x56603a) },
     uFlagPole: { value: o.flag?.pole ?? 0 },
+    uFlagTrans: { value: o.flag?.translucency ?? 0 },
   };
   m.userData.fortUniforms = own;
   m.onBeforeCompile = (shader) => {
@@ -375,7 +404,7 @@ export function makeFortMaterial(u: FortUniforms, o: TriOpts): THREE.MeshStandar
     let vs = shader.vertexShader;
     let fs = shader.fragmentShader;
     let vpars = VERT_PARS;
-    if (o.flag) vpars += 'uniform float uFlagPole;\n';
+    if (o.flag) vpars += FLAG_VERT_PARS;
     if (o.kelp) vpars += 'attribute vec2 aKelp;\n';
     vs = vs.replace('#include <common>', '#include <common>\n' + vpars);
     vs = vs.replace('#include <beginnormal_vertex>', VERT_FALL_NORMAL);
@@ -386,14 +415,12 @@ export function makeFortMaterial(u: FortUniforms, o: TriOpts): THREE.MeshStandar
         '#include <beginnormal_vertex>',
         `#include <beginnormal_vertex>
         {
-          float fx = max(position.x - uFlagPole, 0.0);
-          float ph = fx * 1.7 - uTime * 6.0;
-          float dz = cos(ph) * 1.7 * fx * 0.16 + sin(ph) * 0.16;
-          objectNormal = normalize(vec3(-dz, 0.0, 1.0));
+          vec4 fwN = fortFlagWave(position);
+          objectNormal = normalize(vec3(-fwN.y, -fwN.z, 1.0));
         }`,
       );
     }
-    fs = fs.replace('#include <common>', '#include <common>\n' + FRAG_PARS);
+    fs = fs.replace('#include <common>', '#include <common>\n' + FRAG_PARS + (o.flag ? 'uniform float uFlagTrans;\n' : ''));
     fs = fs.replace('#include <map_fragment>', FRAG_MAP);
     fs = fs.replace('#include <color_fragment>', FRAG_COLOR);
     fs = fs.replace('#include <roughnessmap_fragment>', FRAG_ROUGH);

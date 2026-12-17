@@ -31,7 +31,7 @@ import {
 } from '../game/ids';
 import type { SimulationView, TargetClass } from '../game/types';
 import { UNIT_DEFS, unitsOfDomain } from '../game/data/units';
-import { buildSpeed, upgradeEffect } from '../game/data/upgrades';
+import { buildSpeed, upgradeEffect, UPGRADE_DEFS } from '../game/data/upgrades';
 import { SPECIAL_DEFS } from '../game/data/specials';
 import {
   button,
@@ -44,6 +44,7 @@ import {
   FocusTrap,
   localRect,
   reducedMotion,
+  rotatedRangeDrag,
   setAttr,
   setProp,
   TextSlot,
@@ -78,6 +79,8 @@ interface Card {
   cost: TextSlot;
   count: TextSlot;
   lockText: TextSlot;
+  /** Accessible name (visually hidden content of the button, see labels()). */
+  sr: TextSlot;
   state: string;
   qty: number;
   last: boolean;
@@ -89,6 +92,7 @@ interface UpgradeBtn {
   id: UpgradeId;
   btn: HTMLButtonElement;
   cost: TextSlot;
+  sr: TextSlot;
   pips: HTMLElement;
   level: number;
   state: string;
@@ -99,10 +103,21 @@ interface SpecialBtn {
   id: SpecialId;
   btn: HTMLButtonElement;
   cost: TextSlot;
+  sr: TextSlot;
   time: TextSlot;
   state: string;
   cd: number;
   secs: number;
+}
+
+/**
+ * Technology upgrade level that unlocks units of a tier. The upgrade runs 0..max (shown as "Level x/2" on
+ * its button) and its value at level L is the highest buildable tier, so with the current table tier 2
+ * needs level 1 and tier 3 level 2 (not the tier number itself).
+ */
+function techLevelFor(tier: number): number {
+  const i = UPGRADE_DEFS.tech.values.findIndex((v) => v >= tier);
+  return i < 0 ? UPGRADE_DEFS.tech.max : i;
 }
 
 class HpBar {
@@ -121,7 +136,7 @@ class HpBar {
     private readonly team: Team,
     private readonly t: Translator,
   ) {
-    this.el = el('section', `swh-fort swh-fort--${team === 0 ? 'azure' : 'ember'}`);
+    this.el = el('div', `swh-fort swh-fort--${team === 0 ? 'azure' : 'ember'}`, { role: 'group' });
     const emb = el('span', 'swh-fort-emblem', undefined, emblem(team));
     const body = el('div', 'swh-fort-body');
     const head = el('div', 'swh-fort-head');
@@ -235,6 +250,8 @@ class HudImpl implements Hud {
   private readonly specials: SpecialBtn[] = [];
   private readonly drawerBtn: HTMLButtonElement;
   private readonly drawerBadge: TextSlot;
+  private readonly drawerSr: TextSlot;
+  private drawerAffordable = 0;
   private readonly drawer: HTMLElement;
 
   // overlays
@@ -287,6 +304,7 @@ class HudImpl implements Hud {
   private readonly timers = new Set<number>();
   private readonly ro: ResizeObserver | null;
   private scoreRaf = 0;
+  private resizeRaf = 0;
   private disposed = false;
 
   constructor(host: HTMLElement, private readonly opts: HudOptions) {
@@ -301,8 +319,9 @@ class HudImpl implements Hud {
     root.dataset.team = String(this.team);
     this.root = root;
 
-    // ── top bar
-    this.top = el('header', 'swh-top');
+    // ── top bar (a plain box: <header>/<footer> here would be banner / contentinfo landmarks nested in the
+    // HUD region)
+    this.top = el('div', 'swh-top');
     this.hpA = new HpBar(this.team, t);
     this.hpB = new HpBar((1 - this.team) as Team, t);
     const center = el('div', 'swh-center');
@@ -342,7 +361,7 @@ class HudImpl implements Hud {
 
     // ── dock
     this.dockWrap = el('div', 'swh-dock-wrap');
-    this.dock = el('footer', 'swh-dock');
+    this.dock = el('div', 'swh-dock');
     this.dockWrap.append(this.dock);
 
     // supply meter
@@ -371,13 +390,14 @@ class HudImpl implements Hud {
       b.dataset.tip = 'upgrade';
       b.setAttribute('aria-keyshortcuts', keyLabel(HOTKEYS.upgrades[id]));
       const cost = el('span', 'swh-upg-cost');
-      const pips = el('span', 'swh-pips', { 'aria-hidden': 'true' });
+      const pips = el('span', 'swh-pips');
       b.innerHTML = `<span class="swh-upg-icon">${icon(UPGRADE_ICON[id])}</span>`;
-      const body = el('span', 'swh-upg-body');
+      const body = el('span', 'swh-upg-body', { 'aria-hidden': 'true' });
       body.append(cost, pips);
-      b.append(body, el('kbd', 'swh-key', { 'aria-hidden': 'true' }, esc(keyLabel(HOTKEYS.upgrades[id]))));
+      const sr = el('span', VH);
+      b.append(sr, body, el('kbd', 'swh-key', { 'aria-hidden': 'true' }, esc(keyLabel(HOTKEYS.upgrades[id]))));
       this.upgradesEl.append(b);
-      this.upgrades.push({ id, btn: b, cost: new TextSlot(cost), pips, level: -1, state: '', price: -1 });
+      this.upgrades.push({ id, btn: b, cost: new TextSlot(cost), sr: new TextSlot(sr), pips, level: -1, state: '', price: -1 });
     }
 
     // minimap
@@ -409,20 +429,24 @@ class HudImpl implements Hud {
       b.dataset.tip = 'special';
       b.setAttribute('aria-keyshortcuts', keyLabel(HOTKEYS.specials[id]));
       if (TARGETED_SPECIALS.includes(id)) b.setAttribute('aria-pressed', 'false');
-      const cost = el('span', 'swh-sp-cost');
+      const cost = el('span', 'swh-sp-cost', { 'aria-hidden': 'true' });
       const time = el('span', 'swh-sp-time', { 'aria-hidden': 'true' });
+      const sr = el('span', VH);
       b.innerHTML = `<span class="swh-sp-cd" aria-hidden="true"></span><span class="swh-sp-icon">${icon(SPECIAL_ICON[id])}</span>`;
-      b.append(cost, time, el('kbd', 'swh-key', { 'aria-hidden': 'true' }, esc(keyLabel(HOTKEYS.specials[id]))));
+      b.append(sr, cost, time, el('kbd', 'swh-key', { 'aria-hidden': 'true' }, esc(keyLabel(HOTKEYS.specials[id]))));
       this.specialsEl.append(b);
-      this.specials.push({ id, btn: b, cost: new TextSlot(cost), time: new TextSlot(time), state: '', cd: -1, secs: -1 });
+      this.specials.push({ id, btn: b, cost: new TextSlot(cost), sr: new TextSlot(sr), time: new TextSlot(time), state: '', cd: -1, secs: -1 });
     }
 
     // phone: upgrades drawer
     this.drawerBtn = button('swh-drawer-btn', undefined, icon('up'));
     this.drawerBtn.setAttribute('aria-expanded', 'false');
     const badge = el('span', 'swh-drawer-badge', { 'aria-hidden': 'true' });
-    this.drawerBtn.append(badge);
+    // name in visible-to-AT content (not aria-label) so it can carry the badge count too
+    const drawerSr = el('span', VH);
+    this.drawerBtn.append(drawerSr, badge);
     this.drawerBadge = new TextSlot(badge);
+    this.drawerSr = new TextSlot(drawerSr);
     this.drawer = el('div', 'swh-drawer', { role: 'region' });
     this.drawer.id = `swh-drawer-${Math.random().toString(36).slice(2, 8)}`;
     this.drawer.hidden = true;
@@ -453,7 +477,11 @@ class HudImpl implements Hud {
     this.syncFullscreen();
     this.setSpeed(opts.settings.get().speed ?? 1);
 
-    this.ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => this.onResize()) : null;
+    // The callback only schedules the work: onResize() writes --u, which resizes the observed top bar
+    // and dock. Doing that inside the observer delivery re-triggers it in the same frame ("ResizeObserver
+    // loop completed with undelivered notifications"); deferred to the next animation frame the second
+    // pass simply finds nothing to change.
+    this.ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => this.scheduleResize()) : null;
     this.ro?.observe(root);
     this.ro?.observe(this.top);
     this.ro?.observe(this.dock);
@@ -491,7 +519,8 @@ class HudImpl implements Hud {
     const lock = el('span', 'swh-card-lock', { 'aria-hidden': 'true' }, icon('lock'));
     const lockText = el('span', 'swh-card-lock-text');
     lock.append(lockText);
-    btn.append(el('span', 'swh-card-ring', { 'aria-hidden': 'true' }), media, name, costWrap, afford, key, count, lock);
+    const sr = el('span', VH);
+    btn.append(sr, el('span', 'swh-card-ring', { 'aria-hidden': 'true' }), media, name, costWrap, afford, key, count, lock);
     const x = button('swh-card-x', undefined, icon('close'));
     x.dataset.domain = domain;
     x.hidden = true;
@@ -506,6 +535,7 @@ class HudImpl implements Hud {
       cost: new TextSlot(cost),
       count: new TextSlot(count),
       lockText: new TextSlot(lockText),
+      sr: new TextSlot(sr),
       state: '',
       qty: -1,
       last: false,
@@ -541,15 +571,18 @@ class HudImpl implements Hud {
     }
     for (const c of this.cards) {
       c.name.set(t(`unit.${c.unit}.short`));
+      c.sr.set(t('hud.cardAria', { name: t(`unit.${c.unit}.name`), cost: UNIT_DEFS[c.unit].cost }));
       c.x.setAttribute('aria-label', t('hud.cancel', { name: t(`unit.${c.unit}.name`) }));
       c.state = '';
       c.qty = -1;
     }
     for (const u of this.upgrades) {
+      u.sr.set(t(`upgrade.${u.id}.name`));
       u.state = '';
       u.level = -1;
     }
     for (const s of this.specials) {
+      s.sr.set(t(`special.${s.id}.name`));
       s.state = '';
       s.secs = -1;
     }
@@ -564,6 +597,7 @@ class HudImpl implements Hud {
     this.lastCap = -1;
     if (this.view) this.stageLabels(this.view);
     this.fitNames();
+    this.fitTop();
   }
 
   private stageLabels(view: SimulationView): void {
@@ -696,6 +730,8 @@ class HudImpl implements Hud {
       if (changed.includes('theme')) this.mapAcc = MAP_TICK;
     });
     this.disposers.push(off);
+    // quick-settings volume sliders stay draggable in the CSS-rotated portrait fallback
+    this.disposers.push(rotatedRangeDrag(root));
     this.on(this.cardsEl, 'scroll', () => this.syncScroll(), { passive: true });
     // cards row: vertical wheel scrolls horizontally on the phone strip
     this.on(
@@ -765,6 +801,14 @@ class HudImpl implements Hud {
 
   // ───────────────────────────────────────────────────────────── layout
 
+  private scheduleResize(): void {
+    if (this.resizeRaf || this.disposed) return;
+    this.resizeRaf = requestAnimationFrame(() => {
+      this.resizeRaf = 0;
+      this.onResize();
+    });
+  }
+
   private onResize(): void {
     if (this.disposed) return;
     const w = this.root.clientWidth;
@@ -781,21 +825,57 @@ class HudImpl implements Hud {
           ? clamp(Math.min(h * 0.0185, w * 0.0118), 11, 14)
           : clamp(Math.min(h * 0.0128, w * 0.0098), 13, 22);
     setProp(this.root, '--u', `${u.toFixed(2)}px`);
-    // Tablet / desktop: shrink the whole HUD a little if the production cards would not fit in one row
-    // (everything is sized in --u, so the required width scales linearly with it).
+    // Tablet / desktop: shrink the whole HUD a little if the dock does not fit (everything is sized in --u,
+    // so the required width scales linearly with it). Both rows count: the production cards and the row of
+    // supply, minimap, upgrades and specials. A tablet-sized window that is still too narrow at the smallest
+    // --u (≈ 700–830 px) moves the specials down beside the card strip, which then scrolls as on phones.
+    setAttr(this.root, 'data-fit', null);
     if (layout !== 'phone') {
-      const over = this.cardsEl.scrollWidth - this.cardsEl.clientWidth;
-      const dockW = this.dock.offsetWidth;
-      if (over > 1 && dockW > 0) {
-        const fit = Math.max(layout === 'desktop' ? 11 : 10, (u * dockW) / (dockW + over) - 0.05);
-        setProp(this.root, '--u', `${fit.toFixed(2)}px`);
+      const floor = layout === 'desktop' ? 11 : 10;
+      const avail = this.dock.clientWidth;
+      const over = this.dockOverflow(true);
+      if (over > 1 && avail > 0) {
+        setProp(this.root, '--u', `${Math.max(floor, (u * avail) / (avail + over) - 0.05).toFixed(2)}px`);
+        if (layout === 'tablet' && this.dockOverflow(true) > 1) {
+          setAttr(this.root, 'data-fit', 'wrap');
+          setProp(this.root, '--u', `${u.toFixed(2)}px`);
+          const rest = this.dockOverflow(false);
+          if (rest > 1) setProp(this.root, '--u', `${Math.max(floor, (u * avail) / (avail + rest) - 0.05).toFixed(2)}px`);
+        }
       }
     }
     this.fitNames();
+    this.fitTop();
     this.syncScroll();
     this.measure();
-    this.minimap.resize();
+    // a resized canvas is blank: repaint it now instead of on the next HUD tick (which may never come
+    // while the game is paused or when a still is captured)
+    if (this.minimap.resize() && this.view) this.minimap.draw(this.view, this.cam.x, this.cam.viewWidth, document.documentElement.dataset.theme === 'light');
     this.mapAcc = MAP_TICK;
+  }
+
+  /**
+   * Tablet / desktop top bar: the centre pill keeps its natural width (hud.css), so in a narrow window the
+   * fortress pills give way: first they drop the fleet names once those would be cut to a few letters,
+   * then the "/ max" part of the hit points if the numbers still do not fit. Phones hide both anyway.
+   */
+  private fitTop(): void {
+    setAttr(this.root, 'data-top', null);
+    if (!this.layout || this.layout === 'phone' || !this.root.clientWidth) return;
+    const u = parseFloat(this.root.style.getPropertyValue('--u')) || 11;
+    const names = Array.from(this.top.querySelectorAll<HTMLElement>('.swh-fort-name'));
+    const heads = Array.from(this.top.querySelectorAll<HTMLElement>('.swh-fort-head, .swh-fort'));
+    const overflowing = () => heads.some((h) => h.scrollWidth > h.clientWidth + 1);
+    const squeezed = names.some((n) => n.scrollWidth > n.clientWidth + 1 && n.clientWidth < u * 3.5);
+    if (!squeezed && !overflowing()) return;
+    setAttr(this.root, 'data-top', 'compact');
+    if (overflowing()) setAttr(this.root, 'data-top', 'min');
+  }
+
+  /** Pixels by which the dock's content is wider than the dock (optionally counting the card strip's own overflow). */
+  private dockOverflow(cards: boolean): number {
+    const dock = this.dock.scrollWidth - this.dock.clientWidth;
+    return cards ? Math.max(dock, this.cardsEl.scrollWidth - this.cardsEl.clientWidth) : dock;
   }
 
   /**
@@ -812,9 +892,11 @@ class HudImpl implements Hud {
     });
   }
 
-  /** Edge fades on the card strip when it scrolls (phones, narrow tablets). Read-only layout access. */
+  /** Edge fades on the card strip when it scrolls (phones, narrow tablets). */
   private syncScroll(): void {
     const c = this.cardsEl;
+    // the rotated fallback lets the strip scroll on both axes (hud.css); it only ever moves sideways
+    if (c.scrollTop) c.scrollTop = 0;
     const max = c.scrollWidth - c.clientWidth;
     const v = max <= 1 ? null : c.scrollLeft <= 2 ? 'start' : c.scrollLeft >= max - 2 ? 'end' : 'mid';
     setAttr(c, 'data-scroll', v);
@@ -860,7 +942,11 @@ class HudImpl implements Hud {
     const first = this.view === null;
     this.view = view;
     this.cam = cam;
-    if (first) this.stageLabels(view);
+    if (first) {
+      this.stageLabels(view);
+      this.fitTop();
+      this.takeFocus();
+    }
     if (!this.tutorialChecked) {
       this.tutorialChecked = true;
       if (Tutorial.appliesTo(view)) this.tutorial = new Tutorial(this.team, (k, target) => this.hint(k, target));
@@ -886,6 +972,19 @@ class HudImpl implements Hud {
       this.minimap.draw(view, cam.x, cam.viewWidth, document.documentElement.dataset.theme === 'light');
     }
     if (!this.paused) this.tutorial?.update(view, d);
+  }
+
+  /**
+   * The battle starts with the menus closing, which drops keyboard focus to <body> (their focus trap is
+   * released and the focused menu button disappears). Pick it up in the HUD region instead, so Tab
+   * continues among the battle controls and a screen reader lands in "Battle controls". Never steals focus
+   * from anything that still holds it.
+   */
+  private takeFocus(): void {
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement && active.isConnected) return;
+    this.root.tabIndex = -1;
+    this.root.focus({ preventScroll: true });
   }
 
   private updateRings(view: SimulationView): void {
@@ -990,7 +1089,7 @@ class HudImpl implements Hud {
         if (state === 'max') label += `, ${t('hud.maxLevel')}`;
         else if (state === 'locked') label += `, ${t('hud.notInStage')}`;
         else label += `, ${t('hud.cost')} ${fmtInt(price ?? 0)}${state === 'poor' ? `, ${t('hud.unaffordable')}` : ''}`;
-        u.btn.setAttribute('aria-label', label);
+        u.sr.set(label);
         u.btn.setAttribute('aria-disabled', String(state === 'max' || state === 'locked'));
         if (levelChanged && !reducedMotion()) u.btn.animate?.([{ transform: 'scale(1.12)' }, { transform: 'scale(1)' }], { duration: 320, easing: 'cubic-bezier(.2,.7,.2,1)' });
         if (this.tipFor === u.btn) this.renderTip(u.btn);
@@ -998,6 +1097,10 @@ class HudImpl implements Hud {
     }
     this.drawerBadge.set(affordable > 0 ? String(affordable) : '');
     this.drawerBtn.toggleAttribute('data-ready', affordable > 0);
+    if (affordable !== this.drawerAffordable) {
+      this.drawerAffordable = affordable;
+      this.syncDrawer();
+    }
 
     // ── specials
     for (const s of this.specials) {
@@ -1016,7 +1119,7 @@ class HudImpl implements Hud {
         if (stateChanged || secs % 5 === 0) {
           const name = t(`special.${s.id}.name`);
           const status = cooling ? t('hud.cooldown', { s: secs }) : state === 'poor' ? t('hud.unaffordable') : t('hud.ready');
-          s.btn.setAttribute('aria-label', `${name}, ${t('hud.cost')} ${fmtInt(cost)}, ${status}`);
+          s.sr.set(`${name}, ${t('hud.cost')} ${fmtInt(cost)}, ${status}`);
         }
         if (this.tipFor === s.btn) this.renderTip(s.btn);
       }
@@ -1060,12 +1163,12 @@ class HudImpl implements Hud {
     c.lockText.set(state === 'locked' || state === 'stage' ? t('hud.tier', { n: def.tier }) : '');
     const name = t(`unit.${c.unit}.name`);
     let label = t('hud.cardAria', { name, cost: def.cost });
-    if (state === 'locked') label += `. ${t('hud.needTech', { n: def.tier })}`;
+    if (state === 'locked') label += `. ${t('hud.needTech', { n: techLevelFor(def.tier) })}`;
     else if (state === 'stage') label += `. ${t('hud.notInStage')}`;
     else if (state === 'poor') label += `. ${t('hud.unaffordable')}`;
     else if (state === 'full') label += `. ${t('hud.queueFull')}`;
     if (qty > 0) label += `. ${t('hud.queued', { n: qty })}`;
-    c.btn.setAttribute('aria-label', label);
+    c.sr.set(label);
     c.btn.setAttribute('aria-disabled', String(state === 'locked' || state === 'stage' || state === 'off'));
     if (this.tipFor === c.btn) this.renderTip(c.btn);
   }
@@ -1168,7 +1271,9 @@ class HudImpl implements Hud {
   }
 
   private syncDrawer(): void {
-    this.drawerBtn.setAttribute('aria-label', this.t(this.drawerOpen ? 'hud.upgradesClose' : 'hud.upgradesOpen'));
+    const base = this.t(this.drawerOpen ? 'hud.upgradesClose' : 'hud.upgradesOpen');
+    const n = this.drawerAffordable;
+    this.drawerSr.set(n > 0 ? `${base}, ${this.t('hud.affordable', { n })}` : base);
   }
 
   private setDrawer(open: boolean): void {
@@ -1310,7 +1415,7 @@ class HudImpl implements Hud {
     let status = '';
     const card = this.cards.find((c) => c.unit === unit);
     const st = card?.state;
-    if (st === 'locked') status = this.statusLine(t('hud.needTech', { n: def.tier }), 'warn');
+    if (st === 'locked') status = this.statusLine(t('hud.needTech', { n: techLevelFor(def.tier) }), 'warn');
     else if (st === 'stage') status = this.statusLine(t('hud.notInStage'), 'bad');
     else if (st === 'poor') status = this.statusLine(t('hud.unaffordable'), 'bad');
     else if (st === 'full') status = this.statusLine(t('hud.queueFull'), 'warn');
@@ -1546,6 +1651,8 @@ class HudImpl implements Hud {
     (this.intro.children[0] as HTMLElement).textContent = kicker;
     (this.intro.children[1] as HTMLElement).textContent = title;
     (this.intro.children[2] as HTMLElement).textContent = key === 'skirmish' ? '' : t(`stage.${key}.brief`);
+    // the banner itself is decorative (aria-hidden); announce the stage unless a message already went out
+    if (!this.live.textContent) this.live.textContent = `${kicker}: ${title}`;
     this.intro.hidden = false;
     this.intro.classList.add('is-in');
     const id = window.setTimeout(() => {
@@ -1619,7 +1726,7 @@ class HudImpl implements Hud {
       row(t('result.built'), s.built, e.built) +
       `</tbody></table>` +
       `<div class="swh-result-actions">${actions.join('')}</div>` +
-      `</div></div>`;
+      `</div><div class="swh-result-rank"></div></div>`;
     r.addEventListener('click', (ev) => {
       const b = (ev.target as Element).closest<HTMLElement>('[data-act]');
       if (!b) return;
@@ -1633,6 +1740,12 @@ class HudImpl implements Hud {
     this.root.setAttribute('data-result', info.result);
     this.trap.activate(r, r.querySelector<HTMLElement>('.swh-rbtn--primary'));
     this.countScore(r.querySelector<HTMLElement>('.swh-score'), info.score);
+  }
+
+  /** Mount the online-ranking panel into the open result card (no-op when no result is shown). */
+  mountRanking(node: HTMLElement): void {
+    const slot = this.result?.querySelector<HTMLElement>('.swh-result-rank');
+    if (slot) slot.replaceChildren(node);
   }
 
   private countScore(node: HTMLElement | null, score: number): void {
@@ -1703,6 +1816,7 @@ class HudImpl implements Hud {
     if (this.disposed) return;
     this.disposed = true;
     this.ro?.disconnect();
+    cancelAnimationFrame(this.resizeRaf);
     for (const d of this.disposers.splice(0)) d();
     for (const id of this.timers) clearTimeout(id);
     this.timers.clear();

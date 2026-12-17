@@ -15,6 +15,13 @@ export default {
   'meta.appDescription':
     '포토리얼 3D로 즐기는 무료 실시간 해상 공성 전략 게임. WebGL 2를 지원하는 최신 브라우저에서 실행되며, 앱으로 설치해 오프라인에서도 플레이할 수 있습니다.',
   'meta.howtoName': 'STEELWAKE 플레이 방법',
+  'manifest.description':
+    '포토리얼 3D로 즐기는 무료 실시간 해전 공성 전략 게임. 전함, 잠수함, 항공기를 건조해 살아 숨 쉬는 바다를 건너 적의 성채를 무너뜨리세요. 오프라인에서도 플레이할 수 있습니다.',
+  'manifest.shot.wide': 'STEELWAKE의 해전: 포토리얼한 해협에서 전함, 잠수함, 항공기가 격돌합니다',
+  'manifest.shot.narrow': '휴대폰으로 즐기는 STEELWAKE: 한 번의 탭으로 전투 시작',
+  'manifest.shortcut.name': '지금 플레이',
+  'manifest.shortcut.short': '플레이',
+  'manifest.shortcut.description': 'STEELWAKE 바로 시작',
 
   'nav.skip': '본문으로 건너뛰기',
   'nav.label': '주 메뉴',
@@ -68,14 +75,12 @@ export default {
   'features.fronts.text':
     '조선소, 잠수함 기지, 비행장을 동시에 운영하세요. 함정과 잠수함, 항공기를 조합하면 어떤 방어선도 뚫을 수 있습니다.',
   'features.fortress.title': '요새를 강화하세요',
-  'features.fortress.text':
-    '수입, 저장량, 건조 속도, 장갑, 해안 포대, 그리고 더 강력한 단계를 해금하는 신기술에 투자하세요.',
+  'features.fortress.text': '수입, 저장량, 건조 속도, 장갑, 해안 포대, 그리고 더 높은 티어를 해금하는 신기술에 투자하세요.',
   'features.specials.title': '전세를 뒤집는 특수 공격',
   'features.specials.text':
     '포격 지원, 순항 미사일 일제 사격, 소나 펄스, 함대 전체 수리를 결정적인 순간에 투입하세요.',
   'features.campaign.title': '12개 스테이지, 7가지 하늘',
-  'features.campaign.text':
-    '새벽부터 밤까지, 돌풍과 황금빛 노을, 폭풍우를 뚫고 싸운 뒤 스커미시 모드에서 실력을 시험해 보세요.',
+  'features.campaign.text': '새벽부터 밤까지, 돌풍과 황금빛 노을, 폭풍우를 뚫고 싸운 뒤 자유 대전에서 실력을 시험해 보세요. 모든 전투 결과는 온라인 랭킹에 등록됩니다.',
   'features.anywhere.title': '어디서나 플레이',
   'features.anywhere.text':
     '키보드, 마우스, 터치 모두 지원합니다. 앱으로 설치하면 가로 전체 화면으로 즐기고 오프라인에서도 계속 플레이할 수 있습니다.',
@@ -84,7 +89,7 @@ export default {
   'howto.title': '해협을 장악하는 네 단계',
   'howto.intro': '전투는 몇 분이면 끝납니다. 싸움은 유닛이 알아서 하고, 여러분은 경제와 생산, 타이밍을 책임집니다.',
   'howto.step1.title': '경제를 키우세요',
-  'howto.step1.text': '자원은 매초 들어옵니다. 정제소를 일찍 업그레이드해 수입이 전투의 속도를 따라가게 하세요.',
+  'howto.step1.text': '보급은 매초 들어옵니다. 정제소를 일찍 업그레이드해 수입이 전투의 속도를 따라가게 하세요.',
   'howto.step2.title': '균형 잡힌 함대를 꾸리세요',
   'howto.step2.text':
     '세 개의 생산 라인에서 수상함, 잠수함, 항공기를 대기열에 넣으세요. 저마다 상대하기 좋은 적이 다르니 섞어서 운용하세요.',
@@ -92,8 +97,7 @@ export default {
   'howto.step3.text':
     '유닛은 적을 향해 전진하며 마주치는 상대와 자동으로 교전합니다. 전선을 살피고 밀리는 곳에 증원하세요.',
   'howto.step4.title': '결정타로 마무리하세요',
-  'howto.step4.text':
-    '특수 공격으로 교착 상태를 깨고, 상위 단계를 연구해 엠버 아르마다의 성채를 침몰시키면 승리합니다.',
+  'howto.step4.text': '특수 공격으로 교착 상태를 깨고, 상위 티어를 연구해 엠버 아르마다의 성채를 침몰시키면 승리합니다.',
   'controls.title': '조작 방법',
   'controls.keyboard': '키보드',
   'controls.mouse': '마우스',
@@ -131,17 +135,16 @@ export default {
 
   'units.eyebrow': '함대',
   'units.title': '바다 위, 바닷속, 하늘을 누비는 12개 유닛',
-  'units.intro':
-    '세 개의 생산 라인이 동시에 가동됩니다. 기술로 상위 단계를 해금하고 영역을 조합하세요. 모든 유닛에는 천적이 있습니다.',
+  'units.intro': '세 개의 생산 라인이 동시에 가동됩니다. 기술로 상위 티어를 해금하고 영역을 조합하세요. 모든 유닛에는 천적이 있습니다.',
   'units.surface.title': '수상 함대',
   'units.surface.line': '조선소에서 건조',
   'units.sub.title': '잠수함',
   'units.sub.line': '잠수함 기지에서 건조',
   'units.air.title': '항공대',
   'units.air.line': '비행장에서 생산',
-  'units.tier1': '1단계',
-  'units.tier2': '2단계',
-  'units.tier3': '3단계',
+  'units.tier1': '1티어',
+  'units.tier2': '2티어',
+  'units.tier3': '3티어',
   'units.hotkey': '단축키',
   'units.patrol.name': '초계정',
   'units.patrol.text': '빠르고 저렴합니다. 30mm 기관포로 초반 라인을 지킵니다.',
@@ -185,11 +188,13 @@ export default {
   'faq.a.install':
     'Chrome이나 Edge에서는 이 페이지 또는 주소 표시줄의 설치 버튼을 사용하세요. iPhone이나 iPad에서는 Safari의 공유 메뉴를 열고 ‘홈 화면에 추가’를 선택하세요. 설치한 앱은 가로 전체 화면으로 실행됩니다.',
   'faq.q.save': '진행 상황은 어디에 저장되나요?',
-  'faq.a.save':
-    '스테이지 진행 상황과 설정은 이 기기의 브라우저에만 저장되며 서버로 전송되지 않습니다. 사이트 데이터를 삭제하면 진행 상황이 초기화됩니다.',
+  'faq.a.save': '스테이지 진행 상황과 설정은 이 기기의 브라우저에만 저장되며, 사이트 데이터를 삭제하면 초기화됩니다. 서버로 전송되는 것은 온라인 랭킹용 전투 결과뿐입니다.',
+  'faq.q.ranking': '온라인 랭킹이 있나요?',
+  'faq.a.ranking':
+    '네. 이기든 지든 전투가 끝날 때마다 캠페인 스테이지별·자유 대전 난이도별 월드 랭킹에 직접 정한 지휘관 이름으로 자동 등록됩니다. 오프라인에서 치른 전투 결과는 다음에 온라인 상태가 되면 전송됩니다.',
   'faq.q.privacy': 'STEELWAKE는 쿠키나 추적 기술을 사용하나요?',
   'faq.a.privacy':
-    '아니요. 쿠키, 분석 도구, 서드파티 스크립트를 전혀 사용하지 않으며, 게임이 외부로 데이터를 보내는 일도 없습니다.',
+    '아니요. 쿠키, 분석 도구, 서드파티 스크립트를 전혀 사용하지 않습니다. 온라인 랭킹에는 직접 정한 지휘관 이름, 무작위 플레이어 ID, 각 전투의 승패·점수·별·시간·언어만 저장됩니다. 계정이 필요 없고 IP 주소도 저장하지 않습니다(악용 방지용 단방향 일일 해시만 사용).',
 
   'cta.title': '해협이 당신을 기다립니다.',
   'cta.text': '무료로, 즉시, 모든 화면에서. STEELWAKE를 실행하고 애저 함대를 지휘하세요.',
@@ -199,6 +204,7 @@ export default {
   'footer.explore': '둘러보기',
   'footer.languages': '언어',
   'footer.credits': 'three.js로 제작',
+  'footer.licenses': '라이선스',
   'footer.privacy': '쿠키 없음, 추적 없음',
   'footer.version': '버전',
   'footer.top': '맨 위로',

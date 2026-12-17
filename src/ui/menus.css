@@ -1237,6 +1237,38 @@
   grid-column: 1 / -1;
 }
 
+/* ───────────────────────────────────────────── CSS-rotated fallback (html.force-landscape)
+   The game root is turned 90° on portrait phones without an orientation lock. touch-action is evaluated
+   in SCREEN axes, so the sheets' vertical scrolling (pan-y in the root's own axes) is a horizontal finger
+   drag on the screen. */
+html.force-landscape .swm-body {
+  touch-action: pan-x;
+}
+/* Chromium clips a backdrop-filter inside the rotated root to the overlap of the element's unrotated and
+   rotated boxes: the full-screen sheet / pause scrims blurred and dimmed only a square corner of the
+   screen. Rotated, the menus use no backdrop blur at all and the scrims are a denser plain tint instead. */
+html.force-landscape .swm {
+  --m-blur: none;
+}
+html.force-landscape .swm[data-view] .swm-scrim {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+html.force-landscape .swm[data-view='campaign'] .swm-scrim,
+html.force-landscape .swm[data-view='skirmish'] .swm-scrim,
+html.force-landscape .swm[data-view='settings'] .swm-scrim,
+html.force-landscape .swm[data-view='howto'] .swm-scrim,
+html.force-landscape .swm[data-view='pause'] .swm-scrim {
+  background: rgba(3, 8, 14, 0.78);
+}
+:root[data-theme='light'].force-landscape .swm[data-view='campaign'] .swm-scrim,
+:root[data-theme='light'].force-landscape .swm[data-view='skirmish'] .swm-scrim,
+:root[data-theme='light'].force-landscape .swm[data-view='settings'] .swm-scrim,
+:root[data-theme='light'].force-landscape .swm[data-view='howto'] .swm-scrim,
+:root[data-theme='light'].force-landscape .swm[data-view='pause'] .swm-scrim {
+  background: rgba(230, 238, 245, 0.82);
+}
+
 /* ───────────────────────────────────────────── motion */
 @keyframes swm-bob {
   0%,

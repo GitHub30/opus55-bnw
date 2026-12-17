@@ -14,6 +14,12 @@ export default {
   'meta.appDescription':
     '免费的写实 3D 即时海战攻城策略游戏。可在任何支持 WebGL 2 的现代浏览器中运行，可安装为应用并离线游玩。',
   'meta.howtoName': 'STEELWAKE 玩法指南',
+  'manifest.description': '免费的写实 3D 即时海战攻城策略游戏。建造战舰、潜艇和战机，穿越鲜活的海洋，攻破敌方要塞。支持离线游玩。',
+  'manifest.shot.wide': 'STEELWAKE 海战：战舰、潜艇和战机在写实的海峡中激战',
+  'manifest.shot.narrow': '在手机上玩 STEELWAKE：一键开战',
+  'manifest.shortcut.name': '立即开玩',
+  'manifest.shortcut.short': '开玩',
+  'manifest.shortcut.description': '马上启动 STEELWAKE',
 
   'nav.skip': '跳到主要内容',
   'nav.label': '主导航',
@@ -68,7 +74,7 @@ export default {
   'features.specials.title': '扭转战局的特殊打击',
   'features.specials.text': '在关键时刻呼叫炮火覆盖、巡航导弹齐射、声呐脉冲或全舰队维修。',
   'features.campaign.title': '12 个关卡，7 种天空',
-  'features.campaign.text': '从黎明战至入夜，穿越暴风骤雨、金色黄昏与雷暴，再到遭遇战中一试身手。',
+  'features.campaign.text': '从黎明战至入夜，穿越暴风骤雨、金色黄昏与雷暴，再到遭遇战中一试身手。每场战斗的结果都会登上在线排行榜。',
   'features.anywhere.title': '随时随地畅玩',
   'features.anywhere.text': '支持键盘、鼠标和触屏。安装为应用后可横屏全屏游玩，离线也能继续。',
 
@@ -76,7 +82,7 @@ export default {
   'howto.title': '四步掌控海峡',
   'howto.intro': '每场战斗只需几分钟。舰船会自动作战，你只需负责经济、生产和时机。',
   'howto.step1.title': '发展经济',
-  'howto.step1.text': '资源每秒都在增加。尽早升级精炼厂，让收入跟上战斗节奏。',
+  'howto.step1.text': '补给每秒都在增加。尽早升级精炼厂，让收入跟上战斗节奏。',
   'howto.step2.title': '组建均衡舰队',
   'howto.step2.text': '在三条生产线上排队建造水面舰艇、潜艇和战机。它们各有克制对象，混合搭配才是关键。',
   'howto.step3.title': '推进战线',
@@ -173,9 +179,12 @@ export default {
   'faq.a.install':
     '在 Chrome 或 Edge 中，使用本页面或地址栏中的“安装”按钮。在 iPhone 或 iPad 上，打开 Safari 的“分享”菜单并选择“添加到主屏幕”。安装后的应用会以横屏全屏模式启动。',
   'faq.q.save': '游戏进度保存在哪里？',
-  'faq.a.save': '关卡进度和设置仅保存在本设备的浏览器中，不会发送到任何服务器。清除网站数据会重置进度。',
+  'faq.a.save': '关卡进度和设置仅保存在本设备的浏览器中，清除网站数据会将其重置。唯一发送到服务器的，是用于在线排行榜的每场战斗结果。',
+  'faq.q.ranking': '有在线排行榜吗？',
+  'faq.a.ranking': '有。每场战斗结束后，无论胜负，都会以你选定的指挥官名称自动登记到对应战役关卡或遭遇战难度的全球排行榜。离线时打完的战斗会在下次联网时发送结果。',
   'faq.q.privacy': 'STEELWAKE 会使用 Cookie 或进行跟踪吗？',
-  'faq.a.privacy': '不会。没有 Cookie、没有统计分析，也没有任何第三方脚本——游戏从不向外发送数据。',
+  'faq.a.privacy':
+    '不会。没有 Cookie、没有统计分析，也没有任何第三方脚本。在线排行榜只保存你选定的指挥官名称、一个随机玩家 ID，以及每场战斗的胜负、分数、星级、用时和语言——无需账号，也不保存 IP 地址（仅保存用于防止滥用的单向每日哈希值）。',
 
   'cta.title': '海峡正等待你的到来。',
   'cta.text': '免费、即开即玩，适配各种屏幕。启动 STEELWAKE，指挥蔚蓝舰队。',
@@ -185,6 +194,7 @@ export default {
   'footer.explore': '浏览',
   'footer.languages': '语言',
   'footer.credits': '基于 three.js 构建',
+  'footer.licenses': '许可证',
   'footer.privacy': '无 Cookie，无跟踪',
   'footer.version': '版本',
   'footer.top': '返回顶部',

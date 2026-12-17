@@ -294,3 +294,10 @@
   gap: 8px;
   justify-content: flex-end;
 }
+
+/* CSS-rotated game root (html.force-landscape, portrait phone without an orientation lock): touch-action
+   is evaluated in SCREEN axes, so the slider's own axis is the screen's vertical one and the scrolling
+   sheet around it pans horizontally. */
+html.force-landscape .sws-range {
+  touch-action: pan-x;
+}

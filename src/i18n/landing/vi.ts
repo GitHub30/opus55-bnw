@@ -15,6 +15,13 @@ export default {
   'meta.appDescription':
     'Game chiến thuật công thành hải chiến thời gian thực, đồ họa 3D chân thực, hoàn toàn miễn phí. Chạy trên mọi trình duyệt hiện đại hỗ trợ WebGL 2, cài đặt được như ứng dụng và chơi được khi ngoại tuyến.',
   'meta.howtoName': 'Cách chơi STEELWAKE',
+  'manifest.description':
+    'Trò chơi chiến thuật công thành hải chiến thời gian thực miễn phí với đồ họa 3D chân thực. Đóng chiến hạm, tàu ngầm và máy bay, tiến qua đại dương sống động và phá tan thành trì địch. Chơi được ngoại tuyến.',
+  'manifest.shot.wide': 'Hải chiến trong STEELWAKE: chiến hạm, tàu ngầm và máy bay giao tranh trên eo biển chân thực',
+  'manifest.shot.narrow': 'STEELWAKE trên điện thoại: bắt đầu trận đấu chỉ với một chạm',
+  'manifest.shortcut.name': 'Chơi ngay',
+  'manifest.shortcut.short': 'Chơi',
+  'manifest.shortcut.description': 'Bắt đầu STEELWAKE ngay',
 
   'nav.skip': 'Chuyển đến nội dung chính',
   'nav.label': 'Điều hướng chính',
@@ -69,13 +76,13 @@ export default {
     'Vận hành song song xưởng đóng tàu, căn cứ tàu ngầm và sân bay. Kết hợp tàu nổi, tàu ngầm và máy bay để phá vỡ mọi tuyến phòng thủ.',
   'features.fortress.title': 'Nâng cấp pháo đài',
   'features.fortress.text':
-    'Đầu tư vào thu nhập, kho chứa, tốc độ đóng tàu, giáp, pháo duyên hải và công nghệ mới để mở khóa các cấp đơn vị mạnh hơn.',
+    'Đầu tư vào thu nhập, kho chứa, tốc độ đóng tàu, giáp, pháo duyên hải và công nghệ mới để mở khóa các bậc đơn vị mạnh hơn.',
   'features.specials.title': 'Đòn đặc biệt quyết định',
   'features.specials.text':
     'Gọi pháo kích, loạt tên lửa hành trình, xung sonar hoặc sửa chữa toàn hạm đội vào đúng thời khắc then chốt.',
   'features.campaign.title': 'Mười hai màn chơi, bảy bầu trời',
   'features.campaign.text':
-    'Chiến đấu từ bình minh đến khi màn đêm buông xuống, qua những cơn giông, giờ vàng và bão tố, rồi thử sức trong chế độ giao tranh tự do.',
+    'Chiến đấu từ bình minh đến khi màn đêm buông xuống, qua những cơn giông, giờ vàng và bão tố, rồi thử sức trong chế độ Giao tranh. Mọi trận đấu kết thúc đều được xếp hạng trực tuyến.',
   'features.anywhere.title': 'Chơi ở bất cứ đâu',
   'features.anywhere.text':
     'Hỗ trợ bàn phím, chuột và cảm ứng. Cài đặt như ứng dụng, chơi toàn màn hình ngang và tiếp tục chơi cả khi ngoại tuyến.',
@@ -85,7 +92,8 @@ export default {
   'howto.intro':
     'Mỗi trận chỉ kéo dài vài phút. Các đơn vị tự chiến đấu — nhiệm vụ của bạn là kinh tế, sản xuất và thời điểm ra đòn.',
   'howto.step1.title': 'Phát triển kinh tế',
-  'howto.step1.text': 'Tài nguyên được cộng mỗi giây. Hãy nâng cấp nhà máy lọc dầu sớm để thu nhập theo kịp nhịp trận đấu.',
+  'howto.step1.text':
+    'Quân nhu được cộng mỗi giây. Hãy nâng cấp nhà máy lọc dầu sớm để thu nhập theo kịp nhịp trận đấu.',
   'howto.step2.title': 'Xây dựng hạm đội cân bằng',
   'howto.step2.text':
     'Xếp hàng sản xuất tàu nổi, tàu ngầm và máy bay trên ba dây chuyền. Mỗi loại khắc chế một mối đe dọa khác nhau, vì vậy hãy kết hợp chúng.',
@@ -94,7 +102,7 @@ export default {
     'Đơn vị của bạn tự tiến về phía đối phương và giao chiến với mọi mục tiêu gặp phải. Theo dõi chiến tuyến và tăng viện ở nơi đang bị dồn ép.',
   'howto.step4.title': 'Ra đòn kết liễu',
   'howto.step4.text':
-    'Dùng đòn đặc biệt để phá thế giằng co, nghiên cứu các cấp mạnh hơn và đánh chìm thành trì của Hạm đội Ember để giành chiến thắng.',
+    'Dùng đòn đặc biệt để phá thế giằng co, nghiên cứu các bậc mạnh hơn và đánh chìm thành trì của Hạm đội Ember để giành chiến thắng.',
   'controls.title': 'Điều khiển',
   'controls.keyboard': 'Bàn phím',
   'controls.mouse': 'Chuột',
@@ -133,16 +141,16 @@ export default {
   'units.eyebrow': 'Hạm đội',
   'units.title': 'Mười hai đơn vị trên biển, dưới nước và trên không',
   'units.intro':
-    'Ba dây chuyền sản xuất hoạt động song song. Mở khóa các cấp mạnh hơn bằng công nghệ và phối hợp các binh chủng — đơn vị nào cũng có khắc tinh.',
+    'Ba dây chuyền sản xuất hoạt động song song. Mở khóa các bậc mạnh hơn bằng công nghệ và phối hợp các binh chủng — đơn vị nào cũng có khắc tinh.',
   'units.surface.title': 'Hạm đội mặt nước',
   'units.surface.line': 'Đóng tại xưởng tàu',
   'units.sub.title': 'Tàu ngầm',
   'units.sub.line': 'Đóng tại căn cứ tàu ngầm',
   'units.air.title': 'Không đoàn',
   'units.air.line': 'Sản xuất tại sân bay',
-  'units.tier1': 'Cấp 1',
-  'units.tier2': 'Cấp 2',
-  'units.tier3': 'Cấp 3',
+  'units.tier1': 'Bậc 1',
+  'units.tier2': 'Bậc 2',
+  'units.tier3': 'Bậc 3',
   'units.hotkey': 'Phím tắt',
   'units.patrol.name': 'Tàu tuần tra',
   'units.patrol.text': 'Nhanh và rẻ. Pháo tự động 30 mm giữ vững làn chiến trong những phút đầu.',
@@ -188,10 +196,13 @@ export default {
     'Trên Chrome hoặc Edge, dùng nút Cài đặt trên trang này hoặc trên thanh địa chỉ. Trên iPhone hoặc iPad, mở menu Chia sẻ trong Safari và chọn “Thêm vào MH chính”. Ứng dụng sau khi cài sẽ mở toàn màn hình theo chiều ngang.',
   'faq.q.save': 'Tiến trình của tôi được lưu ở đâu?',
   'faq.a.save':
-    'Tiến trình màn chơi và cài đặt chỉ được lưu trong trình duyệt trên thiết bị này. Không có dữ liệu nào được gửi lên máy chủ, và việc xóa dữ liệu trang web sẽ đặt lại tiến trình của bạn.',
+    'Tiến trình màn chơi và cài đặt chỉ được lưu trong trình duyệt trên thiết bị này; xóa dữ liệu trang web sẽ đặt lại chúng. Thứ duy nhất được gửi lên máy chủ là kết quả của mỗi trận đấu, dành cho bảng xếp hạng trực tuyến.',
+  'faq.q.ranking': 'Có bảng xếp hạng trực tuyến không?',
+  'faq.a.ranking':
+    'Có. Mỗi trận đấu kết thúc, dù thắng hay thua, đều được tự động ghi vào bảng xếp hạng toàn cầu của màn chiến dịch hoặc mức độ khó Giao tranh tương ứng, dưới tên chỉ huy do bạn chọn. Kết quả các trận chơi ngoại tuyến sẽ được gửi khi bạn trực tuyến trở lại.',
   'faq.q.privacy': 'STEELWAKE có dùng cookie hay theo dõi không?',
   'faq.a.privacy':
-    'Không. Không có cookie, không có công cụ phân tích và không có tập lệnh bên thứ ba — trò chơi không bao giờ gửi dữ liệu ra ngoài.',
+    'Không. Không có cookie, không có công cụ phân tích và không có tập lệnh bên thứ ba. Bảng xếp hạng trực tuyến chỉ lưu tên chỉ huy bạn chọn, một mã người chơi ngẫu nhiên và kết quả, điểm, số sao, thời gian, ngôn ngữ của mỗi trận — không cần tài khoản và không lưu địa chỉ IP (chỉ một mã băm một chiều theo ngày để chống lạm dụng).',
 
   'cta.title': 'Eo biển đang chờ bạn.',
   'cta.text': 'Miễn phí, chơi ngay và được thiết kế cho mọi màn hình. Mở STEELWAKE và nắm quyền chỉ huy Hạm đội Azure.',
@@ -201,6 +212,7 @@ export default {
   'footer.explore': 'Khám phá',
   'footer.languages': 'Ngôn ngữ',
   'footer.credits': 'Xây dựng bằng three.js',
+  'footer.licenses': 'Giấy phép',
   'footer.privacy': 'Không cookie, không theo dõi',
   'footer.version': 'Phiên bản',
   'footer.top': 'Về đầu trang',

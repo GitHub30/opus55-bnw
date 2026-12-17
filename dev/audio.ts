@@ -21,7 +21,7 @@ const GROUPS: { title: string; ids: SoundId[] }[] = [
   { title: 'Weapons', ids: ['gunSmall', 'gunMedium', 'gunHeavy', 'autocannon', 'missileLaunch', 'samLaunch', 'torpedoLaunch', 'bombDrop'] },
   { title: 'Impacts & water', ids: ['explosionSmall', 'explosionMedium', 'explosionLarge', 'explosionHuge', 'hitMetal', 'splash', 'underwaterBoom', 'sonarPing'] },
   { title: 'Interface & alerts', ids: ['uiClick', 'uiHover', 'uiDenied', 'uiBuild', 'uiUpgrade', 'alarm'] },
-  { title: 'Result stingers', ids: ['victory', 'defeat'] },
+  { title: 'Result stingers (procedural fallback of the result tracks)', ids: ['victory', 'defeat'] },
 ];
 const LABELS: Record<SoundId, string> = {
   gunSmall: 'Light gun',
@@ -90,7 +90,9 @@ function trigger(id: SoundId): void {
   audio.unlock();
   const p = pos();
   const before = audio.debug().voices?.played ?? 0;
-  audio.play(id, p.x, p.y, p.gain);
+  // play('victory' | 'defeat') starts the recorded result track (card below); these buttons audition the stinger
+  if (id === 'victory' || id === 'defeat') audio.playStinger(id);
+  else audio.play(id, p.x, p.y, p.gain);
   const played = (audio.debug().voices?.played ?? 0) > before;
   const b = buttons.get(id);
   if (b) {
@@ -198,6 +200,56 @@ for (const l of Object.keys(layerGains(0))) {
   layerBars.set(l, i);
 }
 
+// ───────────────────────────────────────────────────────────── result tracks
+
+$('rt-win').addEventListener('click', () => {
+  audio.unlock();
+  audio.play('victory');
+});
+$('rt-lose').addEventListener('click', () => {
+  audio.unlock();
+  audio.play('defeat');
+});
+$('rt-stop').addEventListener('click', () => audio.stopResultTrack());
+$('rt-prep').addEventListener('click', () => {
+  audio.unlock();
+  audio.prepareResultTracks();
+});
+let streamTd: Float32Array<ArrayBuffer> | null = null;
+function drawResultTracks(dbg: ReturnType<typeof audio.debug>): void {
+  const r = dbg.resultTrack;
+  const an = audio.analyser('stream');
+  let rms = 0;
+  if (an) {
+    if (!streamTd || streamTd.length !== an.fftSize) streamTd = new Float32Array(an.fftSize);
+    an.getFloatTimeDomainData(streamTd);
+    let sq = 0;
+    for (const v of streamTd) sq += v * v;
+    rms = Math.sqrt(sq / streamTd.length);
+  }
+  const t = (x: number) => `${Math.floor(x / 60)}:${String(Math.floor(x % 60)).padStart(2, '0')}`;
+  const kv: [string, string][] = [
+    ['support', r.supported ? 'AAC ok' : 'no AAC — stinger only'],
+    ['active', r.active ?? '—'],
+    ['score', dbg.musicHeld ? 'held silent' : 'free'],
+    ['stream rms', rms > 1e-6 ? `${(20 * Math.log10(rms)).toFixed(1)} dBFS` : '−∞'],
+    ['stingers', String(r.stingers)],
+  ];
+  for (const k of ['victory', 'defeat'] as const) {
+    const i = r.tracks[k];
+    kv.push([k, i.state === 'none' ? 'not loaded' : `${i.state} · ${t(i.currentTime)} / ${t(i.duration)} · ready ${i.readyState} · gain ${i.gain.toFixed(2)}${i.error ? ` · error ${i.error}` : ''}`]);
+  }
+  const el = $('rtstats');
+  el.replaceChildren();
+  for (const [a, b] of kv) {
+    const s1 = document.createElement('span');
+    s1.textContent = a;
+    const s2 = document.createElement('span');
+    s2.textContent = b;
+    el.append(s1, s2);
+  }
+}
+
 // ───────────────────────────────────────────────────────────── ambience + engine
 
 const ambEl = $('amb');
@@ -281,6 +333,7 @@ function drawMeters(now: number): void {
   if (now - lastUi < 33) return;
   lastUi = now;
   const dbg = audio.debug();
+  drawResultTracks(dbg);
   const status = $('status');
   status.dataset.state = dbg.state;
   $('state').textContent =

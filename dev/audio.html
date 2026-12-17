@@ -161,6 +161,13 @@
     <div class="kv" id="mstats"></div>
   </section>
 
+  <section class="card" aria-labelledby="h-result">
+    <h2 id="h-result">Result tracks <span class="hint">public/audio/win.m4a · lose.m4a</span></h2>
+    <div class="actions"><button id="rt-win" type="button">Victory track</button><button id="rt-lose" type="button">Defeat track</button><button id="rt-stop" type="button">Stop (0.6 s fade)</button><button id="rt-prep" type="button">Preload</button></div>
+    <div class="kv" id="rtstats"></div>
+    <p class="note">What play('victory') / play('defeat') does in the game: the track streams through the music bus (music volume, soft limiter, master, mute) while the score is held silent, and fades out when the ambience changes, a battle-level score starts or Stop is pressed. The procedural stinger plays only if the file cannot.</p>
+  </section>
+
   <section class="card" aria-labelledby="h-amb">
     <h2 id="h-amb">Ambience</h2>
     <div class="chips" role="radiogroup" aria-labelledby="h-amb" id="amb"></div>

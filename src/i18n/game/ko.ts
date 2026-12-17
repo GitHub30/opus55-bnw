@@ -164,7 +164,7 @@ export default {
   'hud.building': '생산 중, {pct}%',
   'hud.tier': '{n}티어',
   'hud.locked': '잠김',
-  'hud.needTech': '기술 연구 {n}단계 필요',
+  'hud.needTech': '기술 연구 레벨 {n} 필요',
   'hud.notInStage': '이 스테이지에서는 사용 불가',
   'hud.queueFull': '대기열 가득 참',
   'hud.unaffordable': '보급 부족',

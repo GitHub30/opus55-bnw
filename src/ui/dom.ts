@@ -132,6 +132,110 @@ export function localPoint(clientX: number, clientY: number, root: Element): { x
   return isRotated() ? { x: clientY - R.top, y: R.right - clientX } : { x: clientX - R.left, y: clientY - R.top };
 }
 
+/** Thumb diameter of the styled range sliders (settings.css .sws-range::-webkit-slider-thumb). */
+const RANGE_THUMB = 20;
+
+/**
+ * Companion of rotatedRangeDrag(), attached to each slider itself (so only the slider's own box becomes a
+ * blocking touch region): while the root is rotated, the browser's own touch handling of the slider is
+ * cancelled, because Chromium would otherwise read a drag across the rotated slider as one along it and
+ * keep re-setting the value under the finger. rotatedRangeDrag() handles both directions instead.
+ */
+export function rotatedRangeTouchGuard(input: HTMLInputElement): void {
+  input.addEventListener(
+    'touchmove',
+    (e) => {
+      if (isRotated() && e.cancelable) e.preventDefault();
+    },
+    { passive: false },
+  );
+}
+
+/** Nearest ancestor of `e` that scrolls vertically (in its own, possibly rotated, axes). */
+function scrollerOf(e: Element): HTMLElement | null {
+  for (let n = e.parentElement; n; n = n.parentElement) {
+    const oy = getComputedStyle(n).overflowY;
+    if ((oy === 'auto' || oy === 'scroll') && n.scrollHeight > n.clientHeight + 1) return n;
+  }
+  return null;
+}
+
+/**
+ * Touch / pen drags on the <input type="range"> sliders inside `container` while the game root is
+ * CSS-rotated. Chromium classifies a touch slide by its SCREEN direction and ignores one that runs across
+ * a horizontal slider, so in the rotated root (where the slider runs down the screen) a finger could only
+ * tap the track, never drag the thumb; and the slider's internal pan-y, intersected with the swapped
+ * pan-x of the rotated sheets, leaves no browser panning at all, so a drag that starts on a slider could
+ * not scroll the sheet either. While rotated, the first few pixels of such a drag pick its axis in the
+ * root's own coordinates: along the slider it sets the value from the slider-local position (the mapping
+ * the native tap uses as well) and fires the usual input / change events; across it, it scrolls the
+ * nearest scrolling ancestor and leaves the value where it was. Unrotated, and for the mouse, the
+ * browser's own handling is untouched (and when a browser does take the gesture, pointercancel ends it).
+ * Returns a disposer.
+ */
+export function rotatedRangeDrag(container: HTMLElement): () => void {
+  type Drag = { input: HTMLInputElement; id: number; from: string; x: number; y: number; mode: '' | 'slide' | 'scroll'; scroller: HTMLElement | null; top: number };
+  let drag: Drag | null = null;
+  const setValue = (input: HTMLInputElement, s: string): void => {
+    if (s === input.value) return;
+    input.value = s;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const slide = (d: Drag, e: PointerEvent): void => {
+    const { input } = d;
+    const len = localRect(input, input).w;
+    const pos = localPoint(e.clientX, e.clientY, input).x;
+    const min = Number(input.min || 0);
+    const max = Number(input.max || 100);
+    const step = input.step === 'any' ? 0 : Number(input.step || 1);
+    const f = Math.max(0, Math.min(1, (pos - RANGE_THUMB / 2) / Math.max(1, len - RANGE_THUMB)));
+    let v = min + f * (max - min);
+    if (step > 0) v = min + Math.round((v - min) / step) * step;
+    setValue(input, String(Math.max(min, Math.min(max, v))));
+  };
+  const down = (e: PointerEvent): void => {
+    if (e.pointerType === 'mouse' || !isRotated()) return;
+    const input = (e.target as Element | null)?.closest?.('input[type="range"]');
+    if (!(input instanceof HTMLInputElement) || input.disabled) return;
+    drag = { input, id: e.pointerId, from: input.value, x: e.clientX, y: e.clientY, mode: '', scroller: null, top: 0 };
+  };
+  const move = (e: PointerEvent): void => {
+    const d = drag;
+    if (!d || e.pointerId !== d.id) return;
+    // root-local deltas (rotated +90°: local x runs down the screen, local y from right to left)
+    const along = e.clientY - d.y;
+    const across = d.x - e.clientX;
+    if (!d.mode) {
+      if (Math.max(Math.abs(along), Math.abs(across)) < 6) return;
+      d.mode = Math.abs(along) >= Math.abs(across) ? 'slide' : 'scroll';
+      if (d.mode === 'scroll') {
+        d.scroller = scrollerOf(d.input);
+        d.top = d.scroller?.scrollTop ?? 0;
+        setValue(d.input, d.from); // undo the jump the browser made on touch start
+      }
+    }
+    if (d.mode === 'slide') slide(d, e);
+    else if (d.scroller) d.scroller.scrollTop = d.top - across;
+  };
+  const end = (e: PointerEvent): void => {
+    const d = drag;
+    if (!d || e.pointerId !== d.id) return;
+    drag = null;
+    if (e.type === 'pointerup' && d.input.value !== d.from) d.input.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  container.addEventListener('pointerdown', down);
+  container.addEventListener('pointermove', move);
+  container.addEventListener('pointerup', end);
+  container.addEventListener('pointercancel', end);
+  return () => {
+    container.removeEventListener('pointerdown', down);
+    container.removeEventListener('pointermove', move);
+    container.removeEventListener('pointerup', end);
+    container.removeEventListener('pointercancel', end);
+    drag = null;
+  };
+}
+
 // ───────────────────────────────────────────────────────────── focus management
 
 const FOCUSABLE =
@@ -153,6 +257,12 @@ export class FocusTrap {
   private restoreTo: HTMLElement | null = null;
   private readonly onKey = (e: KeyboardEvent) => {
     if (e.key !== 'Tab' || !this.container || FocusTrap.stack[FocusTrap.stack.length - 1] !== this) return;
+    // A trap whose container left the document (its owner was torn down without releasing it) must never
+    // keep swallowing Tab for the rest of the page: let it go and leave the key alone.
+    if (!this.container.isConnected) {
+      this.release(false);
+      return;
+    }
     const list = focusables(this.container);
     if (!list.length) {
       e.preventDefault();

@@ -7,10 +7,16 @@
  *       pre-rendered language button (flag + native name), hotkeys from src/game/ids.ts, version,
  *       inlined runtime `ui.*` strings and the game-chunk list for idle prefetch (#sw-data)
  *   dist/sitemap.xml (+ hreflang alternates), robots.txt, llms.txt, llms-full.txt, 404.html, .nojekyll
+ *   dist/manifest.webmanifest, dist/{ja,zh,ko,vi}/manifest.webmanifest
+ *       one web app manifest per language page (localized description, screenshot labels, shortcut);
+ *       id / start_url / scope / name / icons are identical in all of them, so switching language never
+ *       looks like a different app or an identity change to the browser
  *   dist/sw.js
  *       versioned precache of everything needed offline (unchanged files are copied from the previous
  *       cache instead of downloaded again), cache-first for assets, network-first navigations with a
- *       cached fallback, old-cache cleanup, waiting-worker update flow (SKIP_WAITING message)
+ *       cached fallback, old-cache cleanup, waiting-worker update flow (SKIP_WAITING message).
+ *       Never touched by it: <base>audio/ (large result tracks, media Range requests: network only, not
+ *       precached) and every cross-origin request (e.g. the online ranking API).
  *
  *   node scripts/postbuild.mjs [--dist=dist]       env: SITE_URL (canonical origin + path), BASE_PATH
  */
@@ -23,6 +29,7 @@ import { parse, TextNode, type HTMLElement } from 'node-html-parser';
 import { LANGS, type Lang } from '../src/app/contracts';
 import { FACTIONS, HOTKEYS, keyLabel, SPECIAL_IDS, STAGES, UNIT_IDS, UPGRADE_IDS } from '../src/game/ids';
 import { langButtonHtml } from '../src/i18n/flags';
+import gameEn from '../src/i18n/game/en';
 import en from '../src/i18n/landing/en';
 import ja from '../src/i18n/landing/ja';
 import ko from '../src/i18n/landing/ko';
@@ -425,6 +432,7 @@ function localize(code: Lang, input: PageInput): string {
   }
   for (const sel of ['meta[property="og:image"]', 'meta[name="twitter:image"]']) doc.querySelector(sel)?.setAttribute('content', OG_IMAGE);
   doc.querySelector('link[rel="alternate"][type="text/markdown"]')?.setAttribute('href', `${base}llms.txt`);
+  doc.querySelector('link[rel="manifest"]')?.setAttribute('href', `${base}${L.path}manifest.webmanifest`);
 
   // structured data + inline runtime data
   const ld = doc.querySelector('#sw-ld');
@@ -524,20 +532,17 @@ Sitemap: ${SITE_URL}sitemap.xml
 `;
 }
 
-const UPGRADE_INFO: Record<string, [string, string]> = {
-  refinery: ['Refinery', 'raises resource income'],
-  logistics: ['Logistics', 'raises the resource storage cap'],
-  dockyard: ['Dockyard', 'speeds up production on all three lines'],
-  armor: ['Armor', 'adds fortress hit points and repairs the fortress'],
-  defense: ['Coastal defense', 'activates the fortress turret slots one by one'],
-  tech: ['Technology', 'unlocks tier 2, then tier 3 units'],
-};
-const SPECIAL_INFO: Record<string, [string, string]> = {
-  barrage: ['Artillery barrage', 'an artillery salvo on a chosen area of the lane'],
-  missileStrike: ['Missile strike', 'a cruise-missile salvo on a chosen target'],
-  sonar: ['Sonar pulse', 'damages and slows enemy submarines in an area'],
-  repair: ['Fleet repair', 'repairs every friendly unit and part of the fortress'],
-};
+/** Upgrade / special names and effects exactly as the game shows them (English game dictionary). */
+const GAME_EN = gameEn as Record<string, string>;
+const gameText = (key: string, fallback: string) => GAME_EN[key] ?? (warn(`game string "${key}" missing`), fallback);
+const upgradeInfo = (id: string): [string, string] => [gameText(`upgrade.${id}.name`, id), gameText(`upgrade.${id}.desc`, '')];
+const specialInfo = (id: string): [string, string] => [gameText(`special.${id}.name`, id), gameText(`special.${id}.desc`, '')];
+
+/** Facts shared by llms.txt and llms-full.txt (English). */
+const FLAGS_FACT =
+  "Their bases fly real national flags: the player's Azure Fleet base on the left flies the flag of Taiwan (Republic of China), and the enemy Ember Armada base on the right flies the flag of the People's Republic of China.";
+const RANKING_PRIVACY =
+  'The online ranking stores only the commander name the player chooses, a random player ID and each finished battle\'s result, score, stars, time and language. There is no account, and no IP addresses are stored (only a one-way daily hash used to limit abuse).';
 
 function llmsTxt(facts: GameFacts): string {
   const d = (k: string) => tr('en', k);
@@ -545,13 +550,14 @@ function llmsTxt(facts: GameFacts): string {
 
 > ${d('meta.appDescription')} The player commands the ${FACTIONS[0].name}: build warships, submarines and aircraft on three production lines, push across a strait and destroy the ${FACTIONS[1].name}'s fortress.
 
-STEELWAKE is an original game (its own name, fictional factions, units, stages, art and music). Key facts:
+STEELWAKE is an original game: its name, the fictional factions (${FACTIONS[0].name} and ${FACTIONS[1].name}), units, stages and art are its own designs. ${FLAGS_FACT} Key facts:
 
 - Price: free — no ads, no in-app purchases, no account.
 - Runs in: any modern browser with WebGL 2 on desktop, tablet and phone; installable as an app (PWA), full-screen landscape, works offline.
 - Genre: real-time naval lane strategy / siege, single player; ${STAGES.length} campaign stages plus skirmish.
+- Online ranking: every finished battle (victory or defeat) is registered automatically on a world ranking for its campaign stage or skirmish difficulty, under a commander name the player picks.
 - Languages: English, Japanese, Simplified Chinese, Korean, Vietnamese (follows the browser language).
-- Privacy: no cookies, no analytics, no third-party scripts; progress is stored only in the browser.
+- Privacy: no cookies, no analytics, no third-party scripts; progress and settings are stored only in the browser. ${RANKING_PRIVACY}
 
 ## Play
 
@@ -586,12 +592,12 @@ function llmsFullTxt(facts: GameFacts): string {
       .join('\n');
   const rows = hotkeyRows();
   const features = ['ocean', 'fronts', 'fortress', 'specials', 'campaign', 'anywhere'];
-  const faq = ['free', 'offline', 'devices', 'languages', 'install', 'save', 'privacy'];
+  const faq = ['free', 'offline', 'devices', 'languages', 'install', 'save', 'ranking', 'privacy'];
   return `# STEELWAKE — full guide
 
 > ${d('meta.appDescription')}
 
-STEELWAKE is an original real-time naval siege strategy game in photoreal 3D. Everything in it is its own design: the name, the fictional factions (the ${FACTIONS[0].name}, played by you, and the ${FACTIONS[1].name}), the units, the stages, the artwork and the music. It is free, runs entirely in the web browser and never sends data anywhere.
+STEELWAKE is an original real-time naval siege strategy game in photoreal 3D. The name, the fictional factions (the ${FACTIONS[0].name}, played by you, and the ${FACTIONS[1].name}), the units, the stages and the artwork are its own designs. ${FLAGS_FACT} It is free and runs entirely in the web browser; the only data it sends anywhere is finished-battle results for the online ranking (see "Online ranking").
 
 - Website: ${SITE_URL}
 - Languages: ${LANGS.map((l) => `${l.native} (${SITE_URL}${l.path})`).join(', ')}
@@ -648,19 +654,19 @@ ${unitTable('air')}
 
 ## Fortress upgrades
 
-Upgrades are bought instantly with resources; each has several levels with rising prices.
+The currency is ${gameText('hud.supply', 'Supply').toLowerCase()}: it arrives every second and pays for units, upgrades and specials. Upgrades are bought instantly with ${gameText('hud.supply', 'Supply').toLowerCase()}; each has several levels with rising prices.
 
 | Upgrade | Hotkey | Levels | Effect |
 |---|---|---|---|
-${UPGRADE_IDS.map((id) => `| ${UPGRADE_INFO[id]?.[0] ?? id} | ${keyText(HOTKEYS.upgrades[id])} | ${facts.upgrades[id]?.max ?? '–'} | ${UPGRADE_INFO[id]?.[1] ?? ''} |`).join('\n')}
+${UPGRADE_IDS.map((id) => `| ${upgradeInfo(id)[0]} | ${keyText(HOTKEYS.upgrades[id])} | ${facts.upgrades[id]?.max ?? '–'} | ${upgradeInfo(id)[1]} |`).join('\n')}
 
 ## Special strikes
 
-Specials cost resources and need time to recharge after each use; targeted specials are aimed by clicking or tapping the sea.
+Specials cost ${gameText('hud.supply', 'Supply').toLowerCase()} and need time to recharge after each use; targeted specials are aimed by clicking or tapping the sea.
 
 | Special | Hotkey | Cooldown | Effect |
 |---|---|---|---|
-${SPECIAL_IDS.map((id) => `| ${SPECIAL_INFO[id]?.[0] ?? id} | ${keyText(HOTKEYS.specials[id])} | ${facts.specials[id]?.cooldown ? `${facts.specials[id].cooldown} s` : '–'} | ${SPECIAL_INFO[id]?.[1] ?? ''} |`).join('\n')}
+${SPECIAL_IDS.map((id) => `| ${specialInfo(id)[0]} | ${keyText(HOTKEYS.specials[id])} | ${facts.specials[id]?.cooldown ? `${facts.specials[id].cooldown} s` : '–'} | ${specialInfo(id)[1]} |`).join('\n')}
 
 ## Campaign
 
@@ -668,10 +674,70 @@ ${STAGES.length} stages, each with its own sky and sea (dawn, noon, overcast, go
 
 ${STAGES.map((s) => `${s.id}. ${s.name}`).join('\n')}
 
+## Online ranking
+
+Every finished battle, victory or defeat, is registered automatically on a world ranking, under a commander name the player chooses. Results of battles played offline are sent the next time the device is online.
+
+- Boards: one per campaign stage (${STAGES.length}) and one per skirmish difficulty (5); each commander appears once per board with their best score.
+- The boards are shown inside the game; there is no separate ranking website.
+- Privacy: ${RANKING_PRIVACY.replace(/^The online ranking/, 'the ranking')}
+
 ## FAQ
 
 ${faq.map((k) => `### ${d(`faq.q.${k}`)}\n\n${d(`faq.a.${k}`)}`).join('\n\n')}
 `;
+}
+
+// ───────────────────────────────────────────────────────────── web app manifests
+
+interface ManifestImage {
+  src: string;
+  [k: string]: unknown;
+}
+interface WebManifest {
+  icons?: ManifestImage[];
+  screenshots?: (ManifestImage & { form_factor?: string; label?: string })[];
+  shortcuts?: { name?: string; short_name?: string; description?: string; url?: string; icons?: ManifestImage[] }[];
+  [k: string]: unknown;
+}
+
+/**
+ * public/manifest.webmanifest is the template. Every language page links its own copy with localized
+ * description, screenshot labels and shortcut (which opens that language's page). All URLs become
+ * absolute under the base path, so the copies in ja/ … vi/ resolve exactly like the root one. id,
+ * start_url (the root page, whose boot script picks the language), scope, name, short_name and icons are
+ * identical everywhere: browsers key an installed app on its id and ask the user to confirm name / icon
+ * changes, so a language switch must not change them (the name is the brand).
+ */
+function writeManifests(base: string): void {
+  const file = join(DIST, 'manifest.webmanifest');
+  if (!existsSync(file)) return void warn('manifest.webmanifest missing');
+  const src = JSON.parse(readFileSync(file, 'utf8')) as WebManifest;
+  const abs = (u: string) => (/^(\/|[a-z]+:)/i.test(u) ? u : base + u.replace(/^\.\//, ''));
+  const imgs = <T extends ManifestImage>(list: T[] | undefined) => list?.map((i) => ({ ...i, src: abs(i.src) }));
+  for (const l of LANGS) {
+    const t = (k: string) => tr(l.code, k);
+    const m: WebManifest = {
+      ...src,
+      id: base,
+      start_url: base,
+      scope: base,
+      lang: l.htmlLang,
+      dir: 'ltr',
+      description: t('manifest.description'),
+      icons: imgs(src.icons),
+      screenshots: imgs(src.screenshots)?.map((sc) => ({ ...sc, label: t(sc.form_factor === 'narrow' ? 'manifest.shot.narrow' : 'manifest.shot.wide') })),
+      shortcuts: src.shortcuts?.map((sh) => ({
+        ...sh,
+        name: t('manifest.shortcut.name'),
+        short_name: t('manifest.shortcut.short'),
+        description: t('manifest.shortcut.description'),
+        url: `${base}${l.path}?play=1`,
+        icons: imgs(sh.icons),
+      })),
+    };
+    write(`${l.path}manifest.webmanifest`, JSON.stringify(m));
+  }
 }
 
 // ───────────────────────────────────────────────────────────── 404
@@ -712,6 +778,16 @@ async function notFoundPage(base: string): Promise<string> {
   var a = d.getElementById('home');
   a.textContent = t.home;
   a.href = B + t.path;
+  // An explicit language link wins over browser detection on the root page: remember the choice first.
+  d.addEventListener('click', function (e) {
+    var el = e.target && e.target.closest ? e.target.closest('a[data-lang-link]') : null, v;
+    if (!el) return;
+    try {
+      v = JSON.parse(localStorage.getItem('sw.settings') || '{}') || {};
+      v.lang = el.getAttribute('data-lang-link');
+      localStorage.setItem('sw.settings', JSON.stringify(v));
+    } catch (err) {}
+  });
 })();`);
   const e = (k: string) => escText(tr('en', k));
   return `<!doctype html>
@@ -752,7 +828,7 @@ ${MARK}
 <p id="p">${e('notfound.text')}</p>
 <a class="btn" id="home" href="${base}">${e('notfound.home')}</a>
 <nav aria-label="Languages"><ul>
-${LANGS.map((l) => `<li><a href="${base}${l.path}" lang="${l.htmlLang}" hreflang="${l.htmlLang}">${escText(l.native)}</a></li>`).join('\n')}
+${LANGS.map((l) => `<li><a href="${base}${l.path}" lang="${l.htmlLang}" hreflang="${l.htmlLang}" data-lang-link="${l.code}">${escText(l.native)}</a></li>`).join('\n')}
 </ul></nav>
 </main>
 <script>${script}</script>
@@ -765,8 +841,10 @@ ${LANGS.map((l) => `<li><a href="${base}${l.path}" lang="${l.htmlLang}" hreflang
 
 /** Files that are not needed offline (store / crawler assets and fallback image formats). */
 function precacheable(rel: string): boolean {
-  if (/^(sw\.js|404\.html|sitemap\.xml|robots\.txt|llms(-full)?\.txt|\.nojekyll)$/.test(rel)) return false;
+  if (/^(sw\.js|404\.html|sitemap\.xml|robots\.txt|llms(-full)?\.txt|\.nojekyll|THIRD-PARTY-LICENSES\.txt)$/.test(rel)) return false;
   if (/^(og|screenshots)\//.test(rel)) return false;
+  // Result tracks (several MB each): streamed with Range requests, never stored by the service worker.
+  if (/^audio\//.test(rel)) return false;
   if (/^hero\/.*\.(jpe?g|webp)$/.test(rel)) return false; // every browser that can run the game decodes AVIF
   if (/(^|\/)\./.test(rel)) return false;
   return true;
@@ -783,6 +861,7 @@ const PAGES = ${JSON.stringify(pages)};
 const PRECACHE = ${JSON.stringify(entries)};
 const OPTIONAL = /\\.(?:png|jpe?g|webp|avif|svg|gif)$/;
 const NAV_TIMEOUT = 3500;
+const AUDIO = BASE + 'audio/';
 
 const abs = (p) => new URL(BASE + p, self.location.origin).href;
 const ROOT = abs('');
@@ -920,15 +999,20 @@ async function asset(event, url) {
   const hit = (await cache.match(event.request)) || (await cache.match(url.origin + url.pathname));
   if (hit) return hit;
   const res = await fetch(event.request);
-  if (res.ok && res.type === 'basic' && !url.search) event.waitUntil(cache.put(event.request, res.clone()).catch(() => {}));
+  if (res.status === 200 && res.type === 'basic' && !url.search) event.waitUntil(cache.put(event.request, res.clone()).catch(() => {}));
   return res;
 }
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
+  // Not handled at all (the browser goes straight to the network): non-GET requests (e.g. ranking
+  // submissions), media Range requests, every cross-origin request (the online ranking API and anything
+  // else off-site is never cached or intercepted) and everything under <base>audio/ (large result
+  // tracks: network only, neither precached nor runtime-cached).
   if (req.method !== 'GET' || req.headers.has('range')) return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin || !url.pathname.startsWith(BASE)) return;
+  if (url.pathname.startsWith(AUDIO)) return;
   if (req.mode === 'navigate') {
     const key = pageKey(req.url);
     const network = fromNetwork(event, key);
@@ -983,13 +1067,7 @@ async function main(): Promise<void> {
   write('404.html', await notFoundPage(base));
   write('.nojekyll', '');
 
-  // manifest id must match the deployed base path
-  const manifestFile = join(DIST, 'manifest.webmanifest');
-  if (existsSync(manifestFile)) {
-    const manifest = JSON.parse(readFileSync(manifestFile, 'utf8')) as Record<string, unknown>;
-    manifest.id = base;
-    writeFileSync(manifestFile, JSON.stringify(manifest));
-  } else warn('manifest.webmanifest missing');
+  writeManifests(base);
 
   // service worker: every offline file, revisioned by content
   const entries: [string, string][] = [];

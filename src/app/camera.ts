@@ -2,6 +2,13 @@
  * Side-view camera rig: pans along the lane, zooms, keeps the battle band (aircraft → submarines)
  * framed inside the area not covered by HUD chrome (off-axis lens shift), adds subtle handheld motion
  * and impact shake.
+ *
+ * Framing ("zoom 1"): the camera distance is chosen so that the band the units actually use — subs at
+ * ≈ -16 up to bombers at ≈ +34 — fills the clear (un-occluded) height, but never at fewer than
+ * MIN_PX_PER_UNIT screen pixels per world unit: on short phone screens that would shrink the ships to
+ * specks, so there the view shows a slightly shorter band and the vertical framing follows the content
+ * (see {@link CameraRig.frameContent}). Zooming in also keeps the action in view vertically; zooming out
+ * goes all the way to the whole strait.
  */
 import * as THREE from 'three';
 import { WORLD } from '../game/world';
@@ -13,11 +20,39 @@ export interface Insets {
   right: number;
 }
 
+/** What {@link CameraRig.frameContent} needs to know about a unit. */
+export interface FramedUnit {
+  readonly alive: boolean;
+  readonly x: number;
+  readonly y: number;
+  readonly domain: 'surface' | 'sub' | 'air';
+}
+
+/** Vertical band framed at zoom 1 (world y at z = 0): deep subs … bombers, with a little air. */
+const FIT_MIN_Y = -17;
+const FIT_MAX_Y = 34;
+/** Hard limits of the vertical pan (seabed … top of the air band). */
+const LIMIT_MIN_Y = WORLD.seabedY + 6;
+const LIMIT_MAX_Y = WORLD.frameMaxY + 4;
+/** At zoom 1 a world unit is never drawn smaller than this (CSS px) — readability on phones. */
+const MIN_PX_PER_UNIT = 7;
+/** …but the default view always keeps at least this much of the band (world units). */
+const MIN_BAND = 36;
+/** Widest lane span (world units) shown at zoom 1 on ultra-wide screens. */
+const MAX_SPAN = 200;
+/** Lane span the camera can zoom out to (the whole strait, fortress to fortress). */
+const OVERVIEW_SPAN = 2 * WORLD.fortressFrontX + 90;
+/** Seconds a manual vertical drag overrides the automatic vertical framing. */
+const MANUAL_HOLD = 6;
+
 const _ray = new THREE.Raycaster();
 const _ndc = new THREE.Vector2();
 const _plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
 const _hit = new THREE.Vector3();
 const _target = new THREE.Vector3();
+const _lo: number[] = [];
+const _hi: number[] = [];
+const _wt: number[] = [];
 
 export class CameraRig {
   readonly camera: THREE.PerspectiveCamera;
@@ -25,21 +60,24 @@ export class CameraRig {
   x = -240;
   private tx = -240;
   private vx = 0;
-  /** Zoom factor: 1 = fit the whole battle band; < 1 closer; > 1 wider. */
+  /** Zoom factor: 1 = default framing; < 1 closer; > 1 wider (up to the whole strait). */
   zoom = 1;
   private tzoom = 1;
-  /** Vertical offset (world units) of the target when zoomed in. */
-  private yOff = 0;
-  private tyOff = 0;
+  /** World y of the view centre (z = 0) and its target. */
+  private cy = (FIT_MIN_Y + FIT_MAX_Y) / 2;
+  private tcy = (FIT_MIN_Y + FIT_MAX_Y) / 2;
+  /** Centre requested by the automatic content framing (null = band centre). */
+  private autoCy: number | null = null;
+  private manualHold = 0;
   /** Elevation angle of the camera above the target (radians). */
   elevation = THREE.MathUtils.degToRad(3.2);
-  minZoom = 0.42;
-  maxZoom = 1.3;
+  minZoom = 0.4;
+  maxZoom = 1.6;
   shakeEnabled = true;
   /** Visible lane width at z = 0 (world units), updated every frame. */
   viewWidth = 120;
-  /** Visible band height at z = 0. */
-  viewHeight = 60;
+  /** Visible band height at z = 0 (clear region only). */
+  viewHeight = 50;
   /** Automatic cinematic drift (menu attract mode). */
   autopilot: { x: number; zoom: number } | null = null;
 
@@ -66,17 +104,19 @@ export class CameraRig {
     this.h = Math.max(1, height);
     this.insets = { ...insets };
     const clearH = Math.max(80, this.h - insets.top - insets.bottom);
-    const frac = clearH / this.h;
-    const band = WORLD.frameMaxY - WORLD.frameMinY;
     const tanHalf = Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2);
-    // Fit the band into the clear region with a small margin; on very wide screens also limit how much
-    // horizontal span we show so ships do not become tiny.
-    let d = band / (2 * tanHalf * frac * 0.94);
-    const aspect = this.w / this.h;
-    const maxSpan = 260; // world units across at zoom 1
-    const span = 2 * d * tanHalf * aspect;
-    if (span > maxSpan) d *= maxSpan / span;
-    this.fitDist = d;
+    // band (world units) visible in the clear region at zoom 1
+    let band = (FIT_MAX_Y - FIT_MIN_Y) / 0.96;
+    band = Math.min(band, Math.max(MIN_BAND, clearH / MIN_PX_PER_UNIT));
+    // ultra-wide screens: limit the lane span so ships do not become tiny
+    const span = (band * this.w) / clearH;
+    if (span > MAX_SPAN) band *= MAX_SPAN / span;
+    // distance at which `band` world units fill clearH pixels
+    this.fitDist = (band * this.h) / (clearH * 2 * tanHalf);
+    // zoom out far enough to see the whole strait
+    const width1 = (band * this.w) / clearH;
+    this.maxZoom = Math.max(1.6, OVERVIEW_SPAN / width1);
+    if (this.tzoom > this.maxZoom) this.tzoom = this.maxZoom;
   }
 
   /** Pan by a world-space delta. */
@@ -106,15 +146,37 @@ export class CameraRig {
     if (immediate) this.zoom = this.tzoom;
   }
 
-  /** Vertical pan (only meaningful while zoomed in). */
-  panY(dy: number): void {
-    this.tyOff += dy;
+  get targetZoom(): number {
+    return this.tzoom;
   }
 
-  /** Absolute vertical pan offset (clamped to the zoom slack on the next update). */
+  /** Manual vertical pan (drag); suspends the automatic vertical framing for a few seconds. */
+  panY(dy: number): void {
+    if (Math.abs(dy) < 1e-4) return;
+    this.tcy += dy;
+    this.manualHold = MANUAL_HOLD;
+  }
+
+  /** Absolute vertical offset from the default band centre (clamped on the next update). */
   setYOffset(y: number, immediate = false): void {
-    this.tyOff = y;
-    if (immediate) this.yOff = y;
+    this.tcy = (FIT_MIN_Y + FIT_MAX_Y) / 2 + y;
+    this.manualHold = 1e9;
+    if (immediate) this.cy = this.tcy;
+  }
+
+  /** Resume automatic vertical framing (e.g. after a capture or a stage restart). */
+  resetVertical(immediate = false): void {
+    this.manualHold = 0;
+    this.autoCy = null;
+    this.tcy = (FIT_MIN_Y + FIT_MAX_Y) / 2;
+    if (immediate) this.cy = this.tcy;
+  }
+
+  /** Jump straight to the current pan / zoom / vertical framing targets (stills, hard cuts). */
+  snapVertical(): void {
+    this.update(0);
+    this.cy = this.tcy;
+    this.update(0);
   }
 
   addShake(amount: number): void {
@@ -130,11 +192,83 @@ export class CameraRig {
     return THREE.MathUtils.clamp(x, this.minX, this.maxX);
   }
 
+  /** Visible band height (clear region) at a zoom factor. */
+  private heightAt(zoom: number): number {
+    const tanHalf = Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2);
+    const clearH = Math.max(80, this.h - this.insets.top - this.insets.bottom);
+    return 2 * this.fitDist * zoom * tanHalf * (clearH / this.h);
+  }
+
+  /**
+   * Automatic vertical framing: pick the view centre that shows the most units in the current lane
+   * window (surface ships weigh most and the waterline always stays in view). Cheap — call a few
+   * times per second, the camera eases toward the result.
+   */
+  frameContent(units: Iterable<FramedUnit>): void {
+    const vh = this.heightAt(this.tzoom);
+    const half = (this.viewWidth / Math.max(1e-3, this.zoom)) * this.tzoom * 0.5;
+    const x0 = this.tx - half;
+    const x1 = this.tx + half;
+    _lo.length = _hi.length = _wt.length = 0;
+    // the sea surface itself (hull tops / masts and the waterline)
+    _lo.push(-3.5);
+    _hi.push(7);
+    _wt.push(2);
+    for (const u of units) {
+      if (!u.alive || u.x < x0 || u.x > x1) continue;
+      if (u.domain === 'surface') {
+        _lo.push(-3.5);
+        _hi.push(8);
+        _wt.push(1.5);
+      } else if (u.domain === 'sub') {
+        _lo.push(u.y - 2.6);
+        _hi.push(u.y + 2.2);
+        _wt.push(1);
+      } else {
+        _lo.push(u.y - 2.5);
+        _hi.push(u.y + 3);
+        _wt.push(1);
+      }
+    }
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (let i = 0; i < _lo.length; i++) {
+      lo = Math.min(lo, _lo[i]);
+      hi = Math.max(hi, _hi[i]);
+    }
+    const room = vh * 0.92;
+    if (hi - lo <= room) {
+      // everything fits: centre it (biased a little toward the band centre to avoid needless motion)
+      const c = (lo + hi) / 2;
+      const mid = (FIT_MIN_Y + FIT_MAX_Y) / 2;
+      const free = (room - (hi - lo)) / 2;
+      this.autoCy = THREE.MathUtils.clamp(mid, c - free, c + free);
+      return;
+    }
+    // not everything fits: slide a window of `room` and keep the heaviest set (ties → nearest the surface)
+    let best = -1;
+    let bestC = (FIT_MIN_Y + FIT_MAX_Y) / 2;
+    for (let a = 0; a < _lo.length * 2; a++) {
+      const i = a >> 1;
+      const bottom = a & 1 ? _hi[i] - room : _lo[i];
+      const top = bottom + room;
+      let wsum = 0;
+      for (let j = 0; j < _lo.length; j++) if (_lo[j] >= bottom - 1e-6 && _hi[j] <= top + 1e-6) wsum += _wt[j];
+      const c = bottom + room / 2;
+      const score = wsum - Math.abs(c - 6) * 0.01;
+      if (score > best) {
+        best = score;
+        bestC = c;
+      }
+    }
+    this.autoCy = bestC;
+  }
+
   update(dt: number): void {
     this.time += dt;
     if (this.autopilot) {
       this.tx = this.clampX(THREE.MathUtils.damp(this.tx, this.autopilot.x, 0.35, dt));
-      this.tzoom = THREE.MathUtils.damp(this.tzoom, this.autopilot.zoom, 0.4, dt);
+      this.tzoom = THREE.MathUtils.damp(this.tzoom, THREE.MathUtils.clamp(this.autopilot.zoom, this.minZoom, this.maxZoom), 0.4, dt);
     }
     // inertia
     if (Math.abs(this.vx) > 0.5) {
@@ -152,12 +286,21 @@ export class CameraRig {
     this.viewHeight = 2 * dist * tanHalf * (clearH / this.h);
     this.viewWidth = 2 * dist * tanHalf * (this.w / this.h);
 
-    // vertical: band centre, plus clamped offset when zoomed in
-    const bandMid = (WORLD.frameMinY + WORLD.frameMaxY) / 2;
-    const bandHalf = (WORLD.frameMaxY - WORLD.frameMinY) / 2;
-    const slack = Math.max(0, bandHalf - this.viewHeight / 2);
-    this.tyOff = THREE.MathUtils.clamp(this.tyOff, -slack, slack);
-    this.yOff = THREE.MathUtils.damp(this.yOff, this.tyOff, 8, dt);
+    // vertical framing: automatic (content) unless the player dragged vertically a moment ago
+    this.manualHold = Math.max(0, this.manualHold - dt);
+    const vh = this.viewHeight;
+    const fitMid = (FIT_MIN_Y + FIT_MAX_Y) / 2;
+    if (this.manualHold <= 0 && this.autoCy !== null) {
+      // the automatic framing may leave the zoom-1 band only by a little
+      const slack = Math.max(0, (FIT_MAX_Y - FIT_MIN_Y - vh) / 2) + 3;
+      this.tcy = THREE.MathUtils.clamp(this.autoCy, fitMid - slack, fitMid + slack);
+    }
+    const limSlack = (LIMIT_MAX_Y - LIMIT_MIN_Y - vh) / 2;
+    const limMid = (LIMIT_MIN_Y + LIMIT_MAX_Y) / 2;
+    // zoomed far out (overview of the strait) the view is taller than the whole water column: keep the
+    // waterline low in the frame so it shows sky and coast rather than the void under the seabed
+    this.tcy = limSlack > 0 ? THREE.MathUtils.clamp(this.tcy, limMid - limSlack, limMid + limSlack) : Math.max(fitMid, WORLD.seabedY + 0.38 * vh);
+    this.cy = THREE.MathUtils.damp(this.cy, this.tcy, this.manualHold > 0 ? 8 : 1.8, dt);
 
     // handheld micro-motion + shake
     this.shake = Math.max(0, this.shake - dt * 1.8);
@@ -169,7 +312,7 @@ export class CameraRig {
     const sx = s * (Math.sin(this.shakeSeed * 1.7) * 0.9 + Math.sin(this.shakeSeed * 3.1) * 0.5);
     const sy = s * (Math.sin(this.shakeSeed * 2.3 + 1) * 0.8 + Math.sin(this.shakeSeed * 4.7) * 0.4);
 
-    _target.set(this.x, bandMid + this.yOff, 0);
+    _target.set(this.x, this.cy, 0);
     cam.position.set(
       this.x + hx + sx,
       _target.y + Math.sin(this.elevation) * dist + hy + sy,

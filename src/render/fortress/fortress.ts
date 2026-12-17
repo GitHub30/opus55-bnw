@@ -10,6 +10,7 @@ import { FORTRESS_TURRET_SLOTS } from '../../game/world';
 import { acquireTextures, releaseTextures, textureSizeFor } from './textures';
 import { N_FALL, N_SCORCH, createUniforms, fallBucket } from './materials';
 import { LIVERY, createMaterialSet, type MatKey, type MaterialSet } from './matset';
+import { FLAG_ASPECT } from './flags';
 import { Batch, clearPrimitiveCache, setGeomLod, type ExtraAttr } from './geom';
 import { Rig } from './rig';
 import { TurretSet, buildTurret, quality } from './turrets';
@@ -34,7 +35,7 @@ export function createFortress(deps: RenderDeps, team: Team): FortressVisual {
   const texSize = textureSizeFor(lod);
   const tex = acquireTextures(deps.renderer, texSize);
   const u = createUniforms();
-  const mats: MaterialSet = createMaterialSet(u, tex, team);
+  const mats: MaterialSet = createMaterialSet(u, tex, team, lod);
   const group = new THREE.Group();
   group.name = team === 0 ? 'fortress.azure' : 'fortress.ember';
 
@@ -76,14 +77,17 @@ export function createFortress(deps: RenderDeps, team: Team): FortressVisual {
     turrets.add(buildTurret(tctx, s.slot, s.kind, new THREE.Vector3(x, s.y, s.z), facing, site.torpedoFace));
   }
 
-  // flag (own mesh: cloth wave in local space)
+  // national flag (own mesh: cloth wave in local space). 2:3 like both national flags; the hoist edge is
+  // at the pole and the cloth flies toward +x, so the obverse (front face, normal +z) faces the camera
+  // with the canton next to the pole, the reverse (back face) shows the mirror image like a real flag.
   {
-    const g = new THREE.PlaneGeometry(4.4, 2.75, lod === 0 ? 28 : 14, lod === 0 ? 14 : 7);
-    g.translate(2.2, -1.375, 0);
+    const FH = 2.8;
+    const FL = FH * FLAG_ASPECT;
+    const g = new THREE.PlaneGeometry(FL, FH, lod === 0 ? 42 : lod === 1 ? 24 : 12, lod === 0 ? 28 : lod === 1 ? 16 : 8);
+    g.translate(FL / 2, -FH / 2, 0);
     const flag = new THREE.Mesh(g, mats.flag);
     flag.name = 'fortress.flag';
     flag.position.copy(site.flagTop);
-    flag.rotation.y = Math.PI;
     flag.castShadow = true;
     flag.customDepthMaterial = mats.depth;
     flag.updateMatrix();

@@ -1,8 +1,9 @@
 /**
  * Minimap strip: the whole strait from fortress to fortress on a small canvas. Unit dots are coloured
- * by team and shaped by domain (surface ●, subsurface ◆, air ▲), fortresses show their health, and the
- * camera viewport is a frame. Click / drag / tap moves the camera (HudCallbacks.jumpCamera);
- * Enter / Space jumps to the front line. Drawing is throttled by the HUD (≈ 20 Hz).
+ * by team and shaped by domain (surface ●, subsurface ◆, air ▲), shots in flight are faint specks (so
+ * the fighting stands out), fortresses show their health, and the camera viewport is a frame.
+ * Click / drag / tap moves the camera (HudCallbacks.jumpCamera); Enter / Space jumps to the front line.
+ * Drawing is throttled by the HUD (≈ 20 Hz).
  */
 import type { Team } from '../game/ids';
 import type { SimulationView } from '../game/types';
@@ -101,17 +102,21 @@ export class Minimap {
     });
   }
 
-  /** Re-measure the canvas (call from a resize observer, never per frame). */
-  resize(): void {
+  /**
+   * Re-measure the canvas (call from a resize observer, never per frame). Returns true when the backing
+   * store was re-allocated (the canvas is blank until the next draw()).
+   */
+  resize(): boolean {
     const w = this.canvas.clientWidth;
     const h = this.canvas.clientHeight;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    if (w === this.w && h === this.h && dpr === this.dpr) return;
+    if (w === this.w && h === this.h && dpr === this.dpr) return false;
     this.w = w;
     this.h = h;
     this.dpr = dpr;
     this.canvas.width = Math.max(1, Math.round(w * dpr));
     this.canvas.height = Math.max(1, Math.round(h * dpr));
+    return true;
   }
 
   private worldX(clientX: number, clientY: number): number {
@@ -187,6 +192,21 @@ export class Minimap {
       ctx.fillStyle = c.team[team];
       const fh = (bottom - top) * frac;
       ctx.fillRect(x, bottom - fh, fw, fh);
+    }
+
+    // shots in flight: faint team-coloured specks that show where the fighting is
+    if (view.projectiles.length) {
+      ctx.globalAlpha = 0.7;
+      const sz = Math.max(1, Math.min(1.6, h / 26));
+      for (const team of [0, 1] as const) {
+        ctx.fillStyle = c.team[team];
+        for (const p of view.projectiles) {
+          if (!p.alive || p.team !== team) continue;
+          const y = Math.min(h - sz, Math.max(0, py(p.y)));
+          ctx.fillRect(px(p.x) - sz / 2, y - sz / 2, sz, sz);
+        }
+      }
+      ctx.globalAlpha = 1;
     }
 
     // units, batched per team × domain

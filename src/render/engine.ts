@@ -25,7 +25,7 @@ export interface Engine {
   readonly scene: THREE.Scene;
   readonly camera: THREE.PerspectiveCamera;
   readonly quality: QualitySettings;
-  /** Current dynamic resolution scale (0.5..1). */
+  /** Current dynamic resolution scale (0.55..1; never below 0.7 on ultra). */
   readonly scale: number;
   readonly fps: number;
   setQuality(q: QualitySettings): void;
@@ -90,6 +90,9 @@ const GradeShader = {
   `,
 };
 
+/** Max render pixels (CSS px x pixel ratio squared) that supersampling may raise the buffer to (≈ 4K UHD). */
+const SUPERSAMPLE_BUDGET = 3840 * 2160;
+
 export function createEngine(canvas: HTMLCanvasElement, opts: EngineOptions): Engine {
   const renderer = new THREE.WebGLRenderer({
     canvas,
@@ -122,13 +125,34 @@ export function createEngine(canvas: HTMLCanvasElement, opts: EngineOptions): En
   let gradePass: ShaderPass | null = null;
   let bloomStrength = 0.6;
 
+  /**
+   * Render pixel ratio: the device pixel ratio, raised to the preset's supersampling ratio on low-DPI
+   * screens (ultra renders 1.5x and filters down), capped by maxPixelRatio and — for the supersampled
+   * part only — by a pixel budget so a large 1x monitor does not ask for a 6K buffer; then times the
+   * dynamic resolution scale.
+   */
   function pixelRatio(): number {
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    return Math.max(0.5, Math.min(dpr, quality.maxPixelRatio) * scale);
+    const native = Math.min(dpr, quality.maxPixelRatio);
+    let pr = Math.min(Math.max(dpr, quality.supersample ?? 1), quality.maxPixelRatio);
+    if (pr > native) pr = Math.max(native, Math.min(pr, Math.sqrt(SUPERSAMPLE_BUDGET / Math.max(1, cssW * cssH))));
+    return Math.max(0.5, pr * scale);
+  }
+
+  /** Dynamic resolution limits: ultra keeps its look unless the frame rate is really bad. */
+  function adaptiveLimits(): { floor: number; downMs: number } {
+    return quality.level === 'ultra' ? { floor: 0.7, downMs: 24 } : { floor: 0.55, downMs: 21 };
+  }
+
+  /** Dispose the composer AND its passes (EffectComposer.dispose() only frees its own two targets). */
+  function disposeComposer(): void {
+    if (!composer) return;
+    for (const p of composer.passes) (p as { dispose?: () => void }).dispose?.();
+    composer.dispose();
   }
 
   function buildComposer(): void {
-    composer?.dispose();
+    disposeComposer();
     const pr = pixelRatio();
     const target = new THREE.WebGLRenderTarget(Math.max(1, cssW * pr), Math.max(1, cssH * pr), {
       type: THREE.HalfFloatType,
@@ -177,6 +201,8 @@ export function createEngine(canvas: HTMLCanvasElement, opts: EngineOptions): En
   let fps = 60;
   let lastAdjust = 0;
   let lastFrameMs = 0;
+  let holdUntil = 0;
+  let prevLong = false;
 
   function frame(now: number): void {
     raf = requestAnimationFrame(frame);
@@ -185,14 +211,21 @@ export function createEngine(canvas: HTMLCanvasElement, opts: EngineOptions): En
     renderFrame(dtRaw);
     // adaptive resolution
     const ms = dtRaw * 1000;
-    emaMs = emaMs * 0.92 + ms * 0.08;
+    // A single hitch (tab switch, GC, shader compile) says nothing about the steady-state cost: skip an
+    // isolated frame over 250 ms; consistently slow frames still count (clamped so one cannot dominate).
+    const long = ms > 250;
+    if (!long || prevLong) emaMs = emaMs * 0.92 + Math.min(ms, 100) * 0.08;
+    prevLong = long;
     fps = 1000 / emaMs;
     if (adaptive && now - lastAdjust > 1200) {
       lastAdjust = now;
-      if (emaMs > 21 && scale > 0.55) {
-        scale = Math.max(0.55, scale - 0.1);
+      const { floor, downMs } = adaptiveLimits();
+      if (emaMs > downMs && scale > floor) {
+        scale = Math.max(floor, scale - 0.1);
+        holdUntil = now + 8000; // no step back up for a while: avoids resolution ping-pong
         resize(cssW, cssH);
-      } else if (emaMs < 15.5 && scale < 1) {
+      } else if (emaMs < 17.8 && scale < 1 && now > holdUntil) {
+        // (17.8 ms: a steady 60 Hz display never reports less than 16.7 ms)
         scale = Math.min(1, scale + 0.05);
         resize(cssW, cssH);
       }
@@ -233,7 +266,14 @@ export function createEngine(canvas: HTMLCanvasElement, opts: EngineOptions): En
       return running;
     },
     setQuality(q) {
+      const changed = q.level !== quality.level;
       quality = { ...q };
+      if (changed) {
+        // a newly chosen level starts at full resolution; the dynamic scaler re-measures from there
+        scale = 1;
+        emaMs = 16.7;
+        holdUntil = 0;
+      }
       renderer.shadowMap.enabled = q.shadows;
       renderer.shadowMap.needsUpdate = true;
       buildComposer();
@@ -276,8 +316,17 @@ export function createEngine(canvas: HTMLCanvasElement, opts: EngineOptions): En
     },
     dispose() {
       engine.stop();
-      composer?.dispose();
+      frameCbs.clear();
+      beforeCbs.clear();
+      disposeComposer();
       renderer.dispose();
+      // Release the GL context now instead of whenever the canvas is collected: browsers cap the number of
+      // live contexts (Chrome: 16) and keep their GPU memory until then.
+      try {
+        renderer.forceContextLoss();
+      } catch {
+        /* already lost */
+      }
     },
   };
   return engine;

@@ -490,10 +490,13 @@ export function buildEmber(ctx: EmberCtx): SiteResult {
   }
 
   // ───────────────────────────────────────── flag mast on the bastion
+  // 12 m (vs 8.5 m on the Azure gate): the flag flies toward +x over the bastion, and at this height it
+  // clears the coastal gun on the caisson tower, whose barrel would otherwise cross it from the camera.
   const pole = V3(298.6, BY1, -0.6);
-  G.add(ccyl(0.07, 8.5, 10, 0.02, 0.05), mat(pole.x, pole.y + 4.25, pole.z));
-  G.add(sphere(0.12, 10, 8), mat(pole.x, pole.y + 8.55, pole.z));
-  C.add(ccyl(0.45, 0.3, 16, 0.05), mat(pole.x, pole.y + 0.15, pole.z));
+  const POLE_H = 12;
+  G.add(ccyl(0.09, POLE_H, 12, 0.02, 0.055), mat(pole.x, pole.y + POLE_H / 2, pole.z));
+  G.add(sphere(0.13, 10, 8), mat(pole.x, pole.y + POLE_H + 0.05, pole.z));
+  C.add(ccyl(0.5, 0.3, 16, 0.05), mat(pole.x, pole.y + 0.15, pole.z));
 
   // ───────────────────────────────────────── foundations: rubble mound + concrete armour units (tetrapods)
   const RB = kit.b('rock');
@@ -701,7 +704,7 @@ export function buildEmber(ctx: EmberCtx): SiteResult {
 
   return {
     stats: { terrainMs: 0, terrainTris: 0 },
-    flagTop: V3(pole.x, pole.y + 8.3, pole.z),
+    flagTop: V3(pole.x, pole.y + POLE_H - 0.2, pole.z),
     torpedoFace: 301 - BX0,
     breakBones,
   };

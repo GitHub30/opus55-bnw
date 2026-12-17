@@ -168,6 +168,8 @@ export interface Hud {
   setPaused(paused: boolean): void;
   setSpeed(s: 1 | 2 | 3): void;
   showResult(info: ResultInfo): void;
+  /** Mount the online-ranking panel into the open result screen (optional). */
+  mountRanking?(node: HTMLElement): void;
   hideResult(): void;
   /** Flash a "cannot do that" reason on a card (resources, locked…). */
   denied(kind: 'unit' | 'upgrade' | 'special', id: string, reason: string): void;
@@ -175,6 +177,7 @@ export interface Hud {
   insets(): { top: number; bottom: number; left: number; right: number };
   /** Re-render all texts after a language change. */
   relabel(): void;
+  /** Remove every listener, observer, timer and DOM node the HUD created. */
   dispose(): void;
 }
 
@@ -201,6 +204,8 @@ export interface Menus {
   hideAll(): void;
   relabel(): void;
   readonly visible: boolean;
+  /** Remove every listener, observer, timer, focus trap and DOM node the menus created (GameApp.dispose). */
+  dispose(): void;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────── audio

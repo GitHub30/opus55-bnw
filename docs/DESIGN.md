@@ -10,11 +10,19 @@ destroy the enemy fortress. Genre: lane-push real-time strategy / tower-siege.
   colours, sounds and music. Do **not** imitate any existing game's look, UI layout, unit list or text.
 * Never use flat black-vs-red silhouettes, a brushed-metal background, or stepped "staircase" fortress silhouettes.
   Our look is a **photoreal, cinematic ocean** with full PBR colour.
-* No real-world national flags, insignia, real ship names or real hull numbers. Factions are fictional:
+* No real-world military insignia, real ship names or real hull numbers. Factions are fictional:
   **Azure Fleet** (player, team 0, accent teal `#2dd4bf`, emblem: wave chevron) vs **Ember Armada**
   (enemy, team 1, accent amber `#f59e0b`, emblem: stylised flame/anchor).
+* National flags — the user's explicit decision, the only real-world flags in the game: the player's base
+  on the left (Azure, team 0) flies the flag of Taiwan (Republic of China), the enemy base on the right
+  (Ember, team 1) the flag of the People's Republic of China, both drawn procedurally to their official
+  construction (`src/render/fortress/flags.ts`). Faction names stay Azure Fleet / Ember Armada, and public
+  texts (landing page, llms.txt / llms-full.txt) must not call the game free of real-world flags.
 * No external assets of any kind (no downloaded models, textures, fonts, sounds, CDNs). Everything is
   generated procedurally in code (geometry, textures via canvas/DataTexture/shaders, audio via Web Audio).
+  Exception (the user's decision): the victory / defeat result tracks `public/audio/win.m4a` and
+  `lose.m4a`, supplied by the user. They are streamed from the network and never precached or cached by
+  the service worker (`<base>audio/` is network-only there).
 
 ## Art direction — "ultra-photoreal cutaway ocean"
 * High-polygon, smooth, bevelled geometry (no voxels, no low-poly faceting, no flat shading). Hulls are lofted

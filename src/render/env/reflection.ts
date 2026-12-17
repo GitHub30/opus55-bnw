@@ -22,19 +22,29 @@ export class PlanarReflection {
   readonly camera = new THREE.PerspectiveCamera();
   /** Maps world positions to reflection texture coordinates. */
   readonly textureMatrix = new THREE.Matrix4();
+  /** Inverse of the mirror camera's (oblique) view-projection: NDC (from uv / depth) → world. */
+  readonly inverseMatrix = new THREE.Matrix4();
   scale = 0.5;
   clipBias = 0.04;
 
   constructor() {
+    // mip-mapped: the sea samples it with a roughness-dependent footprint (vertical-streak filtering);
+    // the depth texture gives the distance of the reflected object (parallax of perturbed lookups)
     this.target = new THREE.WebGLRenderTarget(4, 4, {
       type: THREE.HalfFloatType,
       depthBuffer: true,
       stencilBuffer: false,
-      generateMipmaps: false,
-      minFilter: THREE.LinearFilter,
+      generateMipmaps: true,
+      minFilter: THREE.LinearMipmapLinearFilter,
       magFilter: THREE.LinearFilter,
     });
     this.target.texture.name = 'env.reflection';
+    const depth = new THREE.DepthTexture(4, 4);
+    depth.type = THREE.UnsignedIntType;
+    depth.minFilter = THREE.NearestFilter;
+    depth.magFilter = THREE.NearestFilter;
+    depth.name = 'env.reflectionDepth';
+    this.target.depthTexture = depth;
     this.camera.matrixAutoUpdate = true;
   }
 
@@ -82,6 +92,7 @@ export class PlanarReflection {
     p[10] = _clip.z + 1.0;
     p[14] = _clip.w;
     cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
+    this.inverseMatrix.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse).invert();
 
     // render
     const vis: boolean[] = [];
@@ -113,6 +124,7 @@ export class PlanarReflection {
   }
 
   dispose(): void {
+    this.target.depthTexture?.dispose();
     this.target.dispose();
   }
 }

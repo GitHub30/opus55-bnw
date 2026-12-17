@@ -87,6 +87,11 @@
   outline: 2px solid var(--sw-focus);
   outline-offset: 2px;
 }
+/* the HUD region itself takes focus programmatically when a battle starts (hud.ts takeFocus): a ring
+   around the whole screen would only be noise */
+.swh:focus {
+  outline: none;
+}
 .swh .swi {
   display: block;
   flex: none;
@@ -175,6 +180,9 @@
 }
 .swh-fort-body {
   display: grid;
+  /* the track may shrink below the head's min-content, so a narrow pill ellipsizes the fleet name
+     instead of pushing the numbers out of the pill */
+  grid-template-columns: minmax(0, 1fr);
   gap: calc(var(--u) * 0.32);
   flex: 1;
   min-width: 0;
@@ -194,6 +202,10 @@
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  /* room for stacked Vietnamese capitals (Ề, Ộ) inside the clip box; the negative margin keeps layout
+     unchanged. Vertical only, so fitTop()'s width measurements stay as they were. */
+  padding-block: 0.4em;
+  margin-block: -0.4em;
   color: var(--g-dim);
   font-size: 0.88em;
   font-weight: 700;
@@ -259,6 +271,19 @@
   min-width: 0;
   padding: calc(var(--u) * 0.3) calc(var(--u) * 0.35) calc(var(--u) * 0.3) calc(var(--u) * 0.6);
   border-radius: calc(var(--u) * 1.15);
+}
+/* tablet / desktop: the centre pill keeps its natural width (the stage name is capped below); in a narrow
+   window the fortress pills give way and drop their names, then their maximum (hud.ts fitTop) */
+.swh:not([data-layout='phone']) .swh-center {
+  flex-shrink: 0;
+}
+.swh[data-top] .swh-fort-name,
+.swh[data-top='min'] .swh-fort-max {
+  display: none;
+}
+.swh[data-top] .swh-fort-head,
+.swh[data-top] .swh-fort--ember .swh-fort-head {
+  justify-content: flex-start;
 }
 .swh-stage {
   display: flex;
@@ -334,6 +359,22 @@
 .swh-btn svg {
   width: calc(var(--u) * 1.4);
   height: calc(var(--u) * 1.4);
+}
+/* touch: each top-bar button also answers a finger landing just above or below it (an invisible
+   extension to at least 44px of height; the bar's layout is unchanged and neighbours never overlap) */
+@media (pointer: coarse) {
+  .swh-top .swh-btn {
+    position: relative;
+  }
+  .swh-top .swh-btn::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    height: max(100%, 44px);
+    transform: translateY(-50%);
+  }
 }
 .swh-pause[aria-pressed='true'] {
   background: var(--team-a);
@@ -425,6 +466,16 @@
   grid-template-areas:
     'res map upg spec'
     'cards cards cards cards';
+}
+/* tablet-sized windows too narrow for the row above even at the smallest --u (hud.ts sets data-fit):
+   the specials move down beside the card strip, which scrolls */
+.swh[data-layout='tablet'][data-fit='wrap'] .swh-dock {
+  grid-template-areas:
+    'res map upg upg'
+    'cards cards cards spec';
+}
+.swh[data-layout='tablet'][data-fit='wrap'] .swh-specials {
+  align-self: center;
 }
 
 /* supply meter */
@@ -995,6 +1046,11 @@
   inset: auto;
   font-size: calc(var(--u) * 0.8);
 }
+/* recharging: the countdown takes the cost's place (centred over the dimmed icon) instead of being drawn
+   on top of the cost digits, where "14" over "280" read as "1480" */
+.swh[data-layout='tablet'] .swh-sp[data-state='cooldown'] .swh-sp-cost {
+  display: none;
+}
 .swh[data-layout='tablet'] .swh-sp .swh-key {
   top: calc(var(--u) * -0.35);
   left: auto;
@@ -1239,12 +1295,21 @@
   border: 0;
   font-size: calc(var(--u) * 0.95);
 }
+/* the control buttons fill the whole height of the pill (a percentage height would not resolve against
+   the auto-height row and left them only as tall as their icons) */
+.swh[data-layout='phone'] .swh-center,
+.swh[data-layout='phone'] .swh-ctl {
+  align-items: stretch;
+}
+.swh[data-layout='phone'] .swh-timer {
+  align-self: center;
+}
 .swh[data-layout='phone'] .swh-ctl {
   gap: 1px;
 }
 .swh[data-layout='phone'] .swh-btn {
-  min-width: calc(var(--u) * 2.45);
-  height: 100%;
+  min-width: calc(var(--u) * 2.6);
+  height: auto;
   border-radius: 8px;
 }
 .swh[data-layout='phone'] .swh-btn svg {
@@ -1781,6 +1846,9 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  /* room for stacked Vietnamese capitals (Ề, Ố, Ầ) and Đ's bar inside the clip box; the negative margin keeps layout unchanged */
+  padding: 0.4em 0.15em;
+  margin: -0.4em -0.15em;
 }
 .swh-tip-stats dd {
   display: flex;
@@ -2405,13 +2473,38 @@
     box-shadow: inset 0 0 0 2px #2dd4bf, 0 0 0 5px rgba(45, 212, 191, 0.3);
   }
 }
+/* ───────────────────────────────────────────── CSS-rotated fallback (html.force-landscape)
+   On a portrait phone without an orientation lock the game root is turned 90° (src/app/platform.ts).
+   Browsers evaluate touch-action and a scroller's user-scrollable axes in SCREEN space, so every
+   axis-specific value has to be swapped or the one drag direction that scrolls the element is blocked:
+   the card strip scrolls along the screen's vertical axis, the drawer body along its horizontal one.
+   The strip also needs overflow-y other than hidden: Chromium drops a screen-vertical gesture on a box
+   that is not user-scrollable vertically, even though it maps to the strip's own horizontal axis. Nothing
+   in the strip overflows vertically (the padding absorbs the badges), and pan-y forbids the other axis. */
+html.force-landscape .swh-cards {
+  overflow-y: auto;
+  touch-action: pan-y;
+}
+html.force-landscape .swh-quick-body {
+  touch-action: pan-x;
+}
+/* Chromium clips a backdrop-filter inside the rotated root to the overlap of the element's unrotated and
+   rotated boxes, so glass panels would be blurred only partly; rotated, the HUD uses its solid fills. */
+html.force-landscape .swh {
+  --g-blur: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  /* NB: a non-zero transition-duration here would make EVERY property of every element transition
+     (transition-property defaults to 'all'), including the --u driven sizes: the dock would then resize
+     over several frames after each layout pass and keep the HUD's ResizeObserver firing forever. */
   .swh *,
   .swh *::before,
   .swh *::after {
     animation-duration: 1ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 1ms !important;
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
   }
   .swh-intro.is-in {
     animation: none;
@@ -2432,4 +2525,12 @@
     background: Highlight;
     forced-color-adjust: none;
   }
+}
+
+.swh-result-rank {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+.swh-result-rank:empty {
+  display: none;
 }
