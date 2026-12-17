@@ -7,7 +7,7 @@ import { createEngine, type Engine } from '../render/engine';
 import { QUALITY_PRESETS, type Environment, type FortressVisual, type FxSystem, type ModelLibrary, type QualityLevel, type QualitySettings, type SceneryVisual, type UnitRenderer } from '../render/contracts';
 import { createEnvironment } from '../render/env';
 import { createModelLibrary } from '../render/models';
-import { createUnitRenderer } from '../render/models/unitRenderer';
+import { createUnitRenderer, type UnitRendererExt } from '../render/models/unitRenderer';
 import { createFortress, createScenery } from '../render/fortress';
 import { createFx } from '../render/fx';
 import { autopilotProfile, createAI, createSimulation, makeSkirmish, SPECIAL_DEFS, STAGE_DEFS, type AIController } from '../game';
@@ -71,7 +71,7 @@ export class GameApp {
   private engine!: Engine;
   private env!: Environment;
   private lib!: ModelLibrary;
-  private units!: UnitRenderer;
+  private units!: UnitRendererExt;
   private fx!: FxSystem;
   private forts!: [FortressVisual, FortressVisual];
   private scenery!: SceneryVisual;
@@ -245,6 +245,8 @@ export class GameApp {
     for (let i = 0; i < todo.length; i++) {
       const u = todo[i];
       this.lib.get(u, lod);
+      // also build + upload the coarser screen-size LODs now, behind the loading screen
+      this.units.prepare([u]);
       this.builtModels.add(`${u}:${lod}`);
       this.menus.showLoading(from + ((to - from) * (i + 1)) / todo.length, t('menu.loadingFleet'));
       await yieldFrame();

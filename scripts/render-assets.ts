@@ -38,9 +38,9 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const LAUNCH_ARGS = ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--enable-webgl', '--autoplay-policy=no-user-gesture-required'];
 
 /** Cinematic stills (attract battle). Tuned by looking at the renders. */
-const HERO_SCENE = { preset: 'golden', seconds: 95, x: -60, zoom: 0.78, seed: 4242 };
-const OG_SCENE = { preset: 'golden', seconds: 95, x: -10, zoom: 0.72, seed: 4242 };
-const PLAY_SCENE = { preset: 'golden', seconds: 80, x: -120, zoom: 1, seed: 99, stage: 5 };
+const HERO_SCENE = { preset: 'golden', seconds: 110, x: 'front', zoom: 0.72, seed: 7 };
+const OG_SCENE = { preset: 'golden', seconds: 110, x: 'front', zoom: 0.62, seed: 7 };
+const PLAY_SCENE = { preset: 'golden', seconds: 150, x: 'front', zoom: 1, seed: 99, stage: 5 };
 
 function out(path: string): string {
   mkdirSync(dirname(path), { recursive: true });
