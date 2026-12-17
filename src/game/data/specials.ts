@@ -2,6 +2,7 @@
  * Special strikes (original design). Targeted specials take a lane x; repair is global.
  */
 import type { SpecialId } from '../ids';
+import { WORLD } from '../world';
 
 export interface SpecialDef {
   id: SpecialId;
@@ -58,3 +59,13 @@ export const BARRAGE: BarrageParams = { delay: 1.2, duration: 2, shells: 12, dam
 export const MISSILE_STRIKE: MissileStrikeParams = { missiles: 6, damage: 120, splash: 6, speed: 58, interval: 0.22, fortressMul: 0.8 };
 export const SONAR: SonarParams = { damage: 130, slow: 0.4, slowTime: 8 };
 export const REPAIR: RepairParams = { unitHeal: 0.35, fortressHeal: 0.05 };
+
+/**
+ * Farthest |x| a targeted special may be centred on. Barrage and Missile Strike may be aimed up to one radius
+ * past the enemy front face, so a salvo aimed at the fortress strikes it whole (their fortress damage is tuned
+ * by `fortressMul`); sonar stays on the lane. The simulation clamps commands to this range, and the targeting
+ * reticle should treat the same range as valid.
+ */
+export function specialMaxX(id: SpecialId): number {
+  return id === 'barrage' || id === 'missileStrike' ? WORLD.fortressFrontX + SPECIAL_DEFS[id].radius : WORLD.laneMaxX;
+}

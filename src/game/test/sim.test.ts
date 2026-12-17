@@ -4,6 +4,7 @@ import { createSimulation, simDebug } from '../sim';
 import { STAGE_DEFS } from '../data/stages';
 import { UNIT_DEFS } from '../data/units';
 import { UPGRADE_DEFS } from '../data/upgrades';
+import { BARRAGE, MISSILE_STRIKE, specialMaxX } from '../data/specials';
 import { OVERTIME } from '../data/constants';
 import { DEATH_TIME, SIM_DT, WORLD } from '../world';
 import { QUEUE_MAX, type Command, type SimEvent, type Simulation } from '../types';
@@ -186,8 +187,10 @@ test('victory: destroying the enemy fortress ends the battle with stars and scor
   ok(sim.stars >= 2 && sim.stars <= 3, 'stars for a fast, healthy win');
   ok(sim.score > 0, 'score');
   const t = sim.time;
+  eq(sim.battleTime, t, 'battle clock stops at the result');
   sim.step(1);
   ok(sim.time > t, 'world keeps animating after the result');
+  eq(sim.battleTime, t, 'battle clock stays frozen while the world animates');
   eq(sim.result, 'victory', 'result is final');
   const late = sim.command({ type: 'build', team: 0, unit: 'patrol' });
   ok(!late.ok && late.reason === 'over', 'commands rejected after the end');
@@ -208,4 +211,53 @@ test('demo mode: both commanders can be AI driven', () => {
   const sim = createSimulation(STAGE_DEFS[2], { seed: 41, playerAI: 0.6 });
   run(sim, 240);
   ok(sim.teams[0].stats.built > 0 && sim.teams[1].stats.built > 0, 'both sides build');
+});
+
+test('specials: Barrage / Missile Strike aimed at the enemy fortress strike it with the whole salvo', () => {
+  for (const special of ['barrage', 'missileStrike'] as const) {
+    const sim = createSimulation(STAGE_DEFS[11], { seed: 5, enemyAI: false });
+    const dbg = dbgOf(sim);
+    dbg.debugSetResources(0, 1500);
+    dbg.debugSetFortressHp(1, 1e6);
+    sim.teams[0].specials[special].cooldown = 0;
+    const ev: SimEvent[] = [];
+    // aimed deep into the fortress body: clamped to one radius past the front face, not to the lane end
+    ok(sim.command({ type: 'special', team: 0, special, x: WORLD.fortressBackX }).ok, `${special} fired`);
+    run(sim, 15, undefined, ev);
+    const fired = ev.find((e) => e.t === 'special' && e.team === 0);
+    near(fired && fired.t === 'special' ? fired.x : NaN, specialMaxX(special), 1e-9, `${special} centre clamped to front + radius`);
+    const shots = special === 'barrage' ? BARRAGE.shells : MISSILE_STRIKE.missiles;
+    const hits = ev.filter((e) => e.t === 'fortressHit' && e.team === 1).length;
+    ok(hits >= shots - 1, `${special}: ${hits}/${shots} hit the fortress`);
+  }
+  eq(specialMaxX('sonar'), WORLD.laneMaxX, 'sonar stays on the lane');
+});
+
+test('overtime: warned a minute ahead and when it starts, battle clock and overtime flag', () => {
+  const sim = createSimulation(stage1, { seed: 8, enemyAI: false });
+  const ev: SimEvent[] = [];
+  run(sim, OVERTIME.start - OVERTIME.warn - 1, undefined, ev);
+  ok(!ev.some((e) => e.t === 'warning' && (e.key === 'overtimeSoon' || e.key === 'overtime')), 'no warning before');
+  run(sim, 2, undefined, ev);
+  eq(ev.filter((e) => e.t === 'warning' && e.key === 'overtimeSoon' && e.team === 0).length, 1, 'one overtimeSoon warning for the player');
+  ok(!sim.overtime, 'not overtime yet');
+  const hp = sim.teams[0].fortressHp;
+  run(sim, OVERTIME.warn + 2, undefined, ev);
+  eq(ev.filter((e) => e.t === 'warning' && e.key === 'overtime' && e.team === 0).length, 1, 'one overtime warning for the player');
+  ok(sim.overtime, 'overtime flag');
+  ok(sim.teams[0].fortressHp < hp, 'fortress crumbles in overtime');
+  near(sim.battleTime, sim.time, 1e-9, 'battle clock runs while playing');
+});
+
+test('Ember AI fields a fleet from the start instead of hoarding (late stages, idle player)', () => {
+  for (const id of [6, 10, 12]) {
+    const sim = createSimulation(STAGE_DEFS[id - 1], { seed: 11 });
+    const ev: SimEvent[] = [];
+    run(sim, 60, undefined, ev);
+    const built = ev.filter((e) => e.t === 'built' && e.team === 1).length;
+    ok(built >= 1, `stage ${id}: Ember built ${built} units in the first minute (before any scripted wave)`);
+    const queued = sim.teams[1].lines.surface.queue.length + sim.teams[1].lines.sub.queue.length + sim.teams[1].lines.air.queue.length;
+    ok(built + queued >= 2, `stage ${id}: Ember keeps producing (${built} built, ${queued} in production)`);
+    ok(sim.units.some((u) => u.alive && u.team === 1), `stage ${id}: Ember ships at sea after 60 s`);
+  }
 });

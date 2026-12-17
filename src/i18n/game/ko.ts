@@ -352,6 +352,8 @@ export default {
   'toast.techUnlocked': '{level}티어 유닛 해금',
   'toast.enemyCapital': '적 주력함 발견',
   'toast.fortressCritical': '요새가 위험합니다!',
+  'toast.overtimeSoon': '1분 후 연장전: 양측 요새가 무너지기 시작합니다',
+  'toast.overtime': '연장전! 양측 요새 붕괴 중 — 더 약한 쪽이 먼저 무너집니다',
   'toast.enemyWave': '적 공세 접근 중',
   'toast.lowResources': '보급이 부족합니다',
   'toast.enemySpecial': '적 특수 공격: {name}',

@@ -353,6 +353,8 @@ export default {
   'toast.techUnlocked': 'Đã mở khóa đơn vị bậc {level}',
   'toast.enemyCapital': 'Phát hiện chiến hạm chủ lực của địch',
   'toast.fortressCritical': 'Pháo đài nguy kịch!',
+  'toast.overtimeSoon': 'Hiệp phụ sau 1 phút: cả hai pháo đài sẽ bắt đầu sụp đổ',
+  'toast.overtime': 'Hiệp phụ! Cả hai pháo đài đang sụp đổ — bên yếu hơn sẽ thất thủ trước',
   'toast.enemyWave': 'Đợt tấn công của địch đang tới',
   'toast.lowResources': 'Không đủ quân nhu',
   'toast.enemySpecial': 'Đòn đặc biệt của địch: {name}',

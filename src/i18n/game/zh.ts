@@ -352,6 +352,8 @@ export default {
   'toast.techUnlocked': '已解锁 {level} 阶单位',
   'toast.enemyCapital': '发现敌方主力舰',
   'toast.fortressCritical': '要塞岌岌可危！',
+  'toast.overtimeSoon': '1分钟后进入加时：双方要塞将开始崩塌',
+  'toast.overtime': '加时！双方要塞正在崩塌——较弱的一方先陷落',
   'toast.enemyWave': '敌方攻势来袭',
   'toast.lowResources': '补给不足',
   'toast.enemySpecial': '敌方特殊打击：{name}',

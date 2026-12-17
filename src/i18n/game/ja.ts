@@ -352,6 +352,8 @@ export default {
   'toast.techUnlocked': 'ティア{level}のユニットを解放',
   'toast.enemyCapital': '敵の主力艦を発見',
   'toast.fortressCritical': '要塞が危険な状態です！',
+  'toast.overtimeSoon': 'あと1分でオーバータイム：両軍の要塞が崩れ始めます',
+  'toast.overtime': 'オーバータイム！両要塞が崩壊中：耐久の低い方が先に落ちます',
   'toast.enemyWave': '敵の大部隊が接近中',
   'toast.lowResources': '物資が足りません',
   'toast.enemySpecial': '敵の特殊攻撃：{name}',

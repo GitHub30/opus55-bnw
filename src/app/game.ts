@@ -17,7 +17,7 @@ import { createModelLibrary } from '../render/models';
 import { createUnitRenderer, type UnitRendererExt } from '../render/models/unitRenderer';
 import { createFortress, createScenery } from '../render/fortress';
 import { createFx } from '../render/fx';
-import { autopilotProfile, createAI, createSimulation, makeSkirmish, SPECIAL_DEFS, STAGE_DEFS, type AIController } from '../game';
+import { autopilotProfile, createAI, createSimulation, makeSkirmish, SPECIAL_DEFS, specialMaxX, STAGE_DEFS, type AIController } from '../game';
 import { STAGES, TARGETED_SPECIALS, UNIT_IDS, type EnvPresetId, type SpecialId, type Team, type UnitTypeId, type UpgradeId } from '../game/ids';
 import type { SimEvent, Simulation, StageDef } from '../game/types';
 import { WORLD } from '../game/world';
@@ -767,15 +767,17 @@ export class GameApp {
 
   private targetMove(x: number | null): void {
     if (!this.targeting) return;
-    this.targetX = x;
-    const valid = x !== null && x > WORLD.laneMinX && x < WORLD.laneMaxX;
-    this.fx.setReticle(x, this.specialRadius(this.targeting), valid);
+    const max = specialMaxX(this.targeting);
+    const reach = max > WORLD.laneMaxX ? WORLD.fortressBackX : WORLD.laneMaxX;
+    const cx = x === null ? null : Math.min(max, x);
+    this.targetX = cx;
+    this.fx.setReticle(cx, this.specialRadius(this.targeting), x !== null && x > WORLD.laneMinX && x < reach);
   }
 
   private targetConfirm(x: number): void {
     if (!this.targeting || !this.sim) return;
     const id = this.targeting;
-    const cx = Math.max(WORLD.laneMinX, Math.min(WORLD.laneMaxX, x));
+    const cx = Math.max(WORLD.laneMinX, Math.min(specialMaxX(id), x));
     const r = this.sim.command({ type: 'special', team: PLAYER, special: id, x: cx });
     if (!r.ok) {
       this.hud?.denied('special', id, t('fail.' + r.reason));
@@ -793,6 +795,8 @@ export class GameApp {
 
   private togglePause(force?: boolean): void {
     if (this.state !== 'playing') return;
+    // no pausing during the collapse sequence after the battle is decided (resuming still works)
+    if (this.sim && this.sim.result !== 'playing' && (force ?? !this.paused)) return;
     // no resuming (hotkey, HUD) while the GL context is lost: the battle continues once the view is back
     if (this.gpuLost && !(force ?? !this.paused)) return;
     this.paused = force ?? !this.paused;
@@ -900,7 +904,7 @@ export class GameApp {
           if (e.team === PLAYER) this.hud.toast(t('toast.techUnlocked', { level: e.level }), 'success');
           break;
         case 'warning':
-          if (e.team === PLAYER) this.hud.toast(t(`toast.${e.key}`), e.key === 'fortressCritical' ? 'danger' : 'warn');
+          if (e.team === PLAYER) this.hud.toast(t(`toast.${e.key}`), e.key === 'fortressCritical' || e.key === 'overtime' ? 'danger' : 'warn');
           break;
         case 'special':
           if (e.team !== PLAYER) this.hud.toast(t('toast.enemySpecial', { name: t(`special.${e.special}.name`) }), 'warn');
@@ -913,15 +917,20 @@ export class GameApp {
 
   private showResult(sim: Simulation): void {
     this.resultShown = true;
+    if (this.paused) {
+      this.paused = false;
+      this.hud?.setPaused(false);
+      this.menus.showPause(false, NOOP_PAUSE);
+    }
     this.state = 'result';
     this.cancelTargeting();
     const result = sim.result === 'victory' ? 'victory' : 'defeat';
     const def = this.stage ?? sim.stage;
-    if (result === 'victory' && !this.skirmish) progress.record(def.id, { stars: sim.stars, score: sim.score, time: sim.time });
+    if (result === 'victory' && !this.skirmish) progress.record(def.id, { stars: sim.stars, score: sim.score, time: sim.battleTime });
     const info: ResultInfo = {
       result,
       stageId: def.id,
-      time: sim.time,
+      time: sim.battleTime,
       score: sim.score,
       stars: result === 'victory' ? sim.stars : 0,
       stats: sim.teams[0].stats,

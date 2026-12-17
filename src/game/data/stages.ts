@@ -23,7 +23,7 @@ const TUNING: Record<(typeof STAGES)[number]['key'], StageTuning> = {
   firstLight: {
     difficulty: 0.08,
     playerStart: { resources: 360, income: 10, fortressHp: 6000 },
-    enemyStart: { resources: 120, income: 4.5, fortressHp: 4300, techLevel: 1, defense: 0 },
+    enemyStart: { resources: 120, income: 5.9, fortressHp: 3650, techLevel: 1, defense: 0 },
     enemyRoster: ['patrol', 'corvette'],
     waves: [
       { t: 95, units: ['patrol', 'patrol'] },
@@ -35,7 +35,7 @@ const TUNING: Record<(typeof STAGES)[number]['key'], StageTuning> = {
   openWater: {
     difficulty: 0.16,
     playerStart: { resources: 360, income: 10, fortressHp: 6000 },
-    enemyStart: { resources: 160, income: 5.2, fortressHp: 4200, techLevel: 1, defense: 0 },
+    enemyStart: { resources: 160, income: 6.8, fortressHp: 3550, techLevel: 1, defense: 0 },
     enemyRoster: ['patrol', 'corvette', 'helicopter'],
     waves: [
       { t: 80, units: ['patrol', 'helicopter'] },
@@ -48,7 +48,7 @@ const TUNING: Record<(typeof STAGES)[number]['key'], StageTuning> = {
   greySquall: {
     difficulty: 0.24,
     playerStart: { resources: 380, income: 10, fortressHp: 6200 },
-    enemyStart: { resources: 180, income: 5.3, fortressHp: 3200, techLevel: 1, defense: 0 },
+    enemyStart: { resources: 180, income: 6.6, fortressHp: 2700, techLevel: 1, defense: 0 },
     enemyRoster: ['patrol', 'corvette', 'attackSub', 'helicopter'],
     waves: [
       { t: 75, units: ['attackSub', 'patrol'] },
@@ -61,7 +61,7 @@ const TUNING: Record<(typeof STAGES)[number]['key'], StageTuning> = {
   silentHunters: {
     difficulty: 0.32,
     playerStart: { resources: 480, income: 10.5, fortressHp: 6400 },
-    enemyStart: { resources: 200, income: 5.6, fortressHp: 3200, techLevel: 2, defense: 1 },
+    enemyStart: { resources: 200, income: 6.4, fortressHp: 2550, techLevel: 2, defense: 1 },
     enemyRoster: ['attackSub', 'corvette', 'destroyer', 'patrol'],
     waves: [
       { t: 75, units: ['attackSub'] },
@@ -75,7 +75,7 @@ const TUNING: Record<(typeof STAGES)[number]['key'], StageTuning> = {
   goldenHour: {
     difficulty: 0.4,
     playerStart: { resources: 460, income: 10.5, fortressHp: 6600 },
-    enemyStart: { resources: 260, income: 6.6, fortressHp: 5600, techLevel: 2, defense: 1 },
+    enemyStart: { resources: 260, income: 6.6, fortressHp: 4500, techLevel: 2, defense: 1 },
     enemyRoster: ['patrol', 'corvette', 'destroyer', 'cruiser', 'helicopter', 'fighter'],
     waves: [
       { t: 90, units: ['corvette', 'helicopter'] },
@@ -88,7 +88,7 @@ const TUNING: Record<(typeof STAGES)[number]['key'], StageTuning> = {
   ironRain: {
     difficulty: 0.47,
     playerStart: { resources: 480, income: 11, fortressHp: 6800 },
-    enemyStart: { resources: 280, income: 7, fortressHp: 6000, techLevel: 3, defense: 2 },
+    enemyStart: { resources: 280, income: 7.7, fortressHp: 4800, techLevel: 3, defense: 2 },
     enemyRoster: ['corvette', 'destroyer', 'fighter', 'patrolPlane', 'bomber', 'helicopter'],
     waves: [
       { t: 100, units: ['helicopter', 'corvette'] },
@@ -101,7 +101,7 @@ const TUNING: Record<(typeof STAGES)[number]['key'], StageTuning> = {
   redHorizon: {
     difficulty: 0.54,
     playerStart: { resources: 500, income: 11, fortressHp: 7000 },
-    enemyStart: { resources: 280, income: 6.8, fortressHp: 5800, techLevel: 2, defense: 2 },
+    enemyStart: { resources: 280, income: 6.8, fortressHp: 4650, techLevel: 2, defense: 2 },
     enemyRoster: ['destroyer', 'cruiser', 'attackSub', 'fighter', 'patrolPlane', 'helicopter', 'corvette'],
     waves: [
       { t: 95, units: ['destroyer'] },
@@ -114,7 +114,7 @@ const TUNING: Record<(typeof STAGES)[number]['key'], StageTuning> = {
   wolfpack: {
     difficulty: 0.61,
     playerStart: { resources: 560, income: 11.5, fortressHp: 7200 },
-    enemyStart: { resources: 320, income: 7.8, fortressHp: 6800, techLevel: 3, defense: 2 },
+    enemyStart: { resources: 320, income: 7, fortressHp: 5800, techLevel: 3, defense: 2 },
     enemyRoster: ['attackSub', 'missileSub', 'destroyer', 'corvette', 'helicopter'],
     waves: [
       { t: 85, units: ['attackSub', 'attackSub'] },
@@ -127,7 +127,7 @@ const TUNING: Record<(typeof STAGES)[number]['key'], StageTuning> = {
   carrierStrike: {
     difficulty: 0.68,
     playerStart: { resources: 580, income: 12, fortressHp: 7400 },
-    enemyStart: { resources: 340, income: 8.2, fortressHp: 7200, techLevel: 3, defense: 3 },
+    enemyStart: { resources: 340, income: 8.2, fortressHp: 6100, techLevel: 3, defense: 3 },
     enemyRoster: ['carrier', 'cruiser', 'destroyer', 'fighter', 'corvette', 'helicopter'],
     waves: [
       { t: 100, units: ['destroyer', 'fighter'] },
@@ -140,12 +140,12 @@ const TUNING: Record<(typeof STAGES)[number]['key'], StageTuning> = {
   stormFront: {
     difficulty: 0.76,
     playerStart: { resources: 600, income: 12, fortressHp: 7600 },
-    enemyStart: { resources: 320, income: 8, fortressHp: 7200, techLevel: 3, defense: 3 },
+    enemyStart: { resources: 320, income: 6.8, fortressHp: 5800, techLevel: 3, defense: 3 },
     enemyRoster: ['battleship', 'destroyer', 'cruiser', 'attackSub', 'bomber', 'fighter', 'corvette'],
     waves: [
       { t: 95, units: ['destroyer', 'corvette'] },
       { t: 240, units: ['cruiser', 'fighter'] },
-      { t: 400, units: ['cruiser', 'destroyer'] },
+      { t: 400, units: ['battleship'] },
     ],
     parTime: 540,
   },
@@ -153,7 +153,7 @@ const TUNING: Record<(typeof STAGES)[number]['key'], StageTuning> = {
   nightfall: {
     difficulty: 0.86,
     playerStart: { resources: 620, income: 12.5, fortressHp: 7800 },
-    enemyStart: { resources: 380, income: 9, fortressHp: 8000, techLevel: 3, defense: 4 },
+    enemyStart: { resources: 380, income: 9, fortressHp: 6800, techLevel: 3, defense: 4 },
     enemyRoster: ['missileSub', 'attackSub', 'cruiser', 'destroyer', 'fighter', 'bomber', 'patrolPlane'],
     waves: [
       { t: 90, units: ['attackSub', 'attackSub'] },

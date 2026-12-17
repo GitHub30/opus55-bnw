@@ -1030,11 +1030,13 @@ class HudImpl implements Hud {
     this.hpA.update(me.fortressHp, me.fortressMaxHp, phone);
     this.hpB.update(foe.fortressHp, foe.fortressMaxHp, phone);
 
-    const sec = Math.floor(view.time);
+    const bt = view.battleTime ?? view.time;
+    const sec = Math.floor(bt);
     if (sec !== this.lastSec) {
       this.lastSec = sec;
-      this.timer.set(fmtTime(view.time));
+      this.timer.set(fmtTime(bt));
     }
+    this.timerEl.classList.toggle('is-overtime', !!view.overtime);
 
     // ── supply meter (animated count)
     const value = me.resources;

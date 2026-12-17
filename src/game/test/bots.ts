@@ -117,9 +117,10 @@ export function competentBot(team: Team = 0, seed = 1): Bot {
     let sieging = 0;
     for (const u of sim.units) if (u.alive && u.team === team && Math.abs(u.x - enemyFront) < 150) sieging++;
     if (sieging >= 4) {
-      const fx = enemyFront - (team === 0 ? 6 : -6);
-      if (me.resources > 900) trySpecial(sim, 'barrage', fx);
-      if (me.resources > 1000) trySpecial(sim, 'missileStrike', fx);
+      // aim one radius inside the fortress so the whole salvo strikes it
+      const into = (id: SpecialId): number => enemyFront + (team === 0 ? 1 : -1) * SPECIAL_DEFS[id].radius;
+      if (me.resources > 900) trySpecial(sim, 'barrage', into('barrage'));
+      if (me.resources > 1000) trySpecial(sim, 'missileStrike', into('missileStrike'));
     }
 
     // ── upgrade goal (saved for: production only spends what is left above it)

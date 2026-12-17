@@ -112,9 +112,17 @@ export class InputController {
       const fast = this.held.has('ShiftLeft') || this.held.has('ShiftRight');
       this.rig.panBy(dir * dt * this.rig.viewWidth * (fast ? 1.6 : 0.75));
     }
-    if (this.actions.isTargeting() && this.lastHover === null && dir) {
-      this.actions.targetMove(this.rig.x);
-    }
+    // The reticle is re-projected every frame: the camera may move under a still pointer (auto-follow,
+    // fling, keyboard pan), and a confirm must land where the ring is drawn.
+    if (this.actions.isTargeting()) this.refreshTarget();
+  }
+
+  /** Point the reticle at the lane under the hovering pointer (or the view centre without one). */
+  private refreshTarget(): void {
+    if (this.lastHover) {
+      const lane = this.rig.screenToLane(this.lastHover.x, this.lastHover.y);
+      this.actions.targetMove(lane ? lane.x : null);
+    } else this.actions.targetMove(this.rig.x);
   }
 
   private local(e: PointerEvent | WheelEvent | MouseEvent): { x: number; y: number } {
@@ -237,11 +245,19 @@ export class InputController {
 
   private keydown(e: KeyboardEvent): void {
     this.actions.gesture();
-    if (!this.actions.enabled()) return;
     const t = e.target as HTMLElement | null;
     if (t && (t.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName))) return;
     const code = e.code;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!this.actions.enabled()) {
+      // P also resumes: the pause dialog owns the input while paused (Space stays with its focused button;
+      // togglePause() is a no-op outside a battle)
+      if (code === 'KeyP' && has(HOTKEYS.pause, code) && !e.repeat) {
+        e.preventDefault();
+        this.actions.togglePause();
+      }
+      return;
+    }
     this.held.add(code);
     const onButton = !!t && t.tagName === 'BUTTON';
 
@@ -279,11 +295,10 @@ export class InputController {
     if (up) return void this.actions.upgrade(up);
     const sp = specialByCode.get(code);
     if (sp) {
-      if (this.actions.isTargeting()) {
-        // pressing the hotkey again fires at the hovered point (or the view centre)
-        const lane = this.lastHover ? this.rig.screenToLane(this.lastHover.x, this.lastHover.y) : null;
-        this.actions.targetConfirm(lane ? lane.x : this.rig.x);
-      } else this.actions.special(sp);
+      // Same as the HUD buttons: the hotkey of the special being aimed fires it at the reticle (brought up to
+      // date first), another special's hotkey switches the aim to that special.
+      if (this.actions.isTargeting()) this.refreshTarget();
+      this.actions.special(sp);
     }
   }
 }

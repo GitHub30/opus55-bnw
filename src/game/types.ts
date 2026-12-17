@@ -233,12 +233,23 @@ export type SimEvent =
   | { t: 'upgraded'; team: Team; upgrade: UpgradeId; level: number }
   | { t: 'special'; team: Team; special: SpecialId; x: number }
   | { t: 'techUnlocked'; team: Team; level: 2 | 3 }
-  | { t: 'warning'; key: 'enemyCapital' | 'fortressCritical' | 'enemyWave' | 'lowResources'; team: Team }
+  /**
+   * Warnings for `team` (the HUD toasts the player's). 'overtimeSoon': overtime starts in OVERTIME.warn s;
+   * 'overtime': both fortresses now crumble every second (SIM_CONSTANTS.OVERTIME) — the lower HP share falls first.
+   */
+  | { t: 'warning'; key: 'enemyCapital' | 'fortressCritical' | 'enemyWave' | 'lowResources' | 'overtimeSoon' | 'overtime'; team: Team }
   | { t: 'result'; result: 'victory' | 'defeat' };
 
 export interface SimulationView {
-  /** Sim time (s). */
+  /** Sim time (s). Keeps running after the result (wrecks sink, the fortress collapses): drive animation with it. */
   readonly time: number;
+  /**
+   * Battle clock (s): equals `time` while playing and freezes at the moment the battle was decided. Use it for
+   * the HUD timer, the result screen, best times and leaderboards (stars use the same value).
+   */
+  readonly battleTime: number;
+  /** True once overtime has begun (both fortresses lose HP every second until one falls). */
+  readonly overtime: boolean;
   readonly stage: StageDef;
   /** Living AND dying units (check `alive` / `dying`). Stable object identity per unit id. */
   readonly units: readonly UnitState[];

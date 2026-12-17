@@ -365,7 +365,7 @@ function jsonLd(code: Lang, doc: HTMLElement, facts: GameFacts): unknown {
         name: t('meta.howtoName'),
         description: t('howto.intro'),
         inLanguage: L.htmlLang,
-        totalTime: 'PT5M',
+        totalTime: 'PT10M',
         estimatedCost: { '@type': 'MonetaryAmount', currency: 'USD', value: '0' },
         step: steps.map((k, i) => ({
           '@type': 'HowToStep',

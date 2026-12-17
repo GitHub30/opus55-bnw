@@ -172,20 +172,49 @@ interface GameResult {
   score: number;
   errors: string[];
   composition: Partial<Record<UnitTypeId, number>>;
+  /** Ember production by the AI (scripted free waves excluded). */
+  emberBuilt: Partial<Record<UnitTypeId, number>>;
+  /** Sim time of the Ember AI's first own build (MAX_TIME if never). */
+  emberFirstBuild: number;
+  /** Share of the battle (sampled each second) with at least one Ember production line working. */
+  emberLineBusy: number;
+  /** Average / peak number of living Ember units over the battle. */
+  emberAvgUnits: number;
+  emberPeakUnits: number;
 }
 
 function play(stage: StageDef, seed: number, bot: Bot, checkEvery = 1): GameResult {
   const sim = createSimulation(stage, { seed });
   const check = new Checker();
   const composition: Partial<Record<UnitTypeId, number>> = {};
+  const emberBuilt: Partial<Record<UnitTypeId, number>> = {};
+  let emberFirstBuild = MAX_TIME;
+  let samples = 0;
+  let busySamples = 0;
+  let unitSum = 0;
+  let unitPeak = 0;
   let frame = 0;
   while (sim.result === 'playing' && sim.time < MAX_TIME) {
     bot.update(sim, FRAME);
     sim.step(FRAME);
     const ev = sim.drainEvents();
     check.events(sim, ev);
-    for (const e of ev) if (e.t === 'built' && e.team === 0) composition[e.type] = (composition[e.type] ?? 0) + 1;
+    for (const e of ev) {
+      if (e.t !== 'built') continue;
+      const into = e.team === 0 ? composition : emberBuilt;
+      into[e.type] = (into[e.type] ?? 0) + 1;
+      if (e.team === 1) emberFirstBuild = Math.min(emberFirstBuild, sim.time);
+    }
     if (++frame % checkEvery === 0) check.state(sim);
+    if (frame % 30 === 0) {
+      const lines = sim.teams[1].lines;
+      samples++;
+      if (lines.surface.queue.length || lines.sub.queue.length || lines.air.queue.length) busySamples++;
+      let n = 0;
+      for (const u of sim.units) if (u.alive && u.team === 1) n++;
+      unitSum += n;
+      unitPeak = Math.max(unitPeak, n);
+    }
   }
   const endTime = sim.time;
   const endResult = sim.result;
@@ -214,6 +243,11 @@ function play(stage: StageDef, seed: number, bot: Bot, checkEvery = 1): GameResu
     score,
     errors: check.errors,
     composition,
+    emberBuilt,
+    emberFirstBuild,
+    emberLineBusy: busySamples / Math.max(1, samples),
+    emberAvgUnits: unitSum / Math.max(1, samples),
+    emberPeakUnits: unitPeak,
   };
 }
 
@@ -223,6 +257,16 @@ function fmtTime(s: number): string {
 }
 
 // ─────────────────────────────────────────────────────────────── balance runs
+
+/** Stage-theme units the Ember AI itself must build (not only via scripted waves). */
+const THEME_UNITS: Partial<Record<string, UnitTypeId[]>> = {
+  ironRain: ['bomber'],
+  wolfpack: ['attackSub'],
+  carrierStrike: ['carrier'],
+  stormFront: ['battleship'],
+  nightfall: ['missileSub'],
+  citadel: ['battleship', 'carrier', 'missileSub'],
+};
 
 if (!args['perf-only']) {
   console.log(`STEELWAKE simtest — stages ${STAGES.join(',')} × ${SEEDS} seeds (${BOTS.join(' + ')})\n`);
@@ -244,6 +288,9 @@ if (!args['perf-only']) {
       const lossTimes = games.filter((g) => g.result === 'defeat').map((g) => g.time);
       const comp: Partial<Record<UnitTypeId, number>> = {};
       for (const g of games) for (const [k, v] of Object.entries(g.composition)) comp[k as UnitTypeId] = (comp[k as UnitTypeId] ?? 0) + v / games.length;
+      const ember: Partial<Record<UnitTypeId, number>> = {};
+      for (const g of games) for (const [k, v] of Object.entries(g.emberBuilt)) ember[k as UnitTypeId] = (ember[k as UnitTypeId] ?? 0) + v / games.length;
+      const emberStr = BUILD_ORDER.filter((u) => (ember[u] ?? 0) >= 0.25).map((u) => `${u}:${(ember[u] ?? 0).toFixed(1)}`).join(' ');
       const compStr = BUILD_ORDER.filter((u) => (comp[u] ?? 0) >= 0.5).map((u) => `${u}:${(comp[u] ?? 0).toFixed(0)}`).join(' ');
       const row =
         `stage ${String(id).padStart(2)} ${stage.key.padEnd(13)} ${botName.padEnd(9)} win ${wins}/${games.length}` +
@@ -253,13 +300,30 @@ if (!args['perf-only']) {
         ` | built ${avg((g) => g.built0).toFixed(0)}/${avg((g) => g.built1).toFixed(0)} lost ${avg((g) => g.lost0).toFixed(0)}/${avg((g) => g.lost1).toFixed(0)}` +
         ` | max units ${Math.max(...games.map((g) => g.maxUnits))} proj ${Math.max(...games.map((g) => g.maxProj))}` +
         ` | stars ${avg((g) => g.stars).toFixed(1)} | ${((performance.now() - t0) / 1000).toFixed(1)}s` +
-        (botName === 'competent' ? `\n        mix: ${compStr}` : '');
+        (botName === 'competent' ? `\n        mix: ${compStr}` : '') +
+        `\n        ember: first build ${fmtTime(Math.max(...games.map((g) => g.emberFirstBuild)))} max` +
+        ` | line busy ${(avg((g) => g.emberLineBusy) * 100).toFixed(0)}% | units alive avg ${avg((g) => g.emberAvgUnits).toFixed(1)} peak ${Math.max(...games.map((g) => g.emberPeakUnits))}` +
+        ` | built ${emberStr}`;
       console.log(row);
       rows.push(row);
       for (const g of games) for (const e of g.errors) fail(`stage ${id} ${botName}: ${e}`);
       // balance targets
       if (botName === 'idle' && wins > 0) fail(`stage ${id}: idle bot won ${wins} games`);
       if (timeouts > 0) fail(`stage ${id} ${botName}: ${timeouts} games stalled past 20 min`);
+      // the Ember commander must field a real army (no hoarding): it starts building at once, keeps a line
+      // working, has ships at sea and builds its stage-theme capital / bomber itself
+      for (const g of games) if (g.emberFirstBuild > 30) fail(`stage ${id} ${botName}: Ember AI first built a unit at ${fmtTime(g.emberFirstBuild)} (> 0:30)`);
+      const busy = avg((g) => g.emberLineBusy);
+      const alive = avg((g) => g.emberAvgUnits);
+      const minBusy = 0.3;
+      const minAlive = botName === 'idle' ? 3.5 : 1.1;
+      if (busy < minBusy) fail(`stage ${id} ${botName}: Ember production lines busy only ${(busy * 100).toFixed(0)}% of the battle (< ${minBusy * 100}%)`);
+      if (alive < minAlive) fail(`stage ${id} ${botName}: only ${alive.toFixed(1)} Ember units alive on average (< ${minAlive})`);
+      const theme = THEME_UNITS[stage.key];
+      if (theme && botName === 'competent') {
+        const n = avg((g) => theme.reduce((a, u) => a + (g.emberBuilt[u] ?? 0), 0));
+        if (n < 0.5) fail(`stage ${id}: Ember AI built ${n.toFixed(2)} ${theme.join('/')} per battle (stage theme, want >= 0.5)`);
+      }
       if (botName === 'competent' && id >= 1 && id <= 4) {
         if (wins < games.length) fail(`stage ${id}: competent bot must win reliably (won ${wins}/${games.length})`);
         for (const tt of winTimes) if (tt < 180 || tt > 420) fail(`stage ${id}: win time ${fmtTime(tt)} outside 3-7 min`);

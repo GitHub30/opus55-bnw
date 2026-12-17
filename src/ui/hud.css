@@ -2534,3 +2534,14 @@ html.force-landscape .swh {
 .swh-result-rank:empty {
   display: none;
 }
+
+.swh-timer.is-overtime {
+  color: var(--sw-danger, #ef4444);
+  animation: swh-overtime 1s ease-in-out infinite alternate;
+}
+@keyframes swh-overtime {
+  to { opacity: 0.6; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .swh-timer.is-overtime { animation: none; }
+}

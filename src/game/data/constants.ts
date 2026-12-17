@@ -77,8 +77,9 @@ export const ENEMY_ESCALATION = { start: 360, afterPar: 60, perMinute: 0.6 } as 
 /**
  * Overtime (anti-stall): from `start` seconds both fortresses lose 1/`drainTime` of their max HP per second
  * (no fortressHit events): every battle ends by start + drainTime (18 min) plus whatever repairs buy.
+ * Both teams get a 'overtimeSoon' warning `warn` seconds before it starts and an 'overtime' warning when it does.
  */
-export const OVERTIME = { start: 900, drainTime: 180 } as const;
+export const OVERTIME = { start: 900, drainTime: 180, warn: 60 } as const;
 
 /** Score tuning. */
 export const SCORE = {

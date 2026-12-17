@@ -16,7 +16,7 @@ export {
   fortressHpMultiplier,
   type UpgradeDef,
 } from './data/upgrades';
-export { SPECIAL_DEFS, BARRAGE, MISSILE_STRIKE, SONAR, REPAIR, type SpecialDef } from './data/specials';
+export { SPECIAL_DEFS, BARRAGE, MISSILE_STRIKE, SONAR, REPAIR, specialMaxX, type SpecialDef } from './data/specials';
 export { TURRET_DEFS, type TurretDef } from './data/turrets';
 export * as SIM_CONSTANTS from './data/constants';
 export { createAI, enemyProfile, autopilotProfile, summarize, bestCluster, type AIContext, type AIController, type AIProfile, type ForceSummary } from './ai';

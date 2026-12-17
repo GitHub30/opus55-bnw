@@ -99,7 +99,7 @@ export default {
   'howto.eyebrow': 'How to play',
   'howto.title': 'Four steps to command the strait',
   'howto.intro':
-    'Battles take a few minutes. Your ships fight on their own — your job is the economy, production and timing.',
+    'Battles last about 4–12 minutes. Your ships fight on their own — your job is the economy, production and timing.',
   'howto.step1.title': 'Grow your economy',
   'howto.step1.text':
     'Supply arrives every second. Upgrade the refinery early so your income keeps pace with the battle.',

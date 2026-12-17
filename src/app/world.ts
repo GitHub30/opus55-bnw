@@ -575,7 +575,7 @@ export class WorldView {
         break;
       }
       case 'warning': {
-        if (e.team === 0 && (e.key === 'fortressCritical' || e.key === 'enemyCapital') && !this.attract) this.sound('alarm', rig.x, 10, 0.7);
+        if (e.team === 0 && (e.key === 'fortressCritical' || e.key === 'enemyCapital' || e.key === 'overtime') && !this.attract) this.sound('alarm', rig.x, 10, 0.7);
         break;
       }
       default:

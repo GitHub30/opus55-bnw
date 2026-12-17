@@ -90,7 +90,7 @@ export default {
   'howto.eyebrow': 'Cách chơi',
   'howto.title': 'Bốn bước làm chủ eo biển',
   'howto.intro':
-    'Mỗi trận chỉ kéo dài vài phút. Các đơn vị tự chiến đấu — nhiệm vụ của bạn là kinh tế, sản xuất và thời điểm ra đòn.',
+    'Mỗi trận kéo dài khoảng 4–12 phút. Các đơn vị tự chiến đấu — nhiệm vụ của bạn là kinh tế, sản xuất và thời điểm ra đòn.',
   'howto.step1.title': 'Phát triển kinh tế',
   'howto.step1.text':
     'Quân nhu được cộng mỗi giây. Hãy nâng cấp nhà máy lọc dầu sớm để thu nhập theo kịp nhịp trận đấu.',

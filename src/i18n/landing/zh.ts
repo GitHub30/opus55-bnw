@@ -80,7 +80,7 @@ export default {
 
   'howto.eyebrow': '玩法',
   'howto.title': '四步掌控海峡',
-  'howto.intro': '每场战斗只需几分钟。舰船会自动作战，你只需负责经济、生产和时机。',
+  'howto.intro': '每场战斗约 4–12 分钟。舰船会自动作战，你只需负责经济、生产和时机。',
   'howto.step1.title': '发展经济',
   'howto.step1.text': '补给每秒都在增加。尽早升级精炼厂，让收入跟上战斗节奏。',
   'howto.step2.title': '组建均衡舰队',

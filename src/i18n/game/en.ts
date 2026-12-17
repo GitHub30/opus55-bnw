@@ -353,6 +353,8 @@ export default {
   'toast.techUnlocked': 'Tier {level} units unlocked',
   'toast.enemyCapital': 'Enemy capital ship sighted',
   'toast.fortressCritical': 'Fortress critical!',
+  'toast.overtimeSoon': 'Overtime in 1 minute: both fortresses will start to crumble',
+  'toast.overtime': 'Overtime! Both fortresses crumble — the weaker one falls first',
   'toast.enemyWave': 'Enemy wave inbound',
   'toast.lowResources': 'Not enough supply',
   'toast.enemySpecial': 'Enemy special: {name}',

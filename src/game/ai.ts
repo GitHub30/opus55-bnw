@@ -2,7 +2,9 @@
  * Ember Armada commander AI (original design). It plays through the same command API as the player:
  *   • economy: refinery early, tech when its roster needs it, defense/armor when pressed, dockyard/logistics later;
  *   • production: weighted picks from its stage roster, countering the opponent's composition
- *     (AA vs air-heavy, ASW vs subs, subs/bombers vs big surface fleets), saving up for expensive units;
+ *     (AA vs air-heavy, ASW vs subs, subs/bombers vs big surface fleets). Only a share of the income is banked
+ *     for upgrades and capital ships (the stage-theme capital first); the rest keeps the lines turning out a
+ *     steady fleet from the first seconds, so the Ember side is never empty while it saves;
  *   • specials on clusters (barrage / missile strike on ship groups, sonar on subs, repair when battered).
  * Difficulty (0..1) controls reaction time, counter strength, upgrade pace and which specials it uses.
  * The same controller can drive team 0 for attract/demo mode (see autopilotProfile).
@@ -131,7 +133,7 @@ const THEMES: Record<string, Partial<Record<UnitTypeId, number>>> = {
   wolfpack: { attackSub: 3, missileSub: 1.8, destroyer: 1.8, corvette: 0.7 },
   carrierStrike: { carrier: 3, cruiser: 1.4, fighter: 1.6, destroyer: 1.1 },
   stormFront: { battleship: 2.6, cruiser: 1.2, destroyer: 1.1, bomber: 1, attackSub: 0.9 },
-  nightfall: { missileSub: 2.4, attackSub: 1.4, bomber: 1.4, fighter: 1, cruiser: 1 },
+  nightfall: { missileSub: 2.4, attackSub: 1.4, bomber: 2.1, fighter: 1, cruiser: 1 },
   citadel: { battleship: 1.6, carrier: 1.3, missileSub: 1.3, bomber: 1.2, cruiser: 1.1 },
 };
 
@@ -168,14 +170,34 @@ export function autopilotProfile(team: Team, skill: number, maxTech: 1 | 2 | 3, 
 
 const lerp = (a: number, b: number, t: number): number => a + (b - a) * t;
 
+/** Units the commander saves up for (paid from the bank) instead of buying them from the running budget. */
+const BIG_COST = 450;
+
 class Commander implements AIController {
   readonly team: Team;
   readonly profile: AIProfile;
   private readonly ctx: AIContext;
   private readonly rng: Rng;
   private timer: number;
-  private saving: UnitTypeId | null = null;
-  private savingSince = 0;
+  /**
+   * Resources set aside for the current goal (an upgrade, or the capital-class unit in `big`). Only a share of
+   * the income flows into it, so the rest always keeps the production lines busy: the commander fields a
+   * steady fleet while it saves, instead of hoarding until it can afford the expensive goal.
+   */
+  private bank = 0;
+  private lastThink = -1;
+  /** Capital-class unit (cost ≥ BIG_COST) being saved for, and since when. */
+  private big: UnitTypeId | null = null;
+  private bigSince = 0;
+  /** No new capital goal before this time (spacing between capitals). */
+  private bigAfter = 0;
+  /** The next regular unit the commander has committed to (kept until built so expensive picks are not starved). */
+  private next: UnitTypeId | null = null;
+  private nextSince = 0;
+  /** Share of the income currently flowing into the bank. */
+  private share = 0;
+  /** The bank is currently filling for a stage-theme capital. */
+  private themedSaving = false;
   private readonly neededTier: number;
 
   constructor(ctx: AIContext, profile: AIProfile) {
@@ -204,23 +226,58 @@ class Commander implements AIController {
     if (v.result !== 'playing') return;
     const team = this.team;
     const me = v.teams[team];
+    const d = this.profile.difficulty;
+    const dt = this.lastThink < 0 ? 0 : Math.max(0, v.time - this.lastThink);
+    this.lastThink = v.time;
     const opp = summarize(v, (1 - team) as Team, team);
     const mine = summarize(v, team, (1 - team) as Team);
-    if (this.saving && v.time - this.savingSince > 50) this.saving = null;
     const pressure = opp.nearFortress > 250 || me.fortressHp < me.fortressMaxHp * 0.5;
+    this.bank = Math.min(this.bank, me.resources);
     if (this.useSpecial(v, opp, mine)) return;
-    let reserve = this.saving ? UNIT_DEFS[this.saving].cost : 0;
-    const goal = this.upgradeGoal(v, pressure);
-    if (goal) {
-      const cost = v.upgradeCost(team, goal.id) ?? Infinity;
-      if (me.resources >= cost && (goal.urgent || me.resources - cost >= reserve * 0.5)) {
-        if (this.cmd({ type: 'upgrade', team, upgrade: goal.id })) reserve = this.saving ? UNIT_DEFS[this.saving].cost : 0;
-      } else if (goal.urgent || this.rng.next() < lerp(0.55, 0.97, this.profile.difficulty)) {
-        // save for it (weaker commanders sometimes spend impulsively instead)
-        reserve = Math.max(reserve, cost);
+
+    // ── capital goal bookkeeping
+    if (this.big && (UNIT_DEFS[this.big].tier > me.techLevel || UNIT_DEFS[this.big].cost > me.maxResources)) this.big = null;
+    // a capital that takes far too long is dropped (and not re-picked at once)
+    if (this.big && (this.profile.theme[this.big] ?? 1) < 2 && v.time - this.bigSince > lerp(170, 120, d) && this.bank < UNIT_DEFS[this.big].cost * 0.6) {
+      this.big = null;
+      this.bigAfter = v.time + 30;
+    }
+
+    // ── the bank's goal: an upgrade, or the capital (themed capitals go before late economy upgrades)
+    const up = this.upgradeGoal(v, pressure);
+    const upCost = up ? (v.upgradeCost(team, up.id) ?? Infinity) : Infinity;
+    if (up?.urgent && me.resources >= upCost && this.cmd({ type: 'upgrade', team, upgrade: up.id })) {
+      this.bank = Math.max(0, this.bank - upCost);
+      return;
+    }
+    const themedBig = this.big !== null && (this.profile.theme[this.big] ?? 1) >= 2;
+    const bigFirst =
+      this.big !== null && up !== null && !up.urgent && up.id !== 'tech' && (up.id !== 'refinery' || me.upgrades.refinery >= (themedBig ? 2 : 3));
+    const goalUp = up && !bigFirst && Number.isFinite(upCost) ? up : null;
+    const goalCost = goalUp ? upCost : this.big ? UNIT_DEFS[this.big].cost : 0;
+
+    // ── income split: the bank's share shrinks when outnumbered / pressed, grows for a themed capital
+    this.share = 0;
+    this.themedSaving = themedBig && !goalUp;
+    if (goalCost > 0) {
+      let share = goalUp ? (goalUp.id === 'refinery' ? 0.5 : lerp(0.3, 0.45, d)) : themedBig ? 0.6 : 0.45;
+      if (pressure) share = themedBig && !goalUp ? 0.35 : 0.1;
+      else if (opp.total > 300 && mine.total < opp.total * 0.6) share *= 0.5;
+      this.share = share;
+      this.bank = Math.min(goalCost, me.resources, this.bank + share * me.income * dt);
+    } else this.bank = 0;
+
+    if (goalUp && me.resources >= upCost && (this.bank >= upCost - 1e-6 || goalUp.urgent)) {
+      if (this.cmd({ type: 'upgrade', team, upgrade: goalUp.id })) this.bank = Math.max(0, this.bank - upCost);
+    } else if (!goalUp && this.big && this.bank >= goalCost - 1e-6) {
+      const big = this.big;
+      if (this.cmd({ type: 'build', team, unit: big })) {
+        this.bank = Math.max(0, this.bank - goalCost);
+        this.big = null;
+        this.bigAfter = v.time + lerp(45, 15, d);
       }
     }
-    this.produce(v, opp, mine, pressure, reserve);
+    this.produce(v, opp, mine, pressure);
   }
 
   // ── upgrades: the single most important upgrade right now (null = none due)
@@ -241,10 +298,12 @@ class Commander implements AIController {
     const refTarget = Math.min(UPGRADE_DEFS.refinery.max, Math.floor((t + 40) / lerp(130, 80, d)));
     if (lvl.refinery < refTarget && avail('refinery')) return { id: 'refinery', urgent: false };
     const dockTarget = Math.min(UPGRADE_DEFS.dockyard.max, Math.floor((t - 100) / lerp(230, 110, d)));
-    if (lvl.dockyard < dockTarget && avail('dockyard')) return { id: 'dockyard', urgent: false };
+    // faster docks only pay off when the lines (not the income) are the bottleneck
+    const linesBusy = me.lines.surface.queue.length + me.lines.sub.queue.length + me.lines.air.queue.length >= 3;
+    if (lvl.dockyard < dockTarget && linesBusy && avail('dockyard')) return { id: 'dockyard', urgent: false };
     const defTarget = Math.min(UPGRADE_DEFS.defense.max, Math.floor(t / lerp(300, 130, d)));
     if (lvl.defense < defTarget && avail('defense')) return { id: 'defense', urgent: false };
-    const bigCost = this.saving ? UNIT_DEFS[this.saving].cost : 0;
+    const bigCost = this.big ? UNIT_DEFS[this.big].cost : 0;
     if ((bigCost > me.maxResources * 0.75 || me.resources > me.maxResources * 0.92) && avail('logistics')) return { id: 'logistics', urgent: false };
     return null;
   }
@@ -284,43 +343,63 @@ class Commander implements AIController {
     return f * theme * variety * jitter;
   }
 
-  private produce(v: SimulationView, opp: ForceSummary, mine: ForceSummary, pressure: boolean, upgradeReserve: number): void {
+  /**
+   * Regular production from whatever is not banked. The commander commits to its next unit and buys it as soon
+   * as the running budget allows, so its lines keep turning out ships while it saves; capital-class units
+   * (cost ≥ BIG_COST) are never bought from the running budget but become the bank's goal.
+   */
+  private produce(v: SimulationView, opp: ForceSummary, mine: ForceSummary, pressure: boolean): void {
     const team = this.team;
     const me = v.teams[team];
     const d = this.profile.difficulty;
-    const maxQueue = d >= 0.6 ? 2 : 1;
+    const maxQueue = d >= 0.3 ? 2 : 1;
+    const runRate = Math.max(1, me.income * (1 - this.share));
+    const room = (u: UnitTypeId): boolean => UNIT_DEFS[u].tier <= me.techLevel && me.lines[UNIT_DEFS[u].domain].queue.length < maxQueue;
+    // nothing at sea and nothing in production: take what can be launched right now rather than wait
+    const idle = mine.count === 0 && me.lines.surface.queue.length + me.lines.sub.queue.length + me.lines.air.queue.length === 0;
     for (let attempt = 0; attempt < 3; attempt++) {
-      let best: UnitTypeId | null = null;
-      let bestW = 0;
-      for (const u of this.profile.roster) {
-        const def = UNIT_DEFS[u];
-        if (def.tier > me.techLevel) continue;
-        if (me.lines[def.domain].queue.length >= maxQueue) continue;
-        let w = this.weight(u, opp, mine);
-        if (pressure && def.cost >= 450) w *= 0.35;
-        if (w > bestW) {
-          bestW = w;
-          best = u;
+      if (this.next && (!room(this.next) || v.time - this.nextSince > Math.max(25, (UNIT_DEFS[this.next].cost / runRate) * 1.3))) this.next = null;
+      if (!this.next) {
+        let best: UnitTypeId | null = null;
+        let bestW = 0;
+        let bestBig: UnitTypeId | null = null;
+        let bestBigW = 0;
+        for (const u of this.profile.roster) {
+          const def = UNIT_DEFS[u];
+          if (def.tier > me.techLevel) continue;
+          let w = this.weight(u, opp, mine);
+          if (def.cost >= BIG_COST) {
+            if (pressure) w *= 0.35;
+            if (w > bestBigW && def.cost <= me.maxResources) {
+              bestBigW = w;
+              bestBig = u;
+            }
+            continue;
+          }
+          if (!room(u)) continue;
+          if (idle && def.cost > me.resources - this.bank) w *= 0.05;
+          // prefer units the running budget can pay for within ~25 s (a steady stream over a rare big ship)
+          w *= Math.min(1, Math.sqrt((runRate * 25) / def.cost));
+          if (w > bestW) {
+            bestW = w;
+            best = u;
+          }
         }
-      }
-      if (!best) return;
-      const cost = UNIT_DEFS[best].cost;
-      let reserve = Math.max(upgradeReserve, this.saving && this.saving !== best ? UNIT_DEFS[this.saving].cost : 0);
-      // under pressure keep at least one cheap defender coming whatever we are saving for
-      const idleLine = me.lines[UNIT_DEFS[best].domain].queue.length === 0;
-      if (pressure && idleLine && cost < 450) reserve = 0;
-      if (me.resources - cost >= reserve) {
-        if (this.cmd({ type: 'build', team, unit: best })) {
-          if (best === this.saving) this.saving = null;
-          continue;
+        // start saving for a capital when it is the commander's favourite pick
+        if (bestBig && !this.big && !pressure && v.time >= this.bigAfter && bestBigW > bestW) {
+          this.big = bestBig;
+          this.bigSince = v.time;
         }
-        return;
+        if (!best) return;
+        this.next = best;
+        this.nextSince = v.time;
       }
-      if (cost >= 450 && !this.saving && !pressure && cost <= me.maxResources) {
-        this.saving = best;
-        this.savingSince = v.time;
-      }
-      return;
+      const cost = UNIT_DEFS[this.next].cost;
+      // under pressure a cheap defender for an idle line may dip into the bank (not into a themed capital's)
+      const dip = pressure && !this.themedSaving && cost < 300 && me.lines[UNIT_DEFS[this.next].domain].queue.length === 0;
+      if (me.resources - (dip ? 0 : this.bank) < cost) return;
+      if (!this.cmd({ type: 'build', team, unit: this.next })) return;
+      this.next = null;
     }
   }
 
@@ -333,10 +412,12 @@ class Commander implements AIController {
     const d = this.profile.difficulty;
     if (this.rng.next() > lerp(0.35, 1, d)) return false;
     const enemy = (1 - team) as Team;
-    const spare = me.resources - (this.saving ? UNIT_DEFS[this.saving].cost * 0.4 : 0);
-    const ready = (id: SpecialId): boolean => allowed.includes(id) && me.specials[id].cooldown <= 0 && spare >= SPECIAL_DEFS[id].cost;
+    // strikes are paid from the running budget (never from the bank); a repair of a battered fortress may use it
+    const fortLow = me.fortressHp < me.fortressMaxHp * 0.5;
+    const spare = me.resources - this.bank;
+    const ready = (id: SpecialId): boolean =>
+      allowed.includes(id) && me.specials[id].cooldown <= 0 && (id === 'repair' && fortLow ? me.resources : spare) >= SPECIAL_DEFS[id].cost;
     if (ready('repair')) {
-      const fortLow = me.fortressHp < me.fortressMaxHp * 0.5;
       const fleetHurt = mine.count >= 4 && mine.missingHp > mine.maxHp * 0.35;
       if ((fortLow || fleetHurt) && this.cmd({ type: 'special', team, special: 'repair' })) return true;
     }

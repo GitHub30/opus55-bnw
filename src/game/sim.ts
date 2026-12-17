@@ -37,7 +37,7 @@ import { Rng, hash01, hash32 } from './rng';
 import { MOUNT_OFFSETS, UNIT_DEFS, type SimUnitDef, type SimWeaponDef } from './data/units';
 import { TURRET_DEFS } from './data/turrets';
 import { ARMOR_REPAIR, UPGRADE_DEFS, buildSpeed, fortressHpMultiplier, incomeMultiplier, storageCap } from './data/upgrades';
-import { BARRAGE, MISSILE_STRIKE, REPAIR, SONAR, SPECIAL_DEFS } from './data/specials';
+import { BARRAGE, MISSILE_STRIKE, REPAIR, SONAR, SPECIAL_DEFS, specialMaxX } from './data/specials';
 import {
   AIR_BACK_LIMIT,
   ARMOR_EFFECT,
@@ -532,6 +532,8 @@ class Sim implements Simulation {
   private readonly pending: PendingStrike[] = [];
   private readonly ais: AIController[] = [];
   private waveIdx = 0;
+  /** Overtime warnings already emitted (0 none, 1 'overtimeSoon', 2 'overtime'). */
+  private otStage = 0;
   private unitsDirty = false;
   /** Sim time at which the Ember income escalation begins (see ENEMY_ESCALATION). */
   private readonly escalateAt: number;
@@ -564,6 +566,12 @@ class Sim implements Simulation {
   }
   get teams(): readonly [TeamState, TeamState] {
     return this.teamArr;
+  }
+  get battleTime(): number {
+    return this.res === 'playing' ? this.t : this.endTime;
+  }
+  get overtime(): boolean {
+    return this.battleTime > OVERTIME.start;
   }
   get result(): 'playing' | 'victory' | 'defeat' {
     return this.res;
@@ -699,7 +707,7 @@ class Sim implements Simulation {
         let x = 0;
         if (TARGETED_SPECIALS.includes(id)) {
           if (typeof cmd.x !== 'number' || !Number.isFinite(cmd.x)) return FAIL.invalid;
-          x = clamp(cmd.x, WORLD.laneMinX, WORLD.laneMaxX);
+          x = clamp(cmd.x, -specialMaxX(id), specialMaxX(id));
         } else {
           x = -tm.dir * WORLD.fortressFrontX;
         }
@@ -819,7 +827,13 @@ class Sim implements Simulation {
       }
       this.waves(dt);
       this.processPending();
-      if (this.t > OVERTIME.start) this.overtime(dt);
+      if (this.otStage < 2 && this.t >= OVERTIME.start - (this.otStage === 0 ? OVERTIME.warn : 0)) {
+        const key = this.otStage === 0 && this.t < OVERTIME.start ? 'overtimeSoon' : 'overtime';
+        this.otStage = key === 'overtime' ? 2 : 1;
+        this.emit({ t: 'warning', key, team: 0 });
+        this.emit({ t: 'warning', key, team: 1 });
+      }
+      if (this.t > OVERTIME.start) this.crumble(dt);
     }
     this.buildBins();
     this.buildThreats();
@@ -2589,7 +2603,7 @@ class Sim implements Simulation {
    * per second, so every battle is decided by OVERTIME.start + drainTime at the latest (the side with the lower
    * HP fraction falls first; an exact tie goes to the defender, i.e. the player loses).
    */
-  private overtime(dt: number): void {
+  private crumble(dt: number): void {
     for (let k = 0; k < 2 && this.res === 'playing'; k++) {
       const tm = this.teamArr[k];
       if (tm.fortressHp <= 0) continue;
