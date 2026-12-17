@@ -1,0 +1,81 @@
+/* Game root layout (canvas + HUD layer + menu layer). Theme tokens come from src/styles/tokens.css. */
+#game-root.sw-game {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  overflow: hidden;
+  background: #02060a;
+  color: var(--sw-text);
+  font-family: var(--sw-font);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+}
+
+#game-root.sw-game .sw-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+  outline: none;
+  cursor: grab;
+}
+
+#game-root.sw-game .sw-canvas:active {
+  cursor: grabbing;
+}
+
+#game-root.sw-game .sw-hud-layer,
+#game-root.sw-game .sw-menu-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+#game-root.sw-game .sw-hud-layer > *,
+#game-root.sw-game .sw-menu-layer > * {
+  pointer-events: auto;
+}
+
+#game-root.sw-game .sw-fps {
+  position: absolute;
+  left: calc(8px + var(--sw-safe-left));
+  bottom: calc(8px + var(--sw-safe-bottom));
+  z-index: 5;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #d1fae5;
+  font: 600 11px/1.4 var(--sw-mono);
+  pointer-events: none;
+}
+
+#game-root .sw-fatal {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  background: var(--sw-bg, #050b12);
+  color: var(--sw-text, #e8f1f8);
+  font-family: var(--sw-font, system-ui);
+}
+
+#game-root .sw-fatal button {
+  justify-self: center;
+  min-height: 44px;
+  padding: 10px 22px;
+  border-radius: 10px;
+  border: 1px solid var(--sw-accent, #2dd4bf);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}

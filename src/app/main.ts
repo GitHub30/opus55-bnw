@@ -1,12 +1,14 @@
 /**
- * Game app entry — owned by the lead/integration. The landing page loads this chunk lazily:
+ * Game app entry — the landing page loads this chunk lazily:
  *
  *   const { bootGame } = await import('../app/main');
  *   await bootGame({ root: document.getElementById('game-root')!, onExit: () => showLanding() });
  *
- * bootGame shows a loading overlay inside `root`, creates the renderer/world, then opens the main menu.
- * (Temporary stub until the integration lands — keeps the landing page testable.)
+ * bootGame shows a loading overlay inside `root`, creates the renderer/world, then opens the main menu
+ * (or starts `stage` directly).
  */
+import { GameApp } from './game';
+
 export interface BootOptions {
   root: HTMLElement;
   /** Called when the player returns to the title/landing page. */
@@ -15,22 +17,48 @@ export interface BootOptions {
   stage?: number;
 }
 
+let current: GameApp | null = null;
+
 export async function bootGame(opts: BootOptions): Promise<void> {
-  const { root, onExit } = opts;
-  root.hidden = false;
-  root.innerHTML = '';
-  const box = document.createElement('div');
-  box.style.cssText =
-    'position:absolute;inset:0;display:grid;place-items:center;background:#06121c;color:#e8f1f8;font:600 18px system-ui';
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.textContent = 'Game coming soon — back';
-  btn.style.cssText = 'font:inherit;padding:12px 20px;border-radius:10px;border:1px solid #2dd4bf;background:#0e1b29;color:inherit';
-  btn.addEventListener('click', () => {
-    root.hidden = true;
-    root.innerHTML = '';
-    onExit();
+  current?.dispose();
+  const app = new GameApp({
+    root: opts.root,
+    stage: opts.stage,
+    onExit: () => {
+      current = null;
+      opts.onExit();
+    },
   });
-  box.append(btn);
+  current = app;
+  try {
+    await app.init();
+  } catch (err) {
+    console.error(err);
+    showFatal(opts.root, err, () => {
+      app.dispose();
+      current = null;
+      opts.onExit();
+    });
+  }
+}
+
+function showFatal(root: HTMLElement, err: unknown, back: () => void): void {
+  root.hidden = false;
+  const box = document.createElement('div');
+  box.className = 'sw-fatal';
+  box.setAttribute('role', 'alertdialog');
+  const h = document.createElement('h2');
+  h.textContent = 'STEELWAKE could not start';
+  const p = document.createElement('p');
+  p.textContent =
+    String((err as Error)?.message || err).includes('WebGL')
+      ? 'This browser or device does not provide WebGL 2. Please try a recent Chrome, Edge, Safari or Firefox.'
+      : 'An unexpected error occurred while loading the 3D engine.';
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.textContent = 'Back';
+  b.addEventListener('click', back);
+  box.append(h, p, b);
   root.append(box);
+  b.focus();
 }
