@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>STEELWAKE — audio sandbox</title>
+<link rel="stylesheet" href="../src/styles/tokens.css">
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; }
+  body {
+    font: 14px/1.45 var(--sw-font);
+    color: var(--sw-text);
+    background:
+      radial-gradient(1200px 600px at 15% -10%, color-mix(in srgb, var(--sw-accent) 14%, transparent), transparent 60%),
+      radial-gradient(900px 500px at 110% 10%, color-mix(in srgb, var(--sw-accent-2) 12%, transparent), transparent 60%),
+      linear-gradient(180deg, var(--sw-bg-2), var(--sw-bg));
+    background-attachment: fixed;
+    padding: calc(12px + var(--sw-safe-top)) calc(12px + var(--sw-safe-right)) calc(16px + var(--sw-safe-bottom)) calc(12px + var(--sw-safe-left));
+  }
+  :focus-visible { outline: 2px solid var(--sw-focus); outline-offset: 2px; }
+  .top {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
+    max-width: 1480px; margin: 0 auto 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; margin-right: auto; min-width: 0; }
+  .brand svg { flex: none; }
+  h1 { font-size: 18px; margin: 0; letter-spacing: 0.06em; font-weight: 750; white-space: nowrap; }
+  h1 small { font-weight: 500; letter-spacing: 0; color: var(--sw-text-dim); margin-left: 6px; }
+  .status {
+    display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px;
+    background: var(--sw-surface); border: 1px solid var(--sw-border); color: var(--sw-text-dim);
+    backdrop-filter: blur(var(--sw-glass-blur)); -webkit-backdrop-filter: blur(var(--sw-glass-blur));
+    font-variant-numeric: tabular-nums;
+  }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--sw-text-faint); box-shadow: 0 0 0 3px color-mix(in srgb, var(--sw-text-faint) 25%, transparent); }
+  .status[data-state="running"] .dot { background: var(--sw-success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--sw-success) 30%, transparent); }
+  .status[data-state="suspended"] .dot { background: var(--sw-warn); }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  button, .chip {
+    font: inherit; color: var(--sw-text); cursor: pointer; border-radius: var(--sw-radius-sm);
+    border: 1px solid var(--sw-border); background: var(--sw-surface-2); padding: 8px 12px; min-height: 40px;
+    transition: background var(--sw-dur) var(--sw-ease), border-color var(--sw-dur) var(--sw-ease), transform var(--sw-dur) var(--sw-ease);
+  }
+  button:hover { border-color: var(--sw-border-strong); background: var(--sw-elevated); }
+  button:active { transform: translateY(1px) scale(0.99); }
+  button.primary { background: var(--sw-accent); color: var(--sw-accent-contrast); border-color: transparent; font-weight: 650; }
+  button.primary:hover { background: color-mix(in srgb, var(--sw-accent) 85%, white); }
+  button[aria-pressed="true"] { border-color: var(--sw-accent); background: color-mix(in srgb, var(--sw-accent) 22%, var(--sw-surface-2)); }
+  .grid {
+    max-width: 1480px; margin: 0 auto; display: grid; gap: 12px;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+  }
+  .card {
+    grid-column: span 4; min-width: 0;
+    background: var(--sw-surface); border: 1px solid var(--sw-border); border-radius: var(--sw-radius-lg);
+    padding: 14px 16px 16px; box-shadow: var(--sw-shadow);
+    backdrop-filter: blur(var(--sw-glass-blur)); -webkit-backdrop-filter: blur(var(--sw-glass-blur));
+  }
+  .card.wide { grid-column: span 8; }
+  .card.full { grid-column: 1 / -1; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--sw-text-dim); margin: 0 0 12px; display: flex; align-items: center; gap: 8px; }
+  h2 .hint { text-transform: none; letter-spacing: 0; font-weight: 400; color: var(--sw-text-faint); margin-left: auto; font-size: 12px; }
+  h3 { font-size: 12px; margin: 14px 0 8px; color: var(--sw-text-faint); font-weight: 600; letter-spacing: 0.04em; }
+  h3:first-of-type { margin-top: 0; }
+  .btns { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 8px; }
+  .snd { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; padding: 9px 11px; position: relative; overflow: hidden; }
+  .snd b { font-weight: 600; font-size: 13.5px; }
+  .snd code { font: 11px var(--sw-mono); color: var(--sw-text-faint); }
+  .snd .kbd { position: absolute; right: 8px; top: 8px; font: 10px var(--sw-mono); color: var(--sw-text-faint); }
+  .snd.flash { border-color: var(--sw-accent); box-shadow: inset 0 0 0 1px var(--sw-accent); }
+  .snd.dropped { border-color: var(--sw-warn); }
+  .row { display: grid; grid-template-columns: 112px minmax(0, 1fr) 58px; align-items: center; gap: 10px; margin: 8px 0; }
+  .row label { color: var(--sw-text-dim); }
+  .row output { font: 12px var(--sw-mono); text-align: right; color: var(--sw-text); font-variant-numeric: tabular-nums; }
+  input[type="range"] { width: 100%; accent-color: var(--sw-accent); min-height: 28px; }
+  select { font: inherit; color: var(--sw-text); background: var(--sw-surface-2); border: 1px solid var(--sw-border); border-radius: var(--sw-radius-sm); padding: 7px 10px; min-height: 40px; width: 100%; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; border-radius: 999px; min-height: 36px; }
+  .chip input { position: absolute; opacity: 0; pointer-events: none; }
+  .chip:has(input:checked) { background: var(--sw-accent); color: var(--sw-accent-contrast); border-color: transparent; font-weight: 600; }
+  .chip:has(input:focus-visible) { outline: 2px solid var(--sw-focus); outline-offset: 2px; }
+  .check { display: flex; align-items: center; gap: 8px; margin: 8px 0; color: var(--sw-text-dim); }
+  .check input { width: 18px; height: 18px; accent-color: var(--sw-accent); }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font: 12px var(--sw-mono); color: var(--sw-text-dim); margin-top: 10px; }
+  .kv span:nth-child(odd) { color: var(--sw-text-faint); }
+  .kv span:nth-child(even) { color: var(--sw-text); overflow-wrap: anywhere; }
+  .layers { display: grid; grid-template-columns: 62px 1fr; gap: 4px 10px; align-items: center; font: 12px var(--sw-mono); color: var(--sw-text-faint); margin-top: 10px; }
+  .bar { height: 8px; border-radius: 4px; background: color-mix(in srgb, var(--sw-text-faint) 22%, transparent); overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--sw-accent), var(--sw-accent-2)); border-radius: inherit; transition: width 200ms linear; }
+  canvas.scope { width: 100%; height: 150px; display: block; border-radius: var(--sw-radius); background: var(--sw-bg); border: 1px solid var(--sw-border); }
+  .meter { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 10px; font: 12px var(--sw-mono); color: var(--sw-text-dim); font-variant-numeric: tabular-nums; }
+  .meter b { color: var(--sw-text); font-weight: 600; }
+  .tablewrap { overflow: auto; max-height: 480px; border-radius: var(--sw-radius); border: 1px solid var(--sw-border); margin-top: 10px; }
+  table { border-collapse: collapse; width: 100%; font: 12px var(--sw-mono); font-variant-numeric: tabular-nums; }
+  th, td { padding: 6px 10px; text-align: right; border-bottom: 1px solid var(--sw-border); white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { position: sticky; top: 0; background: var(--sw-surface-solid); color: var(--sw-text-dim); font-weight: 600; }
+  td.ok { color: var(--sw-success); }
+  td.bad { color: var(--sw-danger); white-space: normal; text-align: left; min-width: 200px; }
+  .muted { color: var(--sw-text-faint); }
+  .note { color: var(--sw-text-faint); font-size: 12.5px; margin: 6px 0 0; }
+  #sheet { width: 100%; height: auto; display: none; margin-top: 12px; border-radius: var(--sw-radius); }
+  @media (max-width: 1100px) {
+    .card { grid-column: span 6; }
+    .card.wide, .card.full { grid-column: 1 / -1; }
+  }
+  @media (max-width: 720px) {
+    body { padding-left: calc(8px + var(--sw-safe-left)); padding-right: calc(8px + var(--sw-safe-right)); }
+    .card, .card.wide { grid-column: 1 / -1; padding: 12px; }
+    .row { grid-template-columns: 92px minmax(0, 1fr) 50px; }
+    .btns { grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); }
+    h1 small { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) { .bar i { transition: none; } }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2dd4bf"/><stop offset="1" stop-color="#38bdf8"/></linearGradient></defs><rect width="32" height="32" rx="9" fill="url(#g)" opacity=".18"/><path d="M5 19c3.5 0 3.5-3 7-3s3.5 3 7 3 3.5-3 7-3M5 24c3.5 0 3.5-3 7-3s3.5 3 7 3 3.5-3 7-3M10 13l6-6 6 6" fill="none" stroke="url(#g)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <h1>STEELWAKE <small>Audio sandbox</small></h1>
+  </div>
+  <div class="status" id="status" role="status" aria-live="polite" data-state="none"><span class="dot" aria-hidden="true"></span><span id="state">Audio locked — press any button</span></div>
+  <div class="actions">
+    <button id="unlock" class="primary" type="button">Enable audio</button>
+    <button id="suspend" type="button" aria-pressed="false">Suspend</button>
+    <button id="mute" type="button" aria-pressed="false">Mute</button>
+    <button id="theme" type="button" aria-label="Theme">Theme: system</button>
+  </div>
+</header>
+
+<main class="grid">
+  <section class="card wide" aria-labelledby="h-sounds">
+    <h2 id="h-sounds">Sounds <span class="hint">click to play at the position below</span></h2>
+    <div id="groups"></div>
+  </section>
+
+  <section class="card" aria-labelledby="h-pos">
+    <h2 id="h-pos">Position &amp; listener</h2>
+    <div class="row"><label for="px">World x</label><input id="px" type="range" min="-300" max="300" step="5" value="0"><output for="px" id="px-o">0</output></div>
+    <div class="row"><label for="pgain">Gain</label><input id="pgain" type="range" min="0" max="1.5" step="0.05" value="1"><output for="pgain" id="pgain-o">1.00</output></div>
+    <div class="row"><label for="vw">View width</label><input id="vw" type="range" min="50" max="260" step="5" value="120"><output for="vw" id="vw-o">120</output></div>
+    <div class="row"><label for="depth">Medium</label><select id="depth"><option value="22">Air (y = 22)</option><option value="0" selected>Surface (y = 0)</option><option value="-10">Underwater (y = −10)</option></select><span></span></div>
+    <label class="check"><input id="rand" type="checkbox"> Random x inside the view on every play</label>
+    <h3>Stress</h3>
+    <div class="btns">
+      <button type="button" id="st-boom" class="snd"><b>30 explosions</b><code>0.6 s, mixed sizes</code></button>
+      <button type="button" id="st-broad" class="snd"><b>Broadside</b><code>heavy + medium guns</code></button>
+      <button type="button" id="st-raid" class="snd"><b>Air raid</b><code>bombs, flak, splashes</code></button>
+      <button type="button" id="st-sub" class="snd"><b>Sub hunt</b><code>sonar, torpedoes, booms</code></button>
+    </div>
+  </section>
+
+  <section class="card" aria-labelledby="h-music">
+    <h2 id="h-music">Adaptive music</h2>
+    <div class="row"><label for="mi">Intensity</label><input id="mi" type="range" min="0" max="1" step="0.01" value="0"><output for="mi" id="mi-o">0.00</output></div>
+    <div class="actions"><button id="mstart" type="button" aria-pressed="false">Start score</button><button id="mstop" type="button">Stop</button></div>
+    <div class="layers" id="layers"></div>
+    <div class="kv" id="mstats"></div>
+  </section>
+
+  <section class="card" aria-labelledby="h-amb">
+    <h2 id="h-amb">Ambience</h2>
+    <div class="chips" role="radiogroup" aria-labelledby="h-amb" id="amb"></div>
+    <h3>Aircraft overhead</h3>
+    <div class="row"><label for="eng">Engine level</label><input id="eng" type="range" min="0" max="1" step="0.01" value="0"><output for="eng" id="eng-o">0.00</output></div>
+    <p class="note">Ambience crossfades over ~3 s. Storm adds rain, whistling wind and thunder; night is calmer with a distant buoy bell.</p>
+  </section>
+
+  <section class="card" aria-labelledby="h-mix">
+    <h2 id="h-mix">Mix <span class="hint">bound to the game settings store</span></h2>
+    <div class="row"><label for="vm">Master</label><input id="vm" type="range" min="0" max="1" step="0.01"><output for="vm" id="vm-o"></output></div>
+    <div class="row"><label for="vmu">Music</label><input id="vmu" type="range" min="0" max="1" step="0.01"><output for="vmu" id="vmu-o"></output></div>
+    <div class="row"><label for="vs">Effects</label><input id="vs" type="range" min="0" max="1" step="0.01"><output for="vs" id="vs-o"></output></div>
+    <p class="note">Effects volume also scales ambience and reverb sends. Master is applied after the limiter (ceiling 0.98).</p>
+  </section>
+
+  <section class="card wide" aria-labelledby="h-meter">
+    <h2 id="h-meter">Output</h2>
+    <canvas class="scope" id="scope" width="960" height="150" role="img" aria-label="Oscilloscope and spectrum of the master output"></canvas>
+    <div class="meter" id="meter"><span>peak <b>—</b></span></div>
+  </section>
+
+  <section class="card" aria-labelledby="h-engine">
+    <h2 id="h-engine">Engine</h2>
+    <div class="kv" id="estats"></div>
+    <p class="note">The AudioContext is created on the first gesture only, suspended while the tab is hidden, and every node of a finished voice is released.</p>
+  </section>
+
+  <section class="card full" aria-labelledby="h-tests">
+    <h2 id="h-tests">Offline verification <span class="hint">renders through the real graph in an OfflineAudioContext</span></h2>
+    <div class="actions"><button id="runtests" type="button" class="primary">Run test suite</button><span class="muted" id="tprog" aria-live="polite"></span></div>
+    <div class="tablewrap" id="twrap" hidden><table id="ttable"></table></div>
+    <img id="sheet" alt="Waveforms and spectrograms of every sound">
+  </section>
+</main>
+<script type="module" src="./audio.ts"></script>
+</body>
+</html>
