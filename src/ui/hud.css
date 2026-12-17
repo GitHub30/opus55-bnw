@@ -1193,6 +1193,8 @@
   padding: 7px;
   border-radius: 14px;
   background: var(--g-bg-2);
+  /* a direct child of .swh (pointer-events: none): without this, taps fall through to the battle canvas */
+  pointer-events: auto;
   animation: swh-rise 0.18s var(--sw-ease);
 }
 .swh-drawer .swh-upgrades {
