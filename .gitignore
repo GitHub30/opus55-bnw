@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.vite*/
+node_modules/.vite*
+*.log
+.DS_Store
+/shots/
+/tmp/
+lighthouse-reports/
