@@ -13,6 +13,7 @@ import type { PerspectiveCamera, Renderer } from '../gpu';
 import { createEngine, webgpuSupported, type Engine } from '../render/engine';
 import { QUALITY_PRESETS, type Environment, type FortressVisual, type FxSystem, type ModelLibrary, type QualityLevel, type QualitySettings, type SceneryVisual, type UnitRenderer } from '../render/contracts';
 import { createEnvironment, type EnvironmentExtras } from '../render/env';
+import { seabedHeightAt } from '../render/env/seabed';
 import { createModelLibrary } from '../render/models';
 import { createUnitRenderer, type UnitRendererExt } from '../render/models/unitRenderer';
 import { createFortress, createScenery, prepareFortressAssets, type FortressVisualExt, type SceneryVisualExt } from '../render/fortress';
@@ -544,7 +545,7 @@ export class GameApp {
       playerStart: { ...base.playerStart, resources: 2600, income: base.playerStart.income * 4, fortressHp: 40000 },
       enemyStart: { ...base.enemyStart, resources: 2600, income: base.enemyStart.income * 7, fortressHp: 40000, techLevel: 3, defense: 2 },
     };
-    const sim = createSimulation(def, { seed, playerAI: 0.6, enemyAI: false });
+    const sim = createSimulation(def, { seed, playerAI: 0.6, enemyAI: false, seabed: seabedHeightAt });
     this.sim = sim;
     this.attractAI = createAI({ view: sim, command: (c) => sim.command(c) }, autopilotProfile(1, 0.6, 3, seed + 17));
     this.stage = sim.stage;
@@ -695,7 +696,7 @@ export class GameApp {
     await this.prebuild([...roster], 0.1, 0.9);
     if (this.disposed) return;
 
-    this.sim = createSimulation(def, { seed: (o?.seed ?? def.id * 7919 + Math.floor(performance.now())) >>> 0, playerAI: o?.playerAI });
+    this.sim = createSimulation(def, { seed: (o?.seed ?? def.id * 7919 + Math.floor(performance.now())) >>> 0, playerAI: o?.playerAI, seabed: seabedHeightAt });
     this.stage = def;
     this.attractAI = null;
     this.world.reset();
@@ -961,7 +962,7 @@ export class GameApp {
           if (e.team === PLAYER) this.hud.toast(t('toast.techUnlocked', { level: e.level }), 'success');
           break;
         case 'warning':
-          if (e.team === PLAYER) this.hud.toast(t(`toast.${e.key}`), e.key === 'fortressCritical' || e.key === 'overtime' ? 'danger' : 'warn');
+          if (e.team === PLAYER) this.hud.toast(t(`toast.${e.key}`), e.key === 'fortressCritical' || e.key === 'overtime' || e.key === 'enemyLastStand' ? 'danger' : 'warn');
           break;
         case 'special':
           if (e.team !== PLAYER) this.hud.toast(t('toast.enemySpecial', { name: t(`special.${e.special}.name`) }), 'warn');

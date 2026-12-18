@@ -300,6 +300,7 @@ export default {
   'howto.tip4': 'Mỗi dây chuyền sản xuất chạy song song và nhận tối đa năm lệnh.',
   'howto.tip5': 'Đòn đặc biệt quyết định thế giằng co: Pháo kích phá cụm tàu, Tập kích tên lửa xuyên thủng pháo đài, Sonar quét sạch tàu ngầm, Sửa chữa cứu một đợt tấn công đang chùn bước.',
   'howto.tip6': 'Điều kiện sao: thắng trận, giữ pháo đài trên một nửa độ bền và hoàn thành trong thời gian chuẩn.',
+  'howto.tip7': 'Khi pháo đài địch chỉ còn 25 % độ bền, địch sẽ tổng phản công lần cuối: một đội quân miễn phí xuất kích ngay và xưởng đóng tàu tăng tốc. Hãy củng cố pháo đài và phòng thủ trước khi kết liễu.',
 
   // ── cài đặt
   'settings.title': 'Cài đặt',
@@ -359,6 +360,7 @@ export default {
   'toast.overtimeSoon': 'Hiệp phụ sau 1 phút: cả hai pháo đài sẽ bắt đầu sụp đổ',
   'toast.overtime': 'Hiệp phụ! Cả hai pháo đài đang sụp đổ — bên yếu hơn sẽ thất thủ trước',
   'toast.enemyWave': 'Đợt tấn công của địch đang tới',
+  'toast.enemyLastStand': 'Địch tổng phản công lần cuối! Toàn bộ hạm đội đang lao tới',
   'toast.lowResources': 'Không đủ quân nhu',
   'toast.enemySpecial': 'Đòn đặc biệt của địch: {name}',
   'toast.built': '{name} đã hạ thủy',

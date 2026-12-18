@@ -650,7 +650,7 @@ class MenusImpl implements Menus {
       ['route', t('howto.touch.pan')],
       ['target', t('howto.touch.special')],
     ];
-    const tipIcons: IconName[] = ['surface', 'refinery', 'logistics', 'dockyard', 'barrage', 'star'];
+    const tipIcons: IconName[] = ['surface', 'refinery', 'logistics', 'dockyard', 'barrage', 'star', 'warn'];
     const keyboardCard =
       `<section class="swm-card"><h3 class="swm-card-title">${icon('keyboard')}<span>${esc(t('howto.keyboard'))}</span></h3>` +
       `<table class="swm-keys"><caption class="${VH}">${esc(t('howto.controls'))}</caption><tbody>` +
@@ -664,7 +664,7 @@ class MenusImpl implements Menus {
       `<div class="swm-howto-grid">` +
       (coarsePointer() ? touchCard + keyboardCard : keyboardCard + touchCard) +
       `<section class="swm-card swm-card--wide"><h3 class="swm-card-title">${icon('hint')}<span>${esc(t('howto.tips'))}</span></h3>` +
-      `<ol class="swm-list swm-list--tips">${[1, 2, 3, 4, 5, 6].map((i) => `<li>${icon(tipIcons[i - 1])}<span>${esc(t(`howto.tip${i}`))}</span></li>`).join('')}</ol></section>` +
+      `<ol class="swm-list swm-list--tips">${[1, 2, 3, 4, 5, 6, 7].map((i) => `<li>${icon(tipIcons[i - 1])}<span>${esc(t(`howto.tip${i}`))}</span></li>`).join('')}</ol></section>` +
       `</div>`;
     return node;
   }

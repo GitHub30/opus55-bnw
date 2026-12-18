@@ -1,12 +1,12 @@
 /** Simulation behaviour tests (run: npx tsx --test src/game/test/*.test.ts). */
 import { test, ok, eq, near, deepEq } from './harness';
-import { createSimulation, simDebug } from '../sim';
+import { createSimulation, seabedAt, simDebug } from '../sim';
 import { STAGE_DEFS } from '../data/stages';
 import { UNIT_DEFS } from '../data/units';
 import { UPGRADE_DEFS } from '../data/upgrades';
 import { BARRAGE, MISSILE_STRIKE, specialMaxX } from '../data/specials';
-import { OVERTIME } from '../data/constants';
-import { DEATH_TIME, SIM_DT, WORLD } from '../world';
+import { LAST_STAND, OVERTIME } from '../data/constants';
+import { SIM_DT, WORLD, WRECK } from '../world';
 import { QUEUE_MAX, type Command, type SimEvent, type Simulation } from '../types';
 import { competentBot, idleBot, type Bot } from './bots';
 
@@ -139,7 +139,7 @@ test('economy & production: income accrues, units spawn with events', () => {
   ok(u.y >= WORLD.air.minY - 1e-6 && u.y <= WORLD.air.maxY + 1e-6, 'aircraft altitude band');
 });
 
-test('combat: kills are announced and wrecks are removed after DEATH_TIME', () => {
+test('combat: kills are announced, wrecks sink to the seabed and are removed after resting there', () => {
   const sim = createSimulation(stage1, { seed: 13, enemyAI: false });
   const dbg = dbgOf(sim);
   // an enemy patrol boat parked inside the player's coastal-gun envelope
@@ -147,8 +147,19 @@ test('combat: kills are announced and wrecks are removed after DEATH_TIME', () =
   const ev: SimEvent[] = [];
   let destroyedAt = -1;
   let removedAt = -1;
-  for (let i = 0; i < 60 * 90 && removedAt < 0; i++) {
+  let restedAt = -1;
+  let restY = 0;
+  let minY = 0;
+  for (let i = 0; i < 60 * 150 && removedAt < 0; i++) {
     sim.step(SIM_DT);
+    const w = sim.getUnit(victim.id);
+    if (w && !w.alive) {
+      minY = Math.min(minY, w.y);
+      if (w.restT >= 0 && restedAt < 0) {
+        restedAt = sim.time - w.restT;
+        restY = w.y;
+      }
+    }
     for (const e of sim.drainEvents()) {
       ev.push(e);
       if (e.t === 'destroyed' && e.unitId === victim.id) destroyedAt = sim.time;
@@ -158,7 +169,9 @@ test('combat: kills are announced and wrecks are removed after DEATH_TIME', () =
   ok(destroyedAt > 0, 'victim destroyed by the fortress');
   ok(ev.some((e) => e.t === 'fire' && e.unitId === -1 && e.slot !== undefined), 'turret fire events carry slot');
   ok(ev.some((e) => e.t === 'damage' && e.unitId === victim.id), 'damage events');
-  near(removedAt - destroyedAt, DEATH_TIME.surface, 0.1, 'removed after DEATH_TIME');
+  ok(restedAt > destroyedAt + 2, 'the wreck takes a while to go down');
+  ok(restY < seabedAt(-230) + 5 && minY > seabedAt(-230) - 4, `wreck rests on the seabed (y ${restY.toFixed(2)}, floor ${seabedAt(-230).toFixed(2)})`);
+  near(removedAt - restedAt, WRECK.rest, 0.1, 'removed WRECK.rest seconds after reaching the seabed');
   eq(sim.getUnit(victim.id), undefined, 'getUnit forgets removed units');
   ok(!sim.units.some((u) => u.id === victim.id), 'units list compacted');
 });
@@ -260,4 +273,30 @@ test('Ember AI fields a fleet from the start instead of hoarding (late stages, i
     ok(built + queued >= 2, `stage ${id}: Ember keeps producing (${built} built, ${queued} in production)`);
     ok(sim.units.some((u) => u.alive && u.team === 1), `stage ${id}: Ember ships at sea after 60 s`);
   }
+});
+
+test('Ember last stand: at LAST_STAND.at of its fortress HP the Armada launches a free assault group once', () => {
+  const sim = createSimulation(STAGE_DEFS[11], { seed: 21, enemyAI: false });
+  const dbg = dbgOf(sim);
+  const max = sim.teams[1].fortressMaxHp;
+  dbg.debugSetResources(0, 1500);
+  dbg.debugSetFortressHp(1, max * (LAST_STAND.at + 0.02));
+  sim.teams[0].specials.missileStrike.cooldown = 0;
+  const ev: SimEvent[] = [];
+  ok(sim.command({ type: 'special', team: 0, special: 'missileStrike', x: WORLD.fortressBackX }).ok, 'strike fired');
+  run(sim, 30, undefined, ev);
+  ok(sim.result === 'playing' && sim.teams[1].fortressHp < max * LAST_STAND.at, 'fortress pushed below the threshold');
+  eq(ev.filter((e) => e.t === 'warning' && e.key === 'enemyLastStand' && e.team === 0).length, 1, 'one last-stand warning for the player');
+  const spawned = ev.filter((e) => e.t === 'spawn' && e.team === 1);
+  ok(spawned.length >= 6, `assault group sails (${spawned.length} Ember units)`);
+  const heaviest = Math.max(...spawned.map((e) => (e.t === 'spawn' ? UNIT_DEFS[e.type].cost : 0)));
+  ok(heaviest >= 1000, `led by a capital ship (cost ${heaviest})`);
+  ok(sim.teams[1].stats.built === 0, 'the group is free (no production)');
+  // a second hit below the threshold does not launch another one
+  dbg.debugSetFortressHp(1, max * 0.1);
+  sim.teams[0].specials.missileStrike.cooldown = 0;
+  dbg.debugSetResources(0, 1500);
+  sim.command({ type: 'special', team: 0, special: 'missileStrike', x: WORLD.fortressBackX });
+  run(sim, 15, undefined, ev);
+  eq(ev.filter((e) => e.t === 'warning' && e.key === 'enemyLastStand').length, 1, 'only once per battle');
 });

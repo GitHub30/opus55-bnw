@@ -20,8 +20,8 @@ destroy the enemy fortress. Genre: lane-push real-time strategy / tower-siege.
   texts (landing page, llms.txt / llms-full.txt) must not call the game free of real-world flags.
 * No external assets of any kind (no downloaded models, textures, fonts, sounds, CDNs). Everything is
   generated procedurally in code (geometry, textures via canvas/DataTexture/shaders, audio via Web Audio).
-  Exception (the user's decision): the victory / defeat result tracks `public/audio/win.m4a` and
-  `lose.m4a`, supplied by the user. They are streamed from the network and never precached or cached by
+  Exception (the user's decision): the victory / defeat result tracks `public/audio/win.m4a`,
+  `win2.m4a` (a victory plays one of the two, 50 % each) and `lose.m4a`, supplied by the user. They are streamed from the network and never precached or cached by
   the service worker (`<base>audio/` is network-only there).
 
 ## Art direction — "ultra-photoreal cutaway ocean"
@@ -45,6 +45,9 @@ destroy the enemy fortress. Genre: lane-push real-time strategy / tower-siege.
   toward both coasts.
 * Air units fly at y 9–40, subs cruise at y -6 … -20, surface ships ride the waves at y ≈ 0.
 * Scale: 1 unit ≈ 10 m for ships; aircraft drawn ~1.8× real scale for readability.
+* Wrecks (`WRECK` in world.ts): a destroyed ship, sub or aircraft (after falling into the sea) sinks all the
+  way to the seabed (the rendered terrain, passed to the sim as `seabed`), lies there 4 s, settles into the
+  sand and is removed. The camera eases down to follow a wreck when little else needs the frame.
 
 ## Units (13 model ids; 12 buildable + carrier drone)
 | id | domain | tier | role | approx. length (units) |
@@ -72,6 +75,9 @@ Designs are generic modern naval architecture (no copy of a specific real class)
   repair), `defense` (activates fortress turret slots 1–5), `tech` (unlock tier 2, then tier 3).
 * Specials: `barrage` (artillery salvo on a target area), `missileStrike` (cruise-missile salvo on a target),
   `sonar` (sonar pulse damaging/slowing subs in an area), `repair` (heal all friendly units + some fortress HP).
+* Ember last stand (`LAST_STAND` in data/constants.ts): when the Ember fortress drops to 25 % HP, once per
+  battle, a free assault group led by its heaviest available hull sails at once (size and value scale with
+  stage difficulty) and its yards / income surge for 40 s. The player gets a danger toast and an alarm.
 * Hotkeys (see `HOTKEYS` in ids.ts): units 1–8 and Q W E R, upgrades A S D F G H, specials Z X C V,
   Space/P pause, T speed, ← → pan, Home/End jump, +/− zoom, Esc menu.
 

@@ -10,13 +10,14 @@
  * (a) plays every stage with a scripted competent player and an idle player over several seeds and
  *     prints win rate / duration / final fortress HP / unit counts;
  * (b) asserts invariants every few ticks (no NaN, hp bounds, projectiles cleaned up, units inside the lane,
- *     event consistency, removal after DEATH_TIME, games end before 20 min);
+ *     event consistency, wrecks sink to the seabed and are removed after resting there, games end before 20 min);
  * (c) measures step() cost with 250 units + 400 projectiles.
  * Exit code 1 when an invariant is violated or a balance target is missed.
  */
 import { createSimulation, simDebug, STAGE_DEFS, makeSkirmish } from '../src/game/index';
 import { competentBot, idleBot, type Bot } from '../src/game/test/bots';
-import { DEATH_TIME, SIM_DT, WORLD } from '../src/game/world';
+import { SIM_DT, WORLD, WRECK } from '../src/game/world';
+import { seabedAt } from '../src/game/sim';
 import { BUILD_ORDER, UNIT_DEFS } from '../src/game/data/units';
 import type { SimEvent, Simulation, StageDef } from '../src/game/types';
 import type { UnitTypeId } from '../src/game/ids';
@@ -59,6 +60,8 @@ class Checker {
   private spawned = new Map<number, { type: UnitTypeId; t: number }>();
   private destroyedAt = new Map<number, number>();
   private removed = new Set<number>();
+  /** Sim time each wreck reached the seabed (first sampled tick with restT >= 0, back-dated by restT). */
+  private restedAt = new Map<number, number>();
   private fired = new Set<number>();
   private impacted = new Set<number>();
   errors: string[] = [];
@@ -85,9 +88,11 @@ class Checker {
           const d = this.destroyedAt.get(e.unitId);
           if (d === undefined) this.err(`removed without destroy ${e.unitId}`);
           else {
-            const dom = UNIT_DEFS[this.spawned.get(e.unitId)!.type].domain;
             const lived = sim.time - d;
-            if (lived < DEATH_TIME[dom] - 0.1 || lived > DEATH_TIME[dom] + 0.6) this.err(`removed ${e.unitId} after ${lived.toFixed(2)}s (DEATH_TIME ${DEATH_TIME[dom]})`);
+            if (lived < WRECK.rest + 1 || lived > WRECK.maxTime + 0.1) this.err(`removed ${e.unitId} after ${lived.toFixed(2)}s`);
+            const rested = this.restedAt.get(e.unitId);
+            if (rested === undefined) this.err(`wreck ${e.unitId} removed before it reached the seabed`);
+            else if (Math.abs(sim.time - rested - WRECK.rest) > 0.2) this.err(`wreck ${e.unitId} rested ${(sim.time - rested).toFixed(2)}s (WRECK.rest ${WRECK.rest})`);
           }
           if (this.removed.has(e.unitId)) this.err(`removed twice ${e.unitId}`);
           this.removed.add(e.unitId);
@@ -131,6 +136,13 @@ class Checker {
       if (u.hp < 0 || u.hp > u.maxHp + 1e-6) this.err(`hp out of bounds ${u.id} ${u.hp}/${u.maxHp}`);
       if (u.alive !== u.hp > 0) this.err(`alive/hp mismatch ${u.id}`);
       if (this.removed.has(u.id)) this.err(`removed unit still listed ${u.id}`);
+      if (!u.alive) {
+        if (u.restT >= 0) {
+          if (!this.restedAt.has(u.id)) this.restedAt.set(u.id, sim.time - u.restT);
+          const floor = seabedAt(u.x);
+          if (u.y > floor + 6 || u.y < floor - 8) this.err(`wreck ${u.id} ${u.type} rests at y ${u.y.toFixed(2)}, seabed ${floor.toFixed(2)}`);
+        } else if (u.y < seabedAt(u.x) - 1) this.err(`wreck ${u.id} sank through the seabed (y ${u.y.toFixed(2)})`);
+      }
       if (u.alive) {
         const xLim = u.domain === 'air' ? 337 : WORLD.laneMaxX + 0.01;
         if (Math.abs(u.x) > xLim) this.err(`unit outside lane x ${u.id} ${u.type} ${u.x.toFixed(2)}`);
@@ -221,7 +233,7 @@ function play(stage: StageDef, seed: number, bot: Bot, checkEvery = 1): GameResu
   const stars = sim.stars;
   const score = sim.score;
   // let dying units finish and verify removal timing
-  for (let i = 0; i < 12 / FRAME; i++) {
+  for (let i = 0; i < (WRECK.maxTime + 2) / FRAME; i++) {
     sim.step(FRAME);
     check.events(sim, sim.drainEvents());
     if (i % 10 === 0) check.state(sim);
@@ -326,7 +338,8 @@ if (!args['perf-only']) {
       }
       if (botName === 'competent' && id >= 1 && id <= 4) {
         if (wins < games.length) fail(`stage ${id}: competent bot must win reliably (won ${wins}/${games.length})`);
-        for (const tt of winTimes) if (tt < 180 || tt > 420) fail(`stage ${id}: win time ${fmtTime(tt)} outside 3-7 min`);
+        // 3-10 min: the Ember last stand (LAST_STAND) can throw back the scripted player's final push once
+        for (const tt of winTimes) if (tt < 180 || tt > 600) fail(`stage ${id}: win time ${fmtTime(tt)} outside 3-10 min`);
       }
     }
   }

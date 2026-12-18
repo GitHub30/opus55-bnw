@@ -62,6 +62,8 @@ fn unitWeather(s: ptr<function, Surface>, wp: vec3f, lp: vec3f, fx: vec4f) {
     (*s).albedo *= 1.0 - 0.38 * wet * porous;
     (*s).roughness = mix((*s).roughness, min((*s).roughness, 0.2), wet * 0.85);
   }
+  // a wreck (scorch = 0.95 exactly at 0 hp, see unitRenderer) has lost power: navigation lights and lamps out
+  if (scorch > 0.949) { (*s).emissive = vec3f(0.0); }
   // ── scorch: soot patches grow with damage (≈ half the surface at 25 % hp, most of it when nearly dead)
   if (scorch > 0.002) {
     let n = unitFbm(lp * 1.7 + vec3f(seed, seed * 0.37, seed * 0.61));
@@ -75,8 +77,9 @@ fn unitWeather(s: ptr<function, Surface>, wp: vec3f, lp: vec3f, fx: vec4f) {
     (*s).roughness = mix((*s).roughness, 0.9, k);
     (*s).metalness *= 1.0 - k;
     (*s).clearcoat *= 1.0 - k;
-    // smouldering cracks deep inside the char of badly damaged units (thin ridged veins, slow flicker)
-    let deep = smoothstep(edge + 0.16, edge + 0.3, n) * smoothstep(0.6, 0.9, scorch);
+    // smouldering cracks deep inside the char of badly damaged units (thin ridged veins, slow flicker);
+    // quenched where the hull is under water (a sinking wreck goes dark as it floods)
+    let deep = smoothstep(edge + 0.16, edge + 0.3, n) * smoothstep(0.6, 0.9, scorch) * smoothstep(-1.2, 0.3, wp.y);
     if (deep > 0.001) {
       let vein = 1.0 - abs(unitNoise3(lp * 5.0 + vec3f(seed * 1.3, 0.0, seed)) * 2.0 - 1.0);
       let fl = 0.55 + 0.45 * unitNoise3(lp * 1.3 + vec3f(seed, frame.cameraPos.w * 0.7, 0.0));

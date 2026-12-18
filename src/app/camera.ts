@@ -26,13 +26,19 @@ export interface FramedUnit {
   readonly x: number;
   readonly y: number;
   readonly domain: 'surface' | 'sub' | 'air';
+  /** Seconds since death (wrecks are framed only for a while: they sink and then lie on the seabed). */
+  readonly dying?: number;
 }
 
 /** Vertical band framed at zoom 1 (world y at z = 0): deep subs … bombers, with a little air. */
 const FIT_MIN_Y = -17;
 const FIT_MAX_Y = 34;
 /** Hard limits of the vertical pan (seabed … top of the air band). */
-const LIMIT_MIN_Y = WORLD.seabedY + 6;
+const LIMIT_MIN_Y = WORLD.seabedY - 3;
+/** The automatic framing may drop this much below the zoom-1 band to follow a wreck down to the seabed. */
+const WRECK_DIP = 13;
+/** Framing weight of a sinking wreck (live units weigh 1–1.5: a wreck is followed only when little else is in view). */
+const WRECK_WEIGHT = 0.4;
 const LIMIT_MAX_Y = WORLD.frameMaxY + 4;
 /** At zoom 1 a world unit is never drawn smaller than this (CSS px) — readability on phones. */
 const MIN_PX_PER_UNIT = 7;
@@ -68,6 +74,8 @@ export class CameraRig {
   private tcy = (FIT_MIN_Y + FIT_MAX_Y) / 2;
   /** Centre requested by the automatic content framing (null = band centre). */
   private autoCy: number | null = null;
+  /** The automatic framing follows a wreck below the zoom-1 band (see WRECK_DIP). */
+  private autoDeep = false;
   private manualHold = 0;
   /** Elevation angle of the camera above the target (radians). */
   elevation = MathUtils.degToRad(3.2);
@@ -205,6 +213,7 @@ export class CameraRig {
    * times per second, the camera eases toward the result.
    */
   frameContent(units: Iterable<FramedUnit>): void {
+    this.autoDeep = false;
     const vh = this.heightAt(this.tzoom);
     const half = (this.viewWidth / Math.max(1e-3, this.zoom)) * this.tzoom * 0.5;
     const x0 = this.tx - half;
@@ -214,8 +223,19 @@ export class CameraRig {
     _lo.push(-3.5);
     _hi.push(7);
     _wt.push(2);
+    let deep = false;
     for (const u of units) {
-      if (!u.alive || u.x < x0 || u.x > x1) continue;
+      if (u.x < x0 || u.x > x1) continue;
+      if (!u.alive) {
+        // a wreck going down (or lying on the bottom): worth following when nothing else needs the frame
+        if (u.y < -6 && (u.dying ?? 0) > 1) {
+          _lo.push(u.y - 3);
+          _hi.push(u.y + 4);
+          _wt.push(WRECK_WEIGHT);
+          deep = true;
+        }
+        continue;
+      }
       if (u.domain === 'surface') {
         _lo.push(-3.5);
         _hi.push(8);
@@ -243,6 +263,7 @@ export class CameraRig {
       const mid = (FIT_MIN_Y + FIT_MAX_Y) / 2;
       const free = (room - (hi - lo)) / 2;
       this.autoCy = MathUtils.clamp(mid, c - free, c + free);
+      this.autoDeep = deep && lo < FIT_MIN_Y;
       return;
     }
     // not everything fits: slide a window of `room` and keep the heaviest set (ties → nearest the surface)
@@ -262,6 +283,7 @@ export class CameraRig {
       }
     }
     this.autoCy = bestC;
+    this.autoDeep = deep && bestC - room / 2 < FIT_MIN_Y;
   }
 
   update(dt: number): void {
@@ -293,7 +315,7 @@ export class CameraRig {
     if (this.manualHold <= 0 && this.autoCy !== null) {
       // the automatic framing may leave the zoom-1 band only by a little
       const slack = Math.max(0, (FIT_MAX_Y - FIT_MIN_Y - vh) / 2) + 3;
-      this.tcy = MathUtils.clamp(this.autoCy, fitMid - slack, fitMid + slack);
+      this.tcy = MathUtils.clamp(this.autoCy, fitMid - slack - (this.autoDeep ? WRECK_DIP : 0), fitMid + slack);
     }
     const limSlack = (LIMIT_MAX_Y - LIMIT_MIN_Y - vh) / 2;
     const limMid = (LIMIT_MIN_Y + LIMIT_MAX_Y) / 2;

@@ -1,6 +1,6 @@
 /**
  * STEELWAKE audio engine — procedural Web Audio, original sounds and music, plus the two recorded result
- * tracks (public/audio/win.m4a, lose.m4a — see resulttrack.ts).
+ * tracks (public/audio/win.m4a or win2.m4a, lose.m4a — see resulttrack.ts).
  *
  *   import { createAudio } from '../audio';
  *   const audio = createAudio(settings);   // creates NO AudioContext yet
@@ -11,7 +11,7 @@
  * warnings). It is suspended while the tab is hidden or while suspend(true) is in force, and resumed after.
  * All state set before unlock (listener, ambience, music, engine level, volumes) is applied on unlock.
  *
- * Result tracks: play('victory') / play('defeat') (or playResultTrack) play win.m4a / lose.m4a once, fading
+ * Result tracks: play('victory') / play('defeat') (or playResultTrack) play win.m4a or win2.m4a (random) / lose.m4a once, fading
  * in, while the procedural score is held silent; the procedural stinger is only the fallback when the file
  * cannot play. They are driven by the calls the game already makes:
  *   - buffering starts PREPARE_DELAY_MS after a battle starts (setMusic rising to battle level ≥ BATTLE_MUSIC),
@@ -276,7 +276,9 @@ class WebAudioEngine implements AudioEngineExt {
 
   prepareResultTracks(): void {
     this.cancelPrepare();
-    if (!this.disposed) this.tracks.prepare();
+    if (this.disposed) return;
+    this.tracks.shuffle();
+    this.tracks.prepare();
   }
 
   playStinger(kind: ResultKind): void {

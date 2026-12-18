@@ -68,5 +68,16 @@ export type FortressTurretSlot = (typeof FORTRESS_TURRET_SLOTS)[number];
 
 /** Simulation tick (fixed step). */
 export const SIM_DT = 1 / 60;
-/** Seconds a dead unit stays in the list (dying animation: sinking / crashing) before removal. */
-export const DEATH_TIME = { surface: 9, sub: 7, air: 5 } as const;
+/**
+ * Wrecks: a dead ship, submarine or aircraft sinks (aircraft first fall into the sea) all the way down to the
+ * seabed, lies there `rest` seconds (settling into the sand over the last `settle` of them) and is then
+ * removed. `maxTime` bounds the whole dying phase (a wreck that never reaches the floor is removed anyway).
+ * `sink`: top descent speed per domain (world units / s), reached after `ramp` seconds under water.
+ */
+export const WRECK = {
+  rest: 4,
+  settle: 1.2,
+  maxTime: 40,
+  sink: { surface: 4.2, sub: 3.2, air: 3.6 },
+  ramp: { surface: 5, sub: 3, air: 2 },
+} as const;

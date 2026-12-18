@@ -79,8 +79,10 @@ export interface UnitState {
   hp: number;
   maxHp: number;
   alive: boolean;
-  /** 0 while alive; seconds since death while the dying animation plays. Removed after DEATH_TIME. */
+  /** 0 while alive; seconds since death while the wreck sinks (see WRECK). */
   dying: number;
+  /** Seconds the wreck has lain on the seabed; -1 while alive or still sinking. Removed after WRECK.rest. */
+  restT: number;
   /**
    * Per weapon mount: aim angle in the X–Y plane relative to `facing`, radians.
    * 0 = level, pointing forward (along facing); +π/2 = straight up; ±π = pointing backward.
@@ -237,7 +239,7 @@ export type SimEvent =
    * Warnings for `team` (the HUD toasts the player's). 'overtimeSoon': overtime starts in OVERTIME.warn s;
    * 'overtime': both fortresses now crumble every second (SIM_CONSTANTS.OVERTIME) — the lower HP share falls first.
    */
-  | { t: 'warning'; key: 'enemyCapital' | 'fortressCritical' | 'enemyWave' | 'lowResources' | 'overtimeSoon' | 'overtime'; team: Team }
+  | { t: 'warning'; key: 'enemyCapital' | 'fortressCritical' | 'enemyWave' | 'enemyLastStand' | 'lowResources' | 'overtimeSoon' | 'overtime'; team: Team }
   | { t: 'result'; result: 'victory' | 'defeat' };
 
 export interface SimulationView {

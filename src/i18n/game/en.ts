@@ -300,6 +300,7 @@ export default {
   'howto.tip4': 'Each production line builds in parallel and holds up to five orders.',
   'howto.tip5': 'Specials decide close fights: Barrage breaks clusters, Missile Strike cracks the fortress, Sonar clears submarines, Repair saves a faltering push.',
   'howto.tip6': 'Stars: win, keep your fortress above half health, and finish within the par time.',
+  'howto.tip7': 'When the Ember fortress drops to its last 25 %, the Armada makes a last stand: a free assault group sails at once and its yards speed up. Shore up your turrets and defense before you go for the kill.',
 
   // ── settings
   'settings.title': 'Settings',
@@ -359,6 +360,7 @@ export default {
   'toast.overtimeSoon': 'Overtime in 1 minute: both fortresses will start to crumble',
   'toast.overtime': 'Overtime! Both fortresses crumble — the weaker one falls first',
   'toast.enemyWave': 'Enemy wave inbound',
+  'toast.enemyLastStand': 'Ember last stand! Their whole fleet is coming at you',
   'toast.lowResources': 'Not enough supply',
   'toast.enemySpecial': 'Enemy special: {name}',
   'toast.built': '{name} launched',

@@ -32,7 +32,7 @@ import {
   type UnitDef,
   type UnitState,
 } from './types';
-import { DEATH_TIME, FORTRESS_TURRET_SLOTS, SIM_DT, SPAWN, WORLD } from './world';
+import { FORTRESS_TURRET_SLOTS, SIM_DT, SPAWN, WORLD, WRECK } from './world';
 import { Rng, hash01, hash32 } from './rng';
 import { MOUNT_OFFSETS, UNIT_DEFS, type SimUnitDef, type SimWeaponDef } from './data/units';
 import { TURRET_DEFS } from './data/turrets';
@@ -42,6 +42,7 @@ import {
   AIR_BACK_LIMIT,
   ARMOR_EFFECT,
   ENEMY_ESCALATION,
+  LAST_STAND,
   OVERTIME,
   FORTRESS_AIM_DEPTH,
   FORTRESS_BOTTOM_Y,
@@ -257,6 +258,7 @@ class Unit implements UnitState {
   maxHp: number;
   alive = true;
   dying = 0;
+  restT = -1;
   aim: number[];
   fired: number[];
   targetId = -1;
@@ -284,6 +286,8 @@ class Unit implements UnitState {
   hold = false;
   blockedT = 0;
   slowT = 0;
+  /** Dying aircraft: `dying` when it hit the water (start of the underwater descent). */
+  waterT = 0;
   removed = false;
   sinkSign: 1 | -1;
   // air
@@ -445,6 +449,10 @@ class TeamRt implements TeamState {
   readonly freeT = [0, 0, 0];
   readonly freeHold = [0, 0, 0];
   critWarned = false;
+  /** Ember last stand triggered (see LAST_STAND). */
+  lastStand = false;
+  /** Sim time the last-stand production / income surge ends. */
+  rageUntil = 0;
   lowResT = -99;
   killScore = 0;
   killValue = 0;
@@ -509,6 +517,11 @@ export interface SimulationOptions {
    * Default false (team 0 is the human player).
    */
   playerAI?: boolean | number;
+  /**
+   * Seabed height at (x, z) where wrecks come to rest (the renderer passes its terrain so wrecks lie on the
+   * visible floor). Default: the lane profile {@link seabedAt}. Only wrecks use it: it never changes combat.
+   */
+  seabed?: (x: number, z: number) => number;
 }
 
 // ───────────────────────────────────────────────────────────────────────────── simulation
@@ -537,9 +550,20 @@ class Sim implements Simulation {
   private unitsDirty = false;
   /** Sim time at which the Ember income escalation begins (see ENEMY_ESCALATION). */
   private readonly escalateAt: number;
+  private readonly floorAt: (x: number, z: number) => number;
+  /** Stage difficulty 0..1 (last-stand strength). */
+  private readonly difficulty: number;
 
   constructor(stage: StageDef, opts: SimulationOptions = {}) {
     this.stage = stage;
+    this.difficulty = clamp(finiteOr(stage.difficulty, 0.5), 0, 1);
+    const sb = opts.seabed;
+    this.floorAt = sb
+      ? (x, z) => {
+          const h = sb(x, z);
+          return Number.isFinite(h) ? Math.min(-2, h) : seabedAt(x);
+        }
+      : (x) => seabedAt(x);
     this.escalateAt = Math.max(ENEMY_ESCALATION.start, finiteOr(stage.parTime, 0) + ENEMY_ESCALATION.afterPar);
     const seed = (finiteOr(opts.seed ?? 1, 1) >>> 0) || 1;
     this.rng = new Rng(seed);
@@ -853,13 +877,14 @@ class Sim implements Simulation {
     let mul = incomeMultiplier(tm.upgrades.refinery);
     // anti-stall: the Ember income grows linearly (on its base income) once the battle drags on
     if (tm.team === 1 && this.t > this.escalateAt) mul += ((this.t - this.escalateAt) / 60) * ENEMY_ESCALATION.perMinute;
+    if (tm.lastStand && this.t < tm.rageUntil) mul *= 1 + LAST_STAND.incomePerDifficulty * this.difficulty;
     const inc = tm.baseIncome * mul;
     tm.income = inc;
     if (tm.resources < tm.maxResources) tm.resources = Math.min(tm.maxResources, tm.resources + inc * dt);
   }
 
   private production(tm: TeamRt, dt: number): void {
-    const speed = buildSpeed(tm.upgrades.dockyard);
+    const speed = buildSpeed(tm.upgrades.dockyard) * (tm.lastStand && this.t < tm.rageUntil ? 1 + LAST_STAND.buildPerDifficulty * this.difficulty : 1);
     for (let di = 0; di < 3; di++) {
       const line = tm.lineArr[di];
       if (line.queue.length === 0) {
@@ -2542,6 +2567,7 @@ class Sim implements Simulation {
     u.alive = false;
     u.hp = 0;
     u.dying = 0;
+    u.restT = -1;
     u.targetId = -1;
     u.engaged = false;
     u.run = null;
@@ -2586,6 +2612,48 @@ class Sim implements Simulation {
       this.emit({ t: 'warning', key: 'fortressCritical', team });
     }
     if (tm.fortressHp <= 1e-6) this.destroyFortress(team);
+    else this.checkLastStand(tm);
+  }
+
+  /**
+   * Ember last stand (LAST_STAND): when its fortress is nearly down the Armada launches everything at once.
+   * The assault group is free and deterministic: the heaviest hull its roster and tech allow leads, then the
+   * remaining value is filled round-robin over the domains with the strongest units that still fit.
+   */
+  private checkLastStand(tm: TeamRt): void {
+    if (tm.team !== 1 || tm.lastStand || this.res !== 'playing' || tm.fortressHp <= 0) return;
+    if (tm.fortressHp > tm.fortressMaxHp * LAST_STAND.at) return;
+    tm.lastStand = true;
+    tm.rageUntil = this.t + LAST_STAND.rageTime;
+    const roster = (this.stage.enemyRoster ?? [])
+      .map((id) => UNIT_DEFS[id])
+      .filter((d) => d && d.buildable && d.cost > 0 && d.tier <= tm.techLevel)
+      .sort((a, b) => b.cost - a.cost || (a.id < b.id ? -1 : 1));
+    if (roster.length === 0) return;
+    const diff = this.difficulty;
+    let budget = LAST_STAND.base + LAST_STAND.perDifficulty * diff;
+    let slots = Math.round(LAST_STAND.minUnits + (LAST_STAND.maxUnits - LAST_STAND.minUnits) * diff);
+    const group: UnitTypeId[] = [];
+    const lead = roster.find((d) => d.cost <= budget * 0.45) ?? roster[roster.length - 1];
+    group.push(lead.id);
+    budget -= lead.cost;
+    slots--;
+    const byDomain = DOMAINS.map((dom) => roster.filter((d) => d.domain === dom)).filter((l) => l.length > 0);
+    // escorts: round-robin over the domains, each the strongest unit within an even share of what is left
+    for (let i = 0; slots > 0 && i < 64; i++) {
+      const list = byDomain[i % byDomain.length];
+      const share = budget / slots;
+      const d = list.find((x) => x.cost <= share * 1.25) ?? (list[list.length - 1].cost <= budget ? list[list.length - 1] : null);
+      if (!d) {
+        if (i >= byDomain.length * 2 && !byDomain.some((l) => l[l.length - 1].cost <= budget)) break;
+        continue;
+      }
+      group.push(d.id);
+      budget -= d.cost;
+      slots--;
+    }
+    for (const id of group) tm.freeQueue[DOMAIN_INDEX[UNIT_DEFS[id].domain]].push(id);
+    this.emit({ t: 'warning', key: 'enemyLastStand', team: 0 });
   }
 
   private destroyFortress(team: Team): void {
@@ -2613,6 +2681,7 @@ class Sim implements Simulation {
         this.emit({ t: 'warning', key: 'fortressCritical', team: tm.team });
       }
       if (tm.fortressHp <= 1e-6) this.destroyFortress(tm.team);
+      else this.checkLastStand(tm);
     }
   }
 
@@ -2622,49 +2691,61 @@ class Sim implements Simulation {
     u.dying += dt;
     u.hurtT += dt;
     for (let m = 0; m < u.fired.length; m++) u.fired[m] += dt;
-    const lim = DEATH_TIME[u.domain];
-    if (u.domain === 'surface') {
-      u.spd *= Math.max(0, 1 - 0.7 * dt);
-      u.vx = u.spd * u.dir;
+    const dom = u.domain;
+    // where the wreck comes to rest: keel / belly on the seabed
+    const rest = this.floorAt(u.x, u.z) + (dom === 'surface' ? -u.hullBot * 0.8 : dom === 'sub' ? u.subHalfH * 0.75 : 0.6);
+    if (u.restT >= 0) {
+      // on the bottom: lie still, then settle into the sand before the wreck is removed
+      u.restT += dt;
+      u.vx = 0;
+      u.vy = 0;
+      const sink = Math.max(0, u.restT - (WRECK.rest - WRECK.settle)) / WRECK.settle;
+      u.y = rest - sink * sink * (dom === 'surface' ? u.hullTop * 0.5 : dom === 'sub' ? u.subHalfH : 1.5);
+      u.pitch *= Math.max(0, 1 - 0.8 * dt);
+      if (dom === 'air') u.bank *= Math.max(0, 1 - 0.8 * dt);
+    } else if (dom === 'air' && u.y > 0) {
+      // falling out of the sky
+      u.vy -= 18 * dt;
+      u.vx *= Math.max(0, 1 - 0.3 * dt);
       u.x += u.vx * dt;
-      const k = Math.min(1, u.dying / lim);
-      const ny = -(u.len * 0.35 + 4) * Math.pow(k, 1.6);
-      u.vy = (ny - u.y) / dt;
-      u.y = ny;
-      u.pitch = u.sinkSign * Math.min(0.32, 0.045 * u.dying);
-    } else if (u.domain === 'sub') {
-      u.spd *= Math.max(0, 1 - 0.8 * dt);
-      u.vx = u.spd * u.dir;
-      u.x += u.vx * dt;
-      const floor = seabedAt(u.x) + 1.5;
-      u.vy = u.y > floor ? -1.6 : 0;
-      u.y = Math.max(floor, u.y + u.vy * dt);
-      u.pitch = -Math.min(0.45, 0.07 * u.dying);
-    } else {
-      if (u.y > 0) {
-        u.vy -= 18 * dt;
-        u.vx *= Math.max(0, 1 - 0.3 * dt);
-        u.x += u.vx * dt;
-        u.y += u.vy * dt;
-        if (u.y <= 0) {
-          u.y = 0;
-          u.vy = -1.2;
-          u.vx *= 0.3;
-        }
-        u.pitch = Math.max(-1.3, Math.atan2(u.vy, Math.abs(u.vx) + 1));
-      } else {
-        u.vx *= Math.max(0, 1 - 1.5 * dt);
-        u.x += u.vx * dt;
+      u.y += u.vy * dt;
+      if (u.y <= 0) {
+        u.y = 0;
         u.vy = -1.2;
-        u.y = Math.max(-6, u.y + u.vy * dt);
+        u.vx *= 0.3;
+        u.waterT = u.dying;
       }
+      u.pitch = Math.max(-1.3, Math.atan2(u.vy, Math.abs(u.vx) + 1));
       u.bank += dt * 1.2 * u.sinkSign;
+    } else {
+      // going down: the descent speeds up as the hull floods, the drift dies away
+      const under = dom === 'air' ? u.dying - u.waterT : u.dying;
+      const k = clamp(under / WRECK.ramp[dom], 0, 1);
+      const speed = (dom === 'surface' ? 0.25 : 0.8) + (WRECK.sink[dom] - (dom === 'surface' ? 0.25 : 0.8)) * k * k;
+      u.spd *= Math.max(0, 1 - (dom === 'air' ? 1.5 : 0.7) * dt);
+      if (dom === 'air') u.vx *= Math.max(0, 1 - 1.5 * dt);
+      else u.vx = u.spd * u.dir;
+      u.x += u.vx * dt;
+      u.vy = -speed;
+      u.y += u.vy * dt;
+      if (dom === 'surface') u.pitch = u.sinkSign * Math.min(0.32, 0.045 * u.dying);
+      else if (dom === 'sub') u.pitch = -Math.min(0.45, 0.07 * u.dying);
+      else {
+        u.pitch += (-0.5 - u.pitch) * Math.min(1, dt);
+        u.bank += dt * 0.4 * u.sinkSign;
+      }
+      if (u.y <= rest) {
+        u.y = rest;
+        u.vx = u.vy = 0;
+        u.spd = 0;
+        u.restT = 0;
+      }
     }
-    const lo = u.domain === 'air' ? AIR_BACK_LIMIT : WORLD.laneMinX;
-    const hi = u.domain === 'air' ? -AIR_BACK_LIMIT : WORLD.laneMaxX;
+    const lo = dom === 'air' ? AIR_BACK_LIMIT : WORLD.laneMinX;
+    const hi = dom === 'air' ? -AIR_BACK_LIMIT : WORLD.laneMaxX;
     if (u.x < lo) u.x = lo;
     else if (u.x > hi) u.x = hi;
-    if (u.dying >= lim) {
+    if (u.restT >= WRECK.rest || u.dying >= WRECK.maxTime) {
       u.removed = true;
       this.unitsDirty = true;
       this.unitMap.delete(u.id);

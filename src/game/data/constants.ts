@@ -75,6 +75,16 @@ export const TURRET_RETARGET_PERIOD = 0.25;
 export const ENEMY_ESCALATION = { start: 360, afterPar: 60, perMinute: 0.6 } as const;
 
 /**
+ * Ember last stand: once the Ember fortress falls to `at` of its max HP, the Armada throws everything it has
+ * at the player, once per battle. A free assault group of `minUnits`..`maxUnits` hulls worth `base` +
+ * `perDifficulty` × stage difficulty d (resource units) sails at once, led by the heaviest hull its roster and
+ * tech allow, and for `rageTime` seconds its yards build (1 + `buildPerDifficulty` × d) × faster on
+ * (1 + `incomePerDifficulty` × d) × the income. Tuned so the final quarter of the fortress costs the
+ * scripted competent player roughly one to two extra minutes on the early stages.
+ */
+export const LAST_STAND = { at: 0.25, base: 100, perDifficulty: 2300, minUnits: 3, maxUnits: 12, rageTime: 40, buildPerDifficulty: 0.5, incomePerDifficulty: 0.4 } as const;
+
+/**
  * Overtime (anti-stall): from `start` seconds both fortresses lose 1/`drainTime` of their max HP per second
  * (no fortressHit events): every battle ends by start + drainTime (18 min) plus whatever repairs buy.
  * Both teams get a 'overtimeSoon' warning `warn` seconds before it starts and an 'overtime' warning when it does.

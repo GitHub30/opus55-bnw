@@ -34,6 +34,8 @@ interface UnitFx {
   fire: Emitter | null;
   dyingFx: Emitter[];
   splashed: boolean;
+  /** Dying aircraft: `dying` when it hit the water. */
+  splashedAt?: number;
   lastY: number;
   sinkSide: number;
 }
@@ -254,12 +256,19 @@ export class WorldView {
       let pitch = Math.atan2(hb - hs, size.len * 0.84) * (0.6 + inertia * 0.4);
       let roll = Math.atan2(hst - hp, size.beam * 2) * (0.35 + inertia * 0.35);
       if (!u.alive) {
-        // sinking: settle, list and go under
+        // sinking: the sim carries the hull down to the seabed; the waves let go of it as it floods
         const k = u.dying;
         const side = this.unitFx.get(u.id)?.sinkSide ?? 1;
-        y -= 0.06 * k * k + 0.25 * k;
-        pitch += side * Math.min(0.45, 0.03 * k * k) * (size.len > 20 ? 0.6 : 1);
-        roll += -side * Math.min(0.55, 0.06 * k);
+        const ride = Math.max(0, 1 - k / 2.5);
+        y = y * ride + u.y;
+        pitch = pitch * ride + side * Math.min(0.45, 0.03 * k * k) * (size.len > 20 ? 0.6 : 1);
+        roll = roll * ride - side * Math.min(0.55, 0.06 * k);
+        if (u.restT >= 0) {
+          // on the bottom: the hull settles back toward an even keel
+          const e = Math.min(1, u.restT / 2) * 0.6;
+          pitch *= 1 - e;
+          roll *= 1 - e;
+        }
       }
       const a = 1 - Math.exp(-dt * 4);
       s.y += (y - s.y) * a;
@@ -274,8 +283,8 @@ export class WorldView {
       let pitch = u.pitch + Math.sin(t * 0.43) * 0.01;
       let roll = Math.sin(t * 0.37) * 0.015;
       if (!u.alive) {
-        y -= 0.25 * u.dying * u.dying;
-        pitch -= Math.min(0.5, 0.08 * u.dying);
+        // the sim sinks the hull to the seabed (and noses it down); add a slow roll as it floods
+        y = u.y;
         roll += Math.min(0.6, 0.1 * u.dying);
       }
       v.position.set(u.x, y, u.z);
@@ -287,7 +296,8 @@ export class WorldView {
       v.position.set(u.x, u.y + Math.sin(t * 1.1) * 0.12, u.z);
       v.pitch = u.pitch + Math.sin(t * 0.9) * 0.015;
       v.roll = u.bank + Math.sin(t * 0.7) * 0.03;
-      if (!u.alive) v.roll += u.dying * 1.8 * (u.id % 2 ? 1 : -1);
+      // spinning down; the spin stops once the wreck is in the water
+      if (!u.alive) v.roll += Math.min(u.dying, this.unitFx.get(u.id)?.splashedAt ?? u.dying) * 1.8 * (u.id % 2 ? 1 : -1);
     }
   }
 
@@ -401,9 +411,18 @@ export class WorldView {
           f.dyingFx.push(fx.createEmitter('steam', _p.set(u.x, 0.5, u.z), size.len / 14));
           f.dyingFx.push(fx.createEmitter('bubbles', _p.set(u.x, -2, u.z), size.len / 10));
         }
-        for (let i = 0; i < f.dyingFx.length - 2; i++) if (units.fireWorld(u.id, i * 2, _p)) f.dyingFx[i].setPosition(_p);
+        const n = f.dyingFx.length;
+        // fire and smoke ride the deck until it floods; the steam stays at the surface
+        for (let i = 0; i < n - 2; i++) {
+          if (units.fireWorld(u.id, i * 2, _p) && _p.y > 0.2) f.dyingFx[i].setPosition(_p);
+          else f.dyingFx[i].stop();
+        }
         const k = Math.max(0, 1 - u.dying / 7);
-        for (const e of f.dyingFx) e.setIntensity(k);
+        for (let i = 0; i < n - 1; i++) f.dyingFx[i].setIntensity(k);
+        // air escaping from the hull follows it down to the bottom and dwindles once it lies there
+        const b = f.dyingFx[n - 1];
+        b.setPosition(_p.set(u.x, Math.min(-1, u.y + size.height * 0.4), u.z));
+        b.setIntensity(u.restT >= 0 ? Math.max(0, 1 - u.restT / 1.5) : 1);
         f.smoke?.stop();
         f.fire?.stop();
         f.smoke = f.fire = null;
@@ -417,8 +436,15 @@ export class WorldView {
           _v.set(u.vx, u.vy, 0);
           e.setVelocity(_v);
         }
-        if (!f.splashed && u.y <= 0.6) {
+        if (f.splashed) {
+          // under water: a thin bubble trail follows the wreck down
+          if (f.dyingFx.length < 3) f.dyingFx.push(fx.createEmitter('bubbles', _p.set(u.x, u.y, u.z), size.len / 6));
+          const b = f.dyingFx[2];
+          b.setPosition(_p.set(u.x, Math.min(-0.5, u.y + 0.5), u.z));
+          b.setIntensity(u.restT >= 0 ? Math.max(0, 1 - u.restT / 1.5) : 1);
+        } else if (u.y <= 0.6) {
           f.splashed = true;
+          f.splashedAt = u.dying;
           fx.splash(_p.set(u.x, 0, u.z), size.len * 0.9);
           fx.explosion(_p.set(u.x, 0.3, u.z), 'small', 'surface');
           env.addFoam(u.x, u.z, size.len, 0.9);
@@ -431,6 +457,7 @@ export class WorldView {
       } else {
         if (f.dyingFx.length === 0) f.dyingFx.push(fx.createEmitter('bubbles', _p.set(u.x, u.y, u.z), size.len / 6));
         f.dyingFx[0].setPosition(_p.set(u.x, u.y + 1, u.z));
+        f.dyingFx[0].setIntensity(u.restT >= 0 ? Math.max(0, 1 - u.restT / 1.5) : 1);
         f.bubbles?.stop();
         f.bubbles = null;
       }
@@ -575,7 +602,7 @@ export class WorldView {
         break;
       }
       case 'warning': {
-        if (e.team === 0 && (e.key === 'fortressCritical' || e.key === 'enemyCapital' || e.key === 'overtime') && !this.attract) this.sound('alarm', rig.x, 10, 0.7);
+        if (e.team === 0 && (e.key === 'fortressCritical' || e.key === 'enemyCapital' || e.key === 'overtime' || e.key === 'enemyLastStand') && !this.attract) this.sound('alarm', rig.x, 10, 0.7);
         break;
       }
       default:

@@ -299,6 +299,7 @@ export default {
   'howto.tip4': '세 생산 라인은 동시에 돌아가며, 라인마다 최대 5개까지 주문할 수 있습니다.',
   'howto.tip5': '특수 공격이 접전을 가릅니다. 포격은 밀집을 흩뜨리고, 미사일 타격은 요새를 뚫고, 소나는 잠수함을 쓸어 내며, 수리는 무너지는 공세를 살립니다.',
   'howto.tip6': '별 조건: 승리하기, 요새 내구도를 절반 이상 유지하기, 목표 시간 안에 끝내기.',
+  'howto.tip7': '적 요새 내구도가 25%까지 떨어지면 적은 최후의 총공격에 나섭니다. 무료 대부대가 한꺼번에 출격하고 이후 생산도 빨라집니다. 포대와 방어를 다진 뒤 마무리하세요.',
 
   // ── 설정
   'settings.title': '설정',
@@ -358,6 +359,7 @@ export default {
   'toast.overtimeSoon': '1분 후 연장전: 양측 요새가 무너지기 시작합니다',
   'toast.overtime': '연장전! 양측 요새 붕괴 중 — 더 약한 쪽이 먼저 무너집니다',
   'toast.enemyWave': '적 공세 접근 중',
+  'toast.enemyLastStand': '적 기지의 최후 총공격! 전 병력이 몰려옵니다',
   'toast.lowResources': '보급이 부족합니다',
   'toast.enemySpecial': '적 특수 공격: {name}',
   'toast.built': '{name} 출항',

@@ -299,6 +299,7 @@ export default {
   'howto.tip4': '三条生产线同时运作，每条最多排 5 个订单。',
   'howto.tip5': '特殊打击决定胶着战局：炮火覆盖打散集群，导弹打击撕开要塞，声呐清除潜艇，修复挽救摇摇欲坠的攻势。',
   'howto.tip6': '星级条件：获胜、要塞耐久保持一半以上、在目标时间内完成。',
+  'howto.tip7': '敌方要塞耐久只剩25%时，敌军会发动最后总攻：一支免费的大部队立即出击，之后生产也会加快。先加强炮台和防御，再发起致命一击。',
 
   // ── 设置
   'settings.title': '设置',
@@ -358,6 +359,7 @@ export default {
   'toast.overtimeSoon': '1分钟后进入加时：双方要塞将开始崩塌',
   'toast.overtime': '加时！双方要塞正在崩塌——较弱的一方先陷落',
   'toast.enemyWave': '敌方攻势来袭',
+  'toast.enemyLastStand': '敌方基地发动最后总攻！全部兵力正在扑来',
   'toast.lowResources': '补给不足',
   'toast.enemySpecial': '敌方特殊打击：{name}',
   'toast.built': '{name}已出航',

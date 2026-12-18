@@ -1,6 +1,7 @@
 /**
- * Result tracks: the two recorded pieces of the result screen, public/audio/win.m4a on a victory and
- * public/audio/lose.m4a on a defeat (the only sample files in the engine; everything else is procedural).
+ * Result tracks: the recorded pieces of the result screen, public/audio/win.m4a or win2.m4a (50 % each) on a
+ * victory and public/audio/lose.m4a on a defeat (the only sample files in the engine; everything else is
+ * procedural).
  *
  *   <audio preload=auto> ─► MediaElementAudioSourceNode ─► fade gain (track level) ─► mixer.stream
  *                                                     ─► music volume ─► soft limiter ─► master volume · mute
@@ -32,12 +33,17 @@ export const RESULT_KINDS: readonly ResultKind[] = ['victory', 'defeat'];
 
 /**
  * Files (under the site base) and playback levels. Integrated loudness measured with ffmpeg ebur128:
- * win.m4a −8.3 LUFS (true peak +1.3 dBTP), lose.m4a −12.2 LUFS (−1.2 dBTP). Both are played at ≈ −13 LUFS,
- * about the loudness of the battle score at mid intensity, with their peaks below the soft limiter's knee.
+ * win.m4a −8.3 LUFS (true peak +1.3 dBTP), win2.m4a −7.5 LUFS, lose.m4a −12.2 LUFS (−1.2 dBTP). All are
+ * played at ≈ −13 LUFS, about the loudness of the battle score at mid intensity, with their peaks below the
+ * soft limiter's knee. A kind with several files plays one of them, picked with equal odds for each battle
+ * ({@link ResultTracks.shuffle}).
  */
-export const RESULT_TRACKS: Record<ResultKind, { file: string; level: number }> = {
-  victory: { file: 'audio/win.m4a', level: 0.58 },
-  defeat: { file: 'audio/lose.m4a', level: 0.91 },
+export const RESULT_TRACKS: Record<ResultKind, readonly { file: string; level: number }[]> = {
+  victory: [
+    { file: 'audio/win.m4a', level: 0.58 },
+    { file: 'audio/win2.m4a', level: 0.53 },
+  ],
+  defeat: [{ file: 'audio/lose.m4a', level: 0.91 }],
 };
 
 /** Fade-in once the audio flows (s). */
@@ -57,6 +63,8 @@ type NavigatorWithActivation = Navigator & { userActivation?: { hasBeenActive: b
 
 interface Slot {
   readonly kind: ResultKind;
+  /** Index into RESULT_TRACKS[kind]. */
+  readonly variant: number;
   readonly el: HTMLAudioElement;
   source: MediaElementAudioSourceNode | null;
   gain: GainNode | null;
@@ -142,6 +150,8 @@ export class ResultTracks {
   private disposed = false;
   private stingers = 0;
   private readonly failures: Record<ResultKind, number> = { victory: 0, defeat: 0 };
+  /** File picked per kind for the coming result (see shuffle). */
+  private readonly variant: Record<ResultKind, number> = { victory: 0, defeat: 0 };
 
   constructor(
     private readonly hooks: ResultTrackHooks,
@@ -174,6 +184,24 @@ export class ResultTracks {
       const s = this.slots.get(k);
       return !!s && (!s.error || this.permanent(s));
     });
+  }
+
+  /**
+   * Pick the file of each kind for the coming battle (equal odds). An idle element holding another file is
+   * dropped; prepare() then buffers the new pick.
+   */
+  shuffle(random: () => number = Math.random): void {
+    if (this.disposed) return;
+    for (const k of RESULT_KINDS) {
+      const n = RESULT_TRACKS[k].length;
+      const v = n > 1 ? Math.min(n - 1, Math.floor(random() * n)) : 0;
+      this.variant[k] = v;
+      const s = this.slots.get(k);
+      if (s && s.variant !== v && s.state === 'idle') {
+        this.slots.delete(k);
+        this.destroy(s);
+      }
+    }
   }
 
   /** Create both elements and let them buffer (idempotent; recreates elements that failed to load). */
@@ -338,8 +366,10 @@ export class ResultTracks {
       el.addEventListener(ev, fn);
       evs.push([ev, fn]);
     };
+    const variant = this.variant[kind];
     const s: Slot = {
       kind,
+      variant,
       el,
       source: null,
       gain: null,
@@ -358,7 +388,7 @@ export class ResultTracks {
     on('playing', () => this.onPlaying(s));
     on('ended', () => this.onEnded(s));
     on('error', () => this.onError(s, el.error?.code ?? 2));
-    el.src = `${this.base}${RESULT_TRACKS[kind].file}`;
+    el.src = `${this.base}${RESULT_TRACKS[kind][variant].file}`;
     return s;
   }
 
@@ -477,7 +507,7 @@ export class ResultTracks {
     s.fadeInAt = now;
     g.cancelScheduledValues(0);
     g.setValueAtTime(0, now);
-    g.linearRampToValueAtTime(RESULT_TRACKS[s.kind].level, now + FADE_IN);
+    g.linearRampToValueAtTime(RESULT_TRACKS[s.kind][s.variant].level, now + FADE_IN);
   }
 
   private onEnded(s: Slot): void {
@@ -542,7 +572,7 @@ export class ResultTracks {
     const now = this.ctx!.currentTime;
     // anchor the current point of the fade-in explicitly: Chromium's cancelAndHoldAtTime() adds no hold event
     // after a finished ramp, so a following ramp would start from that ramp's (long past) end time
-    const v = RESULT_TRACKS[s.kind].level * Math.min(1, Math.max(0, (now - s.fadeInAt) / FADE_IN));
+    const v = RESULT_TRACKS[s.kind][s.variant].level * Math.min(1, Math.max(0, (now - s.fadeInAt) / FADE_IN));
     g.cancelScheduledValues(0);
     g.setValueAtTime(v, now);
     g.linearRampToValueAtTime(0, now + fade);

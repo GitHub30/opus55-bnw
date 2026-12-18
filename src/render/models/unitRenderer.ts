@@ -1009,6 +1009,7 @@ export function createUnitRenderer(deps: RenderDeps, lib: ModelLibrary, env: Env
       M[i].compose(_v, _qa, _one).premultiply(parent);
     }
     // battle damage + hit flash (decoded by the unit shader extension)
+    // 0.95 exactly only at 0 hp: the shader reads that as a wreck (lights out)
     rec.scorch = Math.min(1, Math.max(0, 1 - v.hpFrac) * 0.95);
     rec.flash = v.hurtT < 0.12 ? 1 - v.hurtT / 0.12 : 0;
   }
