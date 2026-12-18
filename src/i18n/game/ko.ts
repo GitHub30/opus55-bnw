@@ -300,6 +300,17 @@ export default {
   'howto.tip5': '특수 공격이 접전을 가릅니다. 포격은 밀집을 흩뜨리고, 미사일 타격은 요새를 뚫고, 소나는 잠수함을 쓸어 내며, 수리는 무너지는 공세를 살립니다.',
   'howto.tip6': '별 조건: 승리하기, 요새 내구도를 절반 이상 유지하기, 목표 시간 안에 끝내기.',
   'howto.tip7': '적 요새 내구도가 25%까지 떨어지면 적은 최후의 총공격에 나섭니다. 무료 대부대가 한꺼번에 출격하고 이후 생산도 빨라집니다. 포대와 방어를 다진 뒤 마무리하세요.',
+  'howto.tipTitle1': '상성 관계를 활용하라',
+  'howto.tipTitle2': '수입을 일찍 키워라',
+  'howto.tipTitle3': '저장 한도에 주의',
+  'howto.tipTitle4': '병렬로 생산하라',
+  'howto.tipTitle5': '특수 공격으로 흐름을 바꿔라',
+  'howto.tipTitle6': '별 3개를 모두 얻어라',
+  'howto.tipTitle7': '아르마다의 최후 공세',
+  'loading.tipNav': '팁',
+  'loading.tipGo': '팁 {n}/{total}: {title}',
+  'loading.pause': '팁 넘기기 일시 정지',
+  'loading.play': '팁 넘기기 재개',
 
   // ── 설정
   'settings.title': '설정',

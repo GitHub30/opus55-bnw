@@ -301,6 +301,17 @@ export default {
   'howto.tip5': 'Đòn đặc biệt quyết định thế giằng co: Pháo kích phá cụm tàu, Tập kích tên lửa xuyên thủng pháo đài, Sonar quét sạch tàu ngầm, Sửa chữa cứu một đợt tấn công đang chùn bước.',
   'howto.tip6': 'Điều kiện sao: thắng trận, giữ pháo đài trên một nửa độ bền và hoàn thành trong thời gian chuẩn.',
   'howto.tip7': 'Khi pháo đài địch chỉ còn 25 % độ bền, địch sẽ tổng phản công lần cuối: một đội quân miễn phí xuất kích ngay và xưởng đóng tàu tăng tốc. Hãy củng cố pháo đài và phòng thủ trước khi kết liễu.',
+  'howto.tipTitle1': 'Thế khắc chế tay ba',
+  'howto.tipTitle2': 'Tăng thu nhập thật sớm',
+  'howto.tipTitle3': 'Chú ý giới hạn kho',
+  'howto.tipTitle4': 'Sản xuất song song',
+  'howto.tipTitle5': 'Đòn đặc biệt xoay chuyển cục diện',
+  'howto.tipTitle6': 'Giành đủ ba sao',
+  'howto.tipTitle7': 'Đợt phản công cuối của Ember',
+  'loading.tipNav': 'Mẹo',
+  'loading.tipGo': 'Mẹo {n}/{total}: {title}',
+  'loading.pause': 'Tạm dừng chuyển mẹo',
+  'loading.play': 'Tiếp tục chuyển mẹo',
 
   // ── cài đặt
   'settings.title': 'Cài đặt',

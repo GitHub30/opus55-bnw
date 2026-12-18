@@ -856,6 +856,9 @@ function precacheable(rel: string): boolean {
   // Result tracks (several MB each): streamed with Range requests, never stored by the service worker.
   if (/^audio\//.test(rel)) return false;
   if (/^hero\/.*\.(jpe?g|webp)$/.test(rel)) return false; // every browser that can run the game decodes AVIF
+  // Loading-screen art (4 sizes × 2 formats per tip): a device uses one size, which the landing page
+  // prefetches and the asset handler then keeps (runtime cache) — precaching all of them would cost MBs.
+  if (/^loading\//.test(rel)) return false;
   if (/(^|\/)\./.test(rel)) return false;
   return true;
 }

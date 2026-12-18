@@ -300,6 +300,17 @@ export default {
   'howto.tip5': '特殊打击决定胶着战局：炮火覆盖打散集群，导弹打击撕开要塞，声呐清除潜艇，修复挽救摇摇欲坠的攻势。',
   'howto.tip6': '星级条件：获胜、要塞耐久保持一半以上、在目标时间内完成。',
   'howto.tip7': '敌方要塞耐久只剩25%时，敌军会发动最后总攻：一支免费的大部队立即出击，之后生产也会加快。先加强炮台和防御，再发起致命一击。',
+  'howto.tipTitle1': '三方相克',
+  'howto.tipTitle2': '尽早扩大收入',
+  'howto.tipTitle3': '注意储存上限',
+  'howto.tipTitle4': '多线并行生产',
+  'howto.tipTitle5': '特殊攻击扭转战局',
+  'howto.tipTitle6': '集齐三颗星',
+  'howto.tipTitle7': '余烬舰队的最后反扑',
+  'loading.tipNav': '提示',
+  'loading.tipGo': '提示 {n}/{total}：{title}',
+  'loading.pause': '暂停切换提示',
+  'loading.play': '继续切换提示',
 
   // ── 设置
   'settings.title': '设置',

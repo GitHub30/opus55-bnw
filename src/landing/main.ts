@@ -1,7 +1,8 @@
 /**
  * Landing page script (initial JS budget < 15 KB gzip). Progressive enhancement of the static,
  * pre-localized page: theme toggle, language menu, install button, Play → lazy game boot,
- * ?play=1 one-tap start prompt, idle prefetch of the game chunk, service worker + update toast,
+ * ?play=1 one-tap start prompt, idle prefetch of the game chunk and the loading-screen art (its first
+ * picture preloaded at Play), service worker + update toast,
  * lazy diagnostics (errors / crashes, see src/app/telemetry.ts).
  */
 import { LANGS, type Lang } from '../app/contracts';
@@ -20,6 +21,7 @@ import {
   BASE_URL,
 } from '../i18n';
 import { createLangMenu } from '../i18n/langMenu';
+import { prefetchLoadingArt, preloadLoadingArt } from '../ui/loadingArt';
 
 interface PageData {
   /** `ui.*` strings of this page's language (postbuild). */
@@ -337,6 +339,7 @@ async function startGame(btn: HTMLElement | null): Promise<void> {
 function play(btn: HTMLElement | null): void {
   if (busy) return;
   void enterGameMode(); // synchronous part runs now, inside the user gesture
+  preloadLoadingArt(); // the loading screen's first tip shows within a second
   void startGame(btn);
 }
 
@@ -450,6 +453,7 @@ function registerSW(): void {
 function prefetchGame(): void {
   const conn = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
   if (conn?.saveData || /(^|-)2g$/.test(conn?.effectiveType ?? '')) return;
+  prefetchLoadingArt(); // the how-to pictures of the loading screen, at the one size this screen uses
   for (const href of data.game ?? []) {
     const l = document.createElement('link');
     l.rel = 'prefetch';

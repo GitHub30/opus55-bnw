@@ -19,6 +19,7 @@ import { button, coarsePointer, el, fmtInt, fmtTime, FocusTrap, nextId, reducedM
 import { emblem, icon, logoMark, type IconName } from './icons';
 import { createSettingsForm, type SettingsForm } from './settingsForm';
 import { createRankingPanel, type RankingPanel } from './ranking';
+import { LoadingShow } from './loadingShow';
 import { campaignBoard, skirmishBoard } from '../app/ranking';
 
 type View = 'main' | 'campaign' | 'skirmish' | 'settings' | 'howto' | 'pause' | 'ranking';
@@ -48,6 +49,7 @@ class MenusImpl implements Menus {
   private readonly loading: HTMLElement;
   private readonly loadBar: HTMLElement;
   private readonly loadLabel: HTMLElement;
+  private readonly tips: LoadingShow;
   private readonly trap = new FocusTrap();
   private readonly disposers: (() => void)[] = [];
   private readonly ro: ResizeObserver | null;
@@ -77,20 +79,32 @@ class MenusImpl implements Menus {
     this.scrim = el('div', 'swm-scrim', { 'aria-hidden': 'true' });
     this.live = el('div', VH, { role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
 
-    // loading overlay (opaque)
+    // loading overlay (opaque): how-to slideshow over photoreal art, brand, progress
     this.loading = el('div', 'swm-loading', { role: 'dialog', 'aria-modal': 'true' });
     this.loading.hidden = true;
     const brandId = nextId('swm-load-');
     this.loading.setAttribute('aria-labelledby', brandId);
     this.loading.innerHTML =
+      `<div class="swm-ld-shade" aria-hidden="true"></div>` +
+      `<div class="swm-loading-brandrow"><span class="swm-loading-logo">${logoMark()}</span>` +
+      `<p class="swm-loading-brand" id="${brandId}">${BRAND}</p></div>` +
       `<div class="swm-loading-inner">` +
-      `<span class="swm-loading-logo">${logoMark()}</span>` +
-      `<p class="swm-loading-brand" id="${brandId}">${BRAND}</p>` +
+      `<div class="swm-ld-foot">` +
       `<div class="swm-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div>` +
       `<p class="swm-loading-label" aria-live="polite"></p>` +
-      `</div>`;
+      `</div></div>`;
     this.loadBar = this.loading.querySelector('.swm-progress') as HTMLElement;
     this.loadLabel = this.loading.querySelector('.swm-loading-label') as HTMLElement;
+    this.tips = new LoadingShow(this.t);
+    this.loading.prepend(this.tips.art);
+    const inner = this.loading.querySelector('.swm-loading-inner') as HTMLElement;
+    inner.prepend(this.tips.tip, this.tips.nav);
+    this.loading.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      if ((e.target as HTMLElement).closest?.('input, select, textarea')) return;
+      e.preventDefault();
+      this.tips.step(e.key === 'ArrowRight' ? 1 : -1);
+    });
 
     r.append(this.scrim, this.loading, this.live);
     host.append(r);
@@ -143,6 +157,7 @@ class MenusImpl implements Menus {
       this.hideViews();
       this.root.dataset.loading = '';
       this.trap.activate(this.loading, this.loading);
+      this.tips.start();
     }
     this.syncVisible();
   }
@@ -176,6 +191,7 @@ class MenusImpl implements Menus {
     this.cornerLang?.setValue(getLang());
     this.cornerLang?.setLabel(this.t('settings.language'));
     this.loading.setAttribute('aria-label', BRAND);
+    this.tips.relabel();
   }
 
   /** Tear down everything the menus created: listeners (document ones included), the resize observer,
@@ -186,6 +202,7 @@ class MenusImpl implements Menus {
     if (this.disposed) return;
     this.disposed = true;
     this.ro?.disconnect();
+    this.tips.dispose();
     for (const d of this.disposers.splice(0)) d();
     clearTimeout(this.announceTimer);
     this.trap.release(false);
@@ -256,6 +273,7 @@ class MenusImpl implements Menus {
     if (!this.loadingShown) return;
     this.loadingShown = false;
     this.loading.hidden = true;
+    this.tips.stop();
     delete this.root.dataset.loading;
     this.trap.release(false);
   }

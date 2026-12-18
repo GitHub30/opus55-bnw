@@ -23,6 +23,12 @@ destroy the enemy fortress. Genre: lane-push real-time strategy / tower-siege.
   Exception (the user's decision): the victory / defeat result tracks `public/audio/win.m4a`,
   `win2.m4a` (a victory plays one of the two, 50 % each) and `lose.m4a`, supplied by the user. They are streamed from the network and never precached or cached by
   the service worker (`<base>audio/` is network-only there).
+  Second exception (the user's decision): the loading-screen art `public/loading/<id>-<w>.avif` — seven
+  photoreal how-to pictures, one per `howto.tipN`, generated with Google's Gemini image model "Nano Banana 3"
+  (`gemini-nano-banana-3`) by `scripts/loading-art.ts`. The prompts ask for original near-future designs
+  (faceted stealth hulls, enclosed masts) and forbid text, logos, insignia, seals and flags of any kind;
+  every picture is checked at full size before it ships (a stray pennant was edited out of `lastStand`).
+  Captions are UI text in 5 languages, never baked into the pictures.
 
 ## Art direction — "ultra-photoreal cutaway ocean"
 * High-polygon, smooth, bevelled geometry (no voxels, no low-poly faceting, no flat shading). Hulls are lofted
@@ -87,6 +93,12 @@ pause/speed/settings), bottom dock with production cards (rendered 3D thumbnails
 queue badge) grouped by domain, a resource meter, upgrade buttons, special buttons, and a minimap strip.
 Light and dark themes (system default + manual toggle), 5 languages (ja, en, zh-Hans, ko, vi) with a flag
 dropdown, fully keyboard and touch operable, responsive from 568×320 phone landscape to 4K.
+The loading screen (`src/ui/loadingShow.ts`) is a how-to slideshow: the seven battle tips (title + text) over
+full-bleed loading art, cross-faded every 7 s with a slow push-in (none with reduced motion); dots, ← → and a
+tap pick a tip, a pause button stops the rotation, and the next loading screen continues with the next tip.
+`src/ui/loadingArt.ts` picks one AVIF width per device (screen × DPR, 960–2560) so the landing page's idle
+prefetch, the preload at Play and the slideshow share one cache entry; the service worker does not precache
+`loading/` but keeps what was fetched (runtime cache).
 
 ## Engineering rules for every agent
 * TypeScript strict, ES2022 modules. Rendering uses the project's own WebGPU engine `src/gpu` (WGSL shaders,

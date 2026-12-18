@@ -7,6 +7,7 @@
 STEELWAKE は、2 つの沿岸要塞が海峡をはさんで向き合うレーン制圧型のリアルタイムストラテジーです。
 軍艦・潜水艦・航空機を生産して前線に送り、要塞を強化し、特殊攻撃で戦況を動かして、敵（Ember Armada）の要塞を破壊します。
 名前・勢力・ユニット・要塞・UI・効果音・BGM はこのプロジェクトのオリジナルで、3D モデル・テクスチャ・フォントはすべてコードで生成しています。例外として、勝利時・敗北時の楽曲（`public/audio/win.m4a` / `win2.m4a` / `lose.m4a`。勝利時は 2 曲から 50% ずつ）はオーナーが用意したファイルです。
+もうひとつの例外は読み込み画面の遊び方イラスト 7 枚（`public/loading/`）で、Google の画像生成モデル Nano Banana 3（`gemini-nano-banana-3`）で生成しました（`scripts/loading-art.ts`）。文字・ロゴ・記章・旗を含めない指示で生成し、全解像度で確認したうえで使っています。
 左の陣地（プレイヤー側）には台湾（中華民国）の国旗、右の陣地には中華人民共和国の国旗が掲げられています。
 
 ## 特徴
@@ -16,6 +17,7 @@ STEELWAKE は、2 つの沿岸要塞が海峡をはさんで向き合うレー�
 - **Rust / WebAssembly**: 要塞の地形（ノイズ場 + Surface Nets で約 25 万三角形）を Rust（`wasm/`、依存なし・SIMD128）で生成し、TypeScript 版より 4〜7 倍高速です（結果はビット単位で一致）。
 - **ゲーム内容**: キャンペーン 12 ステージ、スカーミッシュ（難易度 5 段階）、13 種類のユニット（水上艦 6・潜水艦 2・航空機 4・空母から発艦するドローン 1）、要塞アップグレード、特殊攻撃。速度 1×/2×/3×、一時停止。
 - **操作**: マウス・タッチ・キーボードに対応（ドラッグ/ピンチでカメラ、数字キーと文字キーで生産）。
+- **読み込み画面**: 戦いのコツ 7 項目を、フォトリアルなイラストと 5 言語の解説でスライド表示（7 秒ごとにクロスフェード、ドット・← →・タップで切り替え、一時停止ボタンあり、次回は続きのコツから）。画像は端末の画面に合う 1 サイズ（AVIF、960〜2560 px）だけを、ランディングページのアイドル時に prefetch し、Play を押した瞬間に最初の 2 枚を preload します。
 - **PWA**: インストール可能、オフラインで遊べる、プレイ開始時に横画面フルスクリーンへ自動切り替え（API が使えない端末では CSS で回転）。
 - **5 言語**: 日本語・English・中文・한국어・Tiếng Việt。国旗付きドロップダウンで切り替え、初期値はブラウザの言語。
 - **ライト/ダークテーマ**、OGP、構造化データ（JSON-LD）、sitemap、hreflang、`llms.txt` / `llms-full.txt`。
@@ -61,6 +63,7 @@ BASE_PATH=/opus55-bnw/ SITE_URL=https://github30.github.io/opus55-bnw/ npm run b
 | `npx tsx scripts/lighthouse.ts` | ビルド済み `dist` に Lighthouse を実行 |
 | `npx tsx scripts/render-assets.ts` | 実際のゲーム画面からヒーロー画像・OG 画像・PWA スクリーンショット・ユニットのサムネイルを生成 |
 | `npx tsx scripts/icons.ts` | アプリアイコンとファビコンを生成 |
+| `GEMINI_API_KEY=… npx tsx scripts/loading-art.ts [--only=counters,…] [--encode-only]` | 読み込み画面のイラストを Nano Banana 3 で生成し、AVIF 4 サイズに変換（キーは環境変数からのみ読み、保存しません。プロキシ環境では `NODE_USE_ENV_PROXY=1`） |
 
 `dev/*.html` は各モジュールのサンドボックスです（エンジン、海洋環境、艦艇、ユニット、要塞、エフェクト、HUD、オーディオ、静止画キャプチャ）。ヘッドレス Chromium で WebGPU を描画するには `--enable-unsafe-webgpu --enable-features=Vulkan --use-vulkan=swiftshader --use-angle=vulkan --use-webgpu-adapter=swiftshader` が必要です（`scripts/render-assets.ts` 参照）。
 

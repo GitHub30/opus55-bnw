@@ -301,6 +301,17 @@ export default {
   'howto.tip5': 'Specials decide close fights: Barrage breaks clusters, Missile Strike cracks the fortress, Sonar clears submarines, Repair saves a faltering push.',
   'howto.tip6': 'Stars: win, keep your fortress above half health, and finish within the par time.',
   'howto.tip7': 'When the Ember fortress drops to its last 25 %, the Armada makes a last stand: a free assault group sails at once and its yards speed up. Shore up your turrets and defense before you go for the kill.',
+  'howto.tipTitle1': 'The counter triangle',
+  'howto.tipTitle2': 'Grow your income early',
+  'howto.tipTitle3': 'Mind the storage cap',
+  'howto.tipTitle4': 'Build in parallel',
+  'howto.tipTitle5': 'Specials turn the tide',
+  'howto.tipTitle6': 'Earn all three stars',
+  'howto.tipTitle7': 'The Armada’s last stand',
+  'loading.tipNav': 'Tips',
+  'loading.tipGo': 'Tip {n} of {total}: {title}',
+  'loading.pause': 'Pause tips',
+  'loading.play': 'Resume tips',
 
   // ── settings
   'settings.title': 'Settings',

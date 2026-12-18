@@ -300,6 +300,17 @@ export default {
   'howto.tip5': '特殊攻撃が接戦を決めます。砲撃は密集を崩し、ミサイル攻撃は要塞を穿ち、ソナーは潜水艦を一掃し、修理は崩れかけた攻勢を救います。',
   'howto.tip6': '星の条件：勝利する、要塞の耐久を半分以上保つ、目標タイム内にクリアする。',
   'howto.tip7': '敵要塞の耐久が残りわずか（25%）になると、敵は最後の総攻撃に出ます。無料の大部隊が一斉に出撃し、その後は生産も加速します。砲台と防御を固めてから止めを刺しましょう。',
+  'howto.tipTitle1': '三すくみを制する',
+  'howto.tipTitle2': '収入を早めに育てる',
+  'howto.tipTitle3': '貯蔵上限に注意',
+  'howto.tipTitle4': '並行して生産する',
+  'howto.tipTitle5': '特殊攻撃で流れを変える',
+  'howto.tipTitle6': '星を3つ集める',
+  'howto.tipTitle7': 'アルマダ最後の総攻撃',
+  'loading.tipNav': 'ヒント',
+  'loading.tipGo': 'ヒント {n}/{total}：{title}',
+  'loading.pause': 'ヒントの切り替えを一時停止',
+  'loading.play': 'ヒントの切り替えを再開',
 
   // ── 設定
   'settings.title': '設定',
