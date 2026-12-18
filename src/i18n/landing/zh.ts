@@ -9,10 +9,10 @@ export default {
   'meta.ogDescription':
     '率领蔚蓝舰队：建造战舰、潜艇和战机，穿越鲜活的海洋，攻陷余烬舰队的要塞。浏览器免费畅玩，无需下载。',
   'meta.ogImageAlt': 'STEELWAKE 中，战舰、战机与潜艇在写实 3D 海峡上激烈交战。',
-  'meta.keywords': '海战游戏, 策略游戏, 网页游戏, 3D 游戏, 即时战略, 塔防, 战舰, 潜艇, 免费游戏, WebGL',
+  'meta.keywords': '海战游戏, 策略游戏, 网页游戏, 3D 游戏, 即时战略, 塔防, 战舰, 潜艇, 免费游戏, WebGPU',
   'meta.alternateName': '钢铁航迹',
   'meta.appDescription':
-    '免费的写实 3D 即时海战攻城策略游戏。可在任何支持 WebGL 2 的现代浏览器中运行，可安装为应用并离线游玩。',
+    '免费的写实 3D 即时海战攻城策略游戏。可在支持 WebGPU 的现代浏览器中运行，可安装为应用并离线游玩。',
   'meta.howtoName': 'STEELWAKE 玩法指南',
   'manifest.description': '免费的写实 3D 即时海战攻城策略游戏。建造战舰、潜艇和战机，穿越鲜活的海洋，攻破敌方要塞。支持离线游玩。',
   'manifest.shot.wide': 'STEELWAKE 海战：战舰、潜艇和战机在写实的海峡中激战',
@@ -171,7 +171,7 @@ export default {
     '可以。首次访问后，游戏会保存在你的设备上，没有网络也能启动和游玩。下次联网时会自动下载更新。',
   'faq.q.devices': '支持哪些设备和浏览器？',
   'faq.a.devices':
-    '任何支持 WebGL 2 的新版浏览器（Chrome、Edge、Safari 或 Firefox）均可运行，支持 Windows、macOS、Linux、Android、iPhone 和 iPad。画质会根据设备自动调整。',
+    '需要支持 WebGPU 的浏览器：最新版 Chrome 或 Edge（Windows、macOS、ChromeOS、Android）、Safari 26 及以上（Mac、iPhone、iPad）以及 Firefox 141 及以上（Windows）。不支持 WebGPU 的浏览器会显示提示而不是游戏。画质会根据设备自动调整。',
   'faq.q.languages': '支持哪些语言？',
   'faq.a.languages':
     '支持英语、日语、简体中文、韩语和越南语。STEELWAKE 会自动匹配浏览器语言，你也可以随时通过语言菜单切换。',
@@ -194,7 +194,7 @@ export default {
   'footer.tagline': '一款为开放网络打造的原创写实 3D 海战攻城策略游戏。',
   'footer.explore': '浏览',
   'footer.languages': '语言',
-  'footer.credits': '基于 three.js 构建',
+  'footer.credits': '自研 WebGPU 引擎 · Rust/WebAssembly',
   'footer.licenses': '许可证',
   'footer.privacy': '无 Cookie，无跟踪',
   'footer.version': '版本',

@@ -1,15 +1,17 @@
 /**
- * Pool of MAX_FLASH PointLights that live in the scene permanently (constant light count → no material
- * recompiles). A flash takes the light with the least remaining energy, jumps to its peak and decays
- * smoothly. The same light states feed the particle shaders (uFlashPos / uFlashCol) so explosions also
- * illuminate nearby smoke, spray and debris.
+ * Pool of MAX_FLASH PointLights that live in the scene permanently (the light set never changes: no
+ * pipeline variants). A flash takes the light with the least remaining energy, jumps to its peak and
+ * decays smoothly. The engine only uploads point lights with intensity > 0, so idle slots cost nothing;
+ * the particle shaders read the same lights from the Frame uniforms, so explosions also illuminate
+ * nearby smoke, spray and debris.
  */
-import * as THREE from 'three';
+import { Color, Group, PointLight } from '../../gpu';
+import type { ColorRepresentation } from '../../gpu';
 import { MAX_FLASH } from './shaders';
 
 interface Slot {
-  light: THREE.PointLight;
-  color: THREE.Color;
+  light: PointLight;
+  color: Color;
   start: number;
   duration: number;
   peak: number;
@@ -20,24 +22,20 @@ interface Slot {
 }
 
 export class FlashLights {
-  readonly group = new THREE.Group();
+  readonly group = new Group();
   private slots: Slot[] = [];
-  readonly posUniform: THREE.Vector4[] = [];
-  readonly colUniform: THREE.Vector3[] = [];
   /** Global multiplier (quality / preset tuning). */
   gain = 1;
 
   constructor() {
     this.group.name = 'fx.flashLights';
     for (let i = 0; i < MAX_FLASH; i++) {
-      const light = new THREE.PointLight(0xffffff, 0, 10, 2);
+      const light = new PointLight(0xffffff, 0, 10, 2);
       light.castShadow = false;
       light.name = 'fx.flash' + i;
       light.position.set(0, -1e4, 0);
       this.group.add(light);
-      this.slots.push({ light, color: new THREE.Color(), start: -1e9, duration: 1, peak: 0, radius: 10, x: 0, y: -1e4, z: 0 });
-      this.posUniform.push(new THREE.Vector4(0, -1e4, 0, 1));
-      this.colUniform.push(new THREE.Vector3());
+      this.slots.push({ light, color: new Color(), start: -1e9, duration: 1, peak: 0, radius: 10, x: 0, y: -1e4, z: 0 });
     }
   }
 
@@ -48,7 +46,7 @@ export class FlashLights {
     return s.peak * k * k * s.duration * k;
   }
 
-  flash(now: number, x: number, y: number, z: number, color: THREE.ColorRepresentation, intensity: number, radius: number, duration: number): void {
+  flash(now: number, x: number, y: number, z: number, color: ColorRepresentation, intensity: number, radius: number, duration: number): void {
     if (!(intensity > 0) || !(duration > 0)) return;
     let best = 0;
     let bestE = Infinity;
@@ -89,11 +87,16 @@ export class FlashLights {
       l.intensity = I;
       l.distance = s.radius;
       l.color.copy(s.color);
-      if (I > 0) l.position.set(s.x, s.y, s.z);
-      else l.position.set(s.x, -1e4, s.z);
-      this.posUniform[i].set(s.x, I > 0 ? s.y : -1e4, s.z, s.radius);
-      this.colUniform[i].set(s.color.r * I, s.color.g * I, s.color.b * I);
+      l.visible = I > 0;
+      l.position.set(s.x, I > 0 ? s.y : -1e4, s.z);
     }
+  }
+
+  /** Live flashes (diagnostics). */
+  get active(): number {
+    let n = 0;
+    for (const s of this.slots) if (s.light.intensity > 0) n++;
+    return n;
   }
 
   clear(): void {

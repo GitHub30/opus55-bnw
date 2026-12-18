@@ -2,9 +2,9 @@
  * Per-fortress material set (one instance per fortress: uniforms such as damage differ per team).
  * Every material created here is listed in `all` (FortressVisual.materials()).
  */
-import * as THREE from 'three';
+import { Color, DoubleSide, type Material, type StandardMaterial } from '../../gpu';
 import type { Team } from '../../game/ids';
-import { makeBeamMaterial, makeDepthMaterial, makeFortMaterial, makeLightMaterial, type FortUniforms } from './materials';
+import { makeBeamMaterial, makeFortMaterial, makeLightMaterial, type FortUniforms, type MatQuality } from './materials';
 import type { FortressTextures } from './textures';
 import { flagTextureHeight, nationalFlagTexture } from './flags';
 
@@ -26,13 +26,12 @@ export type MatKey =
   | 'rigPlain';
 
 export interface MaterialSet {
-  get(k: MatKey): THREE.Material;
-  depth: THREE.MeshDepthMaterial;
-  flag: THREE.MeshStandardMaterial;
-  all: THREE.Material[];
+  get(k: MatKey): Material;
+  flag: StandardMaterial;
+  all: Material[];
   team: Team;
-  paint: THREE.Color;
-  accent: THREE.Color;
+  paint: Color;
+  accent: Color;
 }
 
 /** Livery: Azure = cool haze grey + teal; Ember = warm dark gunmetal + amber. */
@@ -41,11 +40,11 @@ export const LIVERY = {
   1: { paint: 0x4a4744, accent: 0xe08a12, concrete: 0x968f86 },
 } as const;
 
-export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: Team, lod: 0 | 1 | 2 = 0): MaterialSet {
+export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: Team, lod: 0 | 1 | 2 = 0, mq: MatQuality = { detail: false }): MaterialSet {
   const L = LIVERY[team];
-  const map = new Map<MatKey, THREE.Material>();
-  const all: THREE.Material[] = [];
-  const reg = (k: MatKey, m: THREE.Material) => {
+  const map = new Map<MatKey, Material>();
+  const all: Material[] = [];
+  const reg = (k: MatKey, m: Material) => {
     map.set(k, m);
     all.push(m);
   };
@@ -62,9 +61,9 @@ export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: 
       metalness: 0,
       rock: true,
       marine: true,
-      grass: new THREE.Color().setRGB(0.064, 0.072, 0.036),
+      grass: new Color().setRGB(0.064, 0.072, 0.036),
       envMapIntensity: 0.9,
-    }),
+    }, mq),
   );
   reg(
     'concrete',
@@ -78,7 +77,7 @@ export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: 
       metalness: 0,
       marine: true,
       envMapIntensity: 0.9,
-    }),
+    }, mq),
   );
   reg(
     'asphalt',
@@ -91,7 +90,7 @@ export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: 
       roughness: 1.0,
       metalness: 0,
       envMapIntensity: 0.7,
-    }),
+    }, mq),
   );
   reg(
     'paint',
@@ -105,7 +104,7 @@ export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: 
       metalness: 0.25,
       metal: true,
       marine: true,
-    }),
+    }, mq),
   );
   reg(
     'steel',
@@ -119,7 +118,7 @@ export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: 
       metalness: 0.65,
       metal: true,
       marine: true,
-    }),
+    }, mq),
   );
   reg(
     'galv',
@@ -129,7 +128,7 @@ export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: 
       roughness: 0.5,
       metalness: 0.7,
       marine: true,
-    }),
+    }, mq),
   );
   reg(
     'accent',
@@ -142,7 +141,7 @@ export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: 
       roughness: 0.55,
       metalness: 0.15,
       metal: true,
-    }),
+    }, mq),
   );
   reg(
     'plain',
@@ -152,7 +151,7 @@ export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: 
       roughness: 0.6,
       metalness: 0.05,
       marine: true,
-    }),
+    }, mq),
   );
   reg(
     'glass',
@@ -166,7 +165,7 @@ export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: 
       vertexColors: false,
       emissive: 0xffc982,
       emissiveIntensity: 2.4,
-    }),
+    }, mq),
   );
   reg('lights', makeLightMaterial(u));
   reg('beams', makeBeamMaterial(u));
@@ -178,22 +177,24 @@ export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: 
       roughness: 0.55,
       metalness: 0,
       kelp: true,
-      side: THREE.DoubleSide,
-    }),
+      side: DoubleSide,
+    }, mq),
   );
-  // skinned (rig) variants: object-space triplanar without normal perturbation
+  // skinned (rig) variants: triplanar in the bind (rest) space, so the plates stick to the moving parts; the
+  // perturbed normal is rotated by the bone
   reg(
     'rigPaint',
     makeFortMaterial(u, {
       name: 'fortress.rigPaint',
       surface: tex.metal,
       scale: 1 / 3,
+      normal: 0.6,
       color: L.paint,
       roughness: 0.58,
       metalness: 0.3,
       metal: true,
-      noNormalMap: true,
-    }),
+      skinned: true,
+    }, mq),
   );
   reg(
     'rigSteel',
@@ -201,12 +202,13 @@ export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: 
       name: 'fortress.rigSteel',
       surface: tex.metal,
       scale: 1 / 2,
+      normal: 0.45,
       color: 0x26292b,
       roughness: 0.42,
       metalness: 0.7,
       metal: true,
-      noNormalMap: true,
-    }),
+      skinned: true,
+    }, mq),
   );
   reg(
     'rigPlain',
@@ -215,7 +217,7 @@ export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: 
       color: 0xffffff,
       roughness: 0.5,
       metalness: 0.1,
-    }),
+    }, mq),
   );
   // national flag (team 0: Republic of China / Taiwan, team 1: People's Republic of China): woven
   // polyester bunting — matte, a soft grazing sheen, thin enough to glow when back-lit
@@ -227,23 +229,20 @@ export function createMaterialSet(u: FortUniforms, tex: FortressTextures, team: 
     envMapIntensity: 0.9,
     flag: { map: nationalFlagTexture(team, flagTextureHeight(lod)), pole: 0, translucency: 0.3 },
     physical: { sheen: 0.45, sheenRoughness: 0.55, sheenColor: 0xffffff },
-    side: THREE.DoubleSide,
+    side: DoubleSide,
     vertexColors: false,
-  });
+  }) as StandardMaterial;
   all.push(flag);
-  const depth = makeDepthMaterial(u);
-  all.push(depth);
   return {
     get(k: MatKey) {
       const m = map.get(k);
       if (!m) throw new Error('fortress material ' + k);
       return m;
     },
-    depth,
     flag,
     all,
     team,
-    paint: new THREE.Color(L.paint),
-    accent: new THREE.Color(L.accent),
+    paint: new Color(L.paint),
+    accent: new Color(L.accent),
   };
 }

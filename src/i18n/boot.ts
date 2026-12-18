@@ -1,7 +1,7 @@
 /**
  * App-shell strings that must work before (or without) the lazily loaded game dictionaries:
  * the boot-failure dialog, the graphics-reset notice and the canvas label. Inline in the game chunk on
- * purpose — they are shown exactly when a dictionary chunk, WebGL or the GPU may have failed.
+ * purpose — they are shown exactly when a dictionary chunk, WebGPU or the GPU may have failed.
  * Owned by the app shell (src/app); all five languages are required for every key.
  */
 import type { Lang } from '../app/contracts';
@@ -9,7 +9,7 @@ import { getLang } from './index';
 
 export type BootKey =
   | 'fatal.title'
-  | 'fatal.webgl'
+  | 'fatal.webgpu'
   | 'fatal.generic'
   | 'fatal.back'
   | 'view.label'
@@ -21,7 +21,7 @@ export type BootKey =
 export const BOOT_STRINGS: Record<Lang, Record<BootKey, string>> = {
   en: {
     'fatal.title': 'STEELWAKE could not start',
-    'fatal.webgl': 'This device or browser does not support WebGL 2. Please try a recent version of Chrome, Edge, Safari or Firefox.',
+    'fatal.webgpu': 'This device or browser does not support WebGPU. Please use a recent Chrome or Edge, Safari 26 or later, or Firefox 141 or later.',
     'fatal.generic': 'An unexpected error occurred while loading the 3D engine. Please reload the page and try again.',
     'fatal.back': 'Back to title',
     'view.label': 'Battle view',
@@ -32,7 +32,7 @@ export const BOOT_STRINGS: Record<Lang, Record<BootKey, string>> = {
   },
   ja: {
     'fatal.title': 'STEELWAKE を起動できませんでした',
-    'fatal.webgl': 'お使いの端末またはブラウザは WebGL 2 に対応していません。最新の Chrome、Edge、Safari、Firefox でお試しください。',
+    'fatal.webgpu': 'お使いの端末またはブラウザは WebGPU に対応していません。最新の Chrome / Edge、Safari 26 以降、または Firefox 141 以降でお試しください。',
     'fatal.generic': '3D エンジンの読み込み中に予期しないエラーが発生しました。ページを再読み込みして、もう一度お試しください。',
     'fatal.back': 'タイトルに戻る',
     'view.label': '戦闘ビュー',
@@ -43,7 +43,7 @@ export const BOOT_STRINGS: Record<Lang, Record<BootKey, string>> = {
   },
   zh: {
     'fatal.title': 'STEELWAKE 无法启动',
-    'fatal.webgl': '此设备或浏览器不支持 WebGL 2。请使用最新版本的 Chrome、Edge、Safari 或 Firefox。',
+    'fatal.webgpu': '此设备或浏览器不支持 WebGPU。请使用最新版 Chrome 或 Edge、Safari 26 及以上版本，或 Firefox 141 及以上版本。',
     'fatal.generic': '加载 3D 引擎时发生意外错误。请重新加载页面后重试。',
     'fatal.back': '返回标题',
     'view.label': '战斗画面',
@@ -54,7 +54,7 @@ export const BOOT_STRINGS: Record<Lang, Record<BootKey, string>> = {
   },
   ko: {
     'fatal.title': 'STEELWAKE를 시작할 수 없습니다',
-    'fatal.webgl': '이 기기 또는 브라우저는 WebGL 2를 지원하지 않습니다. 최신 Chrome, Edge, Safari 또는 Firefox를 사용해 주세요.',
+    'fatal.webgpu': '이 기기 또는 브라우저는 WebGPU를 지원하지 않습니다. 최신 Chrome 또는 Edge, Safari 26 이상, Firefox 141 이상을 사용해 주세요.',
     'fatal.generic': '3D 엔진을 불러오는 중 예기치 않은 오류가 발생했습니다. 페이지를 새로 고친 뒤 다시 시도해 주세요.',
     'fatal.back': '타이틀로 돌아가기',
     'view.label': '전투 화면',
@@ -65,7 +65,7 @@ export const BOOT_STRINGS: Record<Lang, Record<BootKey, string>> = {
   },
   vi: {
     'fatal.title': 'Không thể khởi động STEELWAKE',
-    'fatal.webgl': 'Thiết bị hoặc trình duyệt này không hỗ trợ WebGL 2. Hãy thử phiên bản mới của Chrome, Edge, Safari hoặc Firefox.',
+    'fatal.webgpu': 'Thiết bị hoặc trình duyệt này không hỗ trợ WebGPU. Hãy dùng Chrome hoặc Edge mới nhất, Safari 26 trở lên, hoặc Firefox 141 trở lên.',
     'fatal.generic': 'Đã xảy ra lỗi không mong muốn khi tải công cụ 3D. Hãy tải lại trang rồi thử lại.',
     'fatal.back': 'Về màn hình chính',
     'view.label': 'Khung cảnh trận đánh',

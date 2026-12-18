@@ -11,13 +11,15 @@ STEELWAKE は、2 つの沿岸要塞が海峡をはさんで向き合うレー�
 
 ## 特徴
 
-- **フォトリアル 3D**: three.js（WebGL2）。物理ベースの空と大気、Gerstner 波の海面、水面反射、断面で見える海中（潜水艦・魚雷・光の筋）、ボリュームクラウド、PBR のハイポリゴン艦艇と航空機、ACES トーンマッピング、ブルーム、SMAA。天候と時間帯は夜明け・昼・曇天・夕暮れ・嵐・夜など。
+- **フォトリアル 3D（自作 WebGPU エンジン）**: three.js などの 3D ライブラリを使わず、WebGPU と WGSL で書いた独自レンダラー（`src/gpu`）で描画します。逆 Z 深度、PBR（GGX・多重散乱補正・クリアコート・布の光沢）、4 段カスケードシャドウ、空からの IBL（GGX プリフィルタ + 球面調和）、スクリーンスペース AO（間接光のみ）、4× MSAA、HDR ブルーム、ACES/AgX トーンマッピング。海は Gerstner うねり + FFT 波（コンピュートシェーダー、白波・泡）、空は物理ベースの大気 LUT とボリュームクラウド（雲の影つき）、断面の海中はコースティクスと光の筋。天候と時間帯は夜明け・昼・曇天・夕暮れ・嵐・夜など。
+- **動作環境**: WebGPU 対応ブラウザ（Chrome / Edge 113+、Safari 26+、Firefox 141+ など）。非対応のブラウザでは案内を表示します。
+- **Rust / WebAssembly**: 要塞の地形（ノイズ場 + Surface Nets で約 25 万三角形）を Rust（`wasm/`、依存なし・SIMD128）で生成し、TypeScript 版より 4〜7 倍高速です（結果はビット単位で一致）。
 - **ゲーム内容**: キャンペーン 12 ステージ、スカーミッシュ（難易度 5 段階）、13 種類のユニット（水上艦 6・潜水艦 2・航空機 4・空母から発艦するドローン 1）、要塞アップグレード、特殊攻撃。速度 1×/2×/3×、一時停止。
 - **操作**: マウス・タッチ・キーボードに対応（ドラッグ/ピンチでカメラ、数字キーと文字キーで生産）。
 - **PWA**: インストール可能、オフラインで遊べる、プレイ開始時に横画面フルスクリーンへ自動切り替え（API が使えない端末では CSS で回転）。
 - **5 言語**: 日本語・English・中文・한국어・Tiếng Việt。国旗付きドロップダウンで切り替え、初期値はブラウザの言語。
 - **ライト/ダークテーマ**、OGP、構造化データ（JSON-LD）、sitemap、hreflang、`llms.txt` / `llms-full.txt`。
-- **オンラインランキング**: 戦闘が終わるたびに勝敗とスコアを自動登録し、ステージ／難易度ごとの順位を表示（Cloudflare Workers + D1、`ranking/`）。保存するのは指揮官名・ランダムなプレイヤー ID・戦績のみで、アカウントや IP アドレスは保存しません（レート制限用に日ごとのソルト付きハッシュのみ）。
+- **オンラインランキング**: 戦闘が終わるたびに勝敗とスコアを自動登録し、ステージ／難易度ごとの順位を表示（Cloudflare Workers + D1、`ranking/`）。保存するのは指揮官名・ランダムなプレイヤー ID・戦績のみで、アカウントや IP アドレスは保存しません（レート制限用に日ごとのソルト付きハッシュのみ）。localhost / 127.0.0.1 からの開発・テスト実行は、`localStorage['sw.ranking.local'] = '1'` のときだけ登録します（表示はします）。
 - **品質の自動調整**: 端末性能に合わせて Low/Medium/High/Ultra を選び、動的解像度でフレームレートを保ちます。
 - **診断データ（不具合調査用）**: エラー、未処理の Promise 拒否、リソースの読み込み失敗、ゲームの起動失敗、WebGL/WebGPU のコンテキスト・デバイス喪失、クラッシュ（表示中のページが終了したことを次回訪問時に検出）、フレームレートと、User-Agent・UA Client Hints・画面・GPU（WebGPU アダプタ / WebGL レンダラー）などの端末情報を、ランキングと同じ Cloudflare Worker（`POST /v1/t` → D1 の `telemetry` テーブル）へ送信します（`src/app/telemetry.ts`）。ID はページを開くたびに変わるランダムな値で、Cookie は使わず、IP アドレスは保存しません（レート制限用に日ごとのソルト付きハッシュのみ）。90 日後に自動削除。設定 →「診断データを送信」でオフにできます。ランディングページは何か起きたときだけ送信モジュールを読み込むので、通常の表示では通信しません。localhost / 127.0.0.1 からは `localStorage['sw.tm.local'] = '1'` のときだけ送信します。
 
@@ -33,6 +35,14 @@ npm run dev
 
 ```bash
 npm run typecheck
+```
+
+```bash
+npm run wasm   # Rust → src/wasm/steelwake.wasm（要 rustup target add wasm32-unknown-unknown。生成物はコミット済み）
+```
+
+```bash
+npx tsx --test src/game/test/*.test.ts src/wasm/test/*.test.ts
 ```
 
 ```bash
@@ -52,7 +62,7 @@ BASE_PATH=/opus55-bnw/ SITE_URL=https://github30.github.io/opus55-bnw/ npm run b
 | `npx tsx scripts/render-assets.ts` | 実際のゲーム画面からヒーロー画像・OG 画像・PWA スクリーンショット・ユニットのサムネイルを生成 |
 | `npx tsx scripts/icons.ts` | アプリアイコンとファビコンを生成 |
 
-`dev/*.html` は各モジュールのサンドボックスです（海洋環境、艦艇、ユニット、要塞、エフェクト、HUD、オーディオ、静止画キャプチャ）。
+`dev/*.html` は各モジュールのサンドボックスです（エンジン、海洋環境、艦艇、ユニット、要塞、エフェクト、HUD、オーディオ、静止画キャプチャ）。ヘッドレス Chromium で WebGPU を描画するには `--enable-unsafe-webgpu --enable-features=Vulkan --use-vulkan=swiftshader --use-angle=vulkan --use-webgpu-adapter=swiftshader` が必要です（`scripts/render-assets.ts` 参照）。
 
 ## 構成
 
@@ -61,7 +71,10 @@ src/landing/   静的ランディングページ（Lighthouse 最適化、ゲー
 src/i18n/      辞書（ランディング / ゲーム）、国旗アイコン、言語メニュー
 src/app/       ゲーム本体の統合（GameApp、カメラ、入力、設定、進行状況、PWA/全画面）
 src/game/      決定論的シミュレーションと AI（描画に依存しない）
-src/render/    エンジン、海洋・空・海中、艦艇/潜水艦/航空機モデル、要塞、エフェクト
+src/gpu/       自作 WebGPU エンジン（数学・ジオメトリ・シーン・マテリアル・レンダラー・ポストエフェクト、PORTING.md）
+src/render/    ゲーム用の描画: 海洋・空・海中、艦艇/潜水艦/航空機モデル、要塞、エフェクト
+src/wasm/      WebAssembly ローダーと生成済み steelwake.wasm
+wasm/          Rust ソース（`npm run wasm` で src/wasm/steelwake.wasm を再生成）
 src/ui/        HUD とメニュー
 src/audio/     Web Audio による効果音・環境音・音楽の手続き生成、勝敗時の楽曲再生
 ranking/       ランキング + 診断データ API（Cloudflare Worker + D1、deploy.sh、telemetry.sh）
@@ -82,4 +95,4 @@ bash ranking/telemetry.sh sql "SELECT kind, COUNT(*) FROM telemetry GROUP BY kin
 
 ## Third-party
 
-three.js — © three.js authors, MIT License.
+実行時に読み込む外部ライブラリはありません（3D エンジン・WebAssembly モジュール・アセットはすべてこのリポジトリ内のコードです）。

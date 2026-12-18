@@ -1,16 +1,22 @@
 /**
- * Physically based atmosphere (single scattering, Rayleigh + Mie + ozone absorption, spherical planet)
- * with a cheap multiple-scattering term. Baked once per preset into a sky-view LUT
- * (u = azimuth around the view axis, v = sqrt(elevation)) that the sky dome, the ocean reflections,
- * the haze of every patched material and the PMREM all sample, so the horizon matches everywhere.
- * A CPU twin computes the light colour (transmittance) for the sun / moon and the hemisphere fill.
+ * Physically based atmosphere (Rayleigh + Mie + ozone absorption, spherical planet), baked with compute shaders
+ * once per preset:
+ *   1. transmittance LUT (256×64, Bruneton / Hillaire parametrisation)
+ *   2. multiple-scattering LUT (32×32, Hillaire 2020: isotropic 2nd-order luminance / (1 − f_ms))
+ *   3. sky-view LUT (256×128, u = azimuth from −Z toward +X, v = sqrt(elevation)) — single scattering with the
+ *      transmittance LUT toward the sun + the MS LUT, then the presets' artistic terms (twilight glow, overcast
+ *      luminance distribution, night Purkinje shift).
+ * The sky-view LUT is layer 0 of a 2-layer array (layer 1 = sky with the 2D cloud deck, written by clouds.ts)
+ * that the sky dome, the ocean reflections, the haze of every material (envFog) and the IBL capture sample, so
+ * the horizon matches everywhere. A CPU twin computes the light colour (transmittance) for the sun / moon and
+ * the ambient estimates.
  */
-import * as THREE from 'three';
-import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
+import { Vector3, Vector4, type Renderer, type RenderTarget, type ComputeKernel } from '../../gpu';
 import type { EnvPresetParams } from './presets';
+import { Params, kernel, linearSampler, sampleView, storageTarget, storageView } from './gpu';
 
-export const LUT_W = 256;
-export const LUT_H = 96;
+export const SKY_W = 256;
+export const SKY_H = 128;
 
 const RG = 6360e3;
 const RT = 6460e3;
@@ -21,21 +27,23 @@ const BETA_R = [5.802e-6, 13.558e-6, 33.1e-6];
 const BETA_MS = 3.996e-6;
 const BETA_ME = 4.44e-6;
 const BETA_O = [0.65e-6, 1.881e-6, 0.085e-6];
+/** Scale of the MS LUT term per unit of the presets' `multi` (tuned against the former proxy). */
+const MS_PER_MULTI = 4.0;
 
 export interface AtmosphereCoeffs {
-  betaR: THREE.Vector3;
+  betaR: Vector3;
   betaMs: number;
   betaMe: number;
-  betaO: THREE.Vector3;
+  betaO: Vector3;
   mieG: number;
 }
 
 export function coeffsFor(p: EnvPresetParams): AtmosphereCoeffs {
   return {
-    betaR: new THREE.Vector3(BETA_R[0], BETA_R[1], BETA_R[2]).multiplyScalar(p.rayleigh),
+    betaR: new Vector3(BETA_R[0], BETA_R[1], BETA_R[2]).multiplyScalar(p.rayleigh),
     betaMs: BETA_MS * p.mie,
     betaMe: BETA_ME * p.mie,
-    betaO: new THREE.Vector3(BETA_O[0], BETA_O[1], BETA_O[2]).multiplyScalar(p.ozone),
+    betaO: new Vector3(BETA_O[0], BETA_O[1], BETA_O[2]).multiplyScalar(p.ozone),
     mieG: p.mieG,
   };
 }
@@ -45,9 +53,7 @@ function raySphere(ox: number, oy: number, oz: number, dx: number, dy: number, d
   const c = ox * ox + oy * oy + oz * oz - r * r;
   const disc = b * b - c;
   if (disc < 0) return -1;
-  const s = Math.sqrt(disc);
-  const t1 = -b + s;
-  return t1;
+  return -b + Math.sqrt(disc);
 }
 
 function ozoneDensity(h: number): number {
@@ -55,14 +61,11 @@ function ozoneDensity(h: number): number {
 }
 
 /** Transmittance from altitude `alt` (m) toward direction `dir` to space (CPU). */
-export function transmittance(c: AtmosphereCoeffs, dir: THREE.Vector3, alt: number, out: THREE.Vector3): THREE.Vector3 {
+export function transmittance(c: AtmosphereCoeffs, dir: Vector3, alt: number, out: Vector3): Vector3 {
   const oy = RG + alt;
-  // ground shadow
   const b = oy * dir.y;
   const cc = oy * oy - RG * RG;
-  if (b < 0 && b * b - cc > 0) {
-    return out.set(0, 0, 0);
-  }
+  if (b < 0 && b * b - cc > 0) return out.set(0, 0, 0);
   const tMax = raySphere(0, oy, 0, dir.x, dir.y, dir.z, RT);
   const n = 48;
   let odR = 0;
@@ -88,224 +91,19 @@ export function transmittance(c: AtmosphereCoeffs, dir: THREE.Vector3, alt: numb
   );
 }
 
-const LUT_FRAG = /* glsl */ `
-precision highp float;
-uniform vec3 uSun;
-uniform vec3 uBetaR;
-uniform float uBetaMs;
-uniform float uBetaMe;
-uniform vec3 uBetaO;
-uniform float uMieG;
-uniform vec3 uSunE;
-uniform float uMulti;
-uniform vec3 uGlow;
-uniform float uOvercast;
-uniform vec3 uOvercastCol;
-uniform float uNight;
-varying vec2 vUv;
-
-const float RG = ${RG.toFixed(1)};
-const float RT = ${RT.toFixed(1)};
-const float HR = ${HR.toFixed(1)};
-const float HM = ${HM.toFixed(1)};
-const float PI = 3.14159265359;
-
-float raySphereFar(vec3 o, vec3 d, float r) {
-  float b = dot(o, d);
-  float c = dot(o, o) - r * r;
-  float disc = b * b - c;
-  if (disc < 0.0) return -1.0;
-  return -b + sqrt(disc);
-}
-float ozone(float h) { return max(0.0, 1.0 - abs(h - 25000.0) / 15000.0); }
-vec3 densities(vec3 p) {
-  float h = length(p) - RG;
-  return vec3(exp(-h / HR), exp(-h / HM), ozone(h));
-}
-vec3 opticalToSun(vec3 p, vec3 s) {
-  // ground shadow test
-  float b = dot(p, s);
-  float c = dot(p, p) - RG * RG;
-  if (b < 0.0 && b * b - c > 0.0) return vec3(1e9);
-  float tMax = raySphereFar(p, s, RT);
-  vec3 od = vec3(0.0);
-  const int M = 10;
-  for (int j = 0; j < M; j++) {
-    float u0 = float(j) / float(M);
-    float u1 = float(j + 1) / float(M);
-    float t0 = tMax * u0 * u0;
-    float t1 = tMax * u1 * u1;
-    od += densities(p + s * (0.5 * (t0 + t1))) * (t1 - t0);
-  }
-  return od;
-}
-vec3 extinction(vec3 od) {
-  return uBetaR * od.x + vec3(uBetaMe * od.y) + uBetaO * od.z;
-}
-
-void main() {
-  float az = (vUv.x - 0.5) * 2.0 * PI;
-  float v = vUv.y;
-  float el = v * v * 0.5 * PI;
-  vec3 dir = vec3(sin(az) * cos(el), sin(el), -cos(az) * cos(el));
-  vec3 o = vec3(0.0, RG + ${VIEW_H.toFixed(1)}, 0.0);
-  float tMax = raySphereFar(o, dir, RT);
-  const int N = 40;
-  vec3 odV = vec3(0.0);
-  vec3 sumR = vec3(0.0);
-  vec3 sumM = vec3(0.0);
-  vec3 sumMS = vec3(0.0);
-  for (int i = 0; i < N; i++) {
-    float u0 = float(i) / float(N);
-    float u1 = float(i + 1) / float(N);
-    float t0 = tMax * u0 * u0;
-    float t1 = tMax * u1 * u1;
-    float dt = t1 - t0;
-    vec3 p = o + dir * (0.5 * (t0 + t1));
-    vec3 dens = densities(p) * dt;
-    odV += dens * 0.5;
-    vec3 Tv = exp(-extinction(odV));
-    odV += dens * 0.5;
-    vec3 odS = opticalToSun(p, uSun);
-    vec3 Ts = exp(-extinction(odS));
-    sumR += dens.x * Tv * Ts;
-    sumM += dens.y * Tv * Ts;
-    // multiple scattering: light that has been scattered at least once is spread nearly isotropically;
-    // approximate its source with the sky-irradiance proxy Ts·(1 - T_zenith) at the sample
-    float sunUp = clamp(uSun.y * 4.0 + 0.35, 0.0, 1.0);
-    sumMS += (uBetaR * dens.x + vec3(uBetaMs * dens.y)) * Tv * mix(vec3(0.25), Ts, 0.6) * sunUp;
-  }
-  float mu = dot(dir, uSun);
-  float pr = 3.0 / (16.0 * PI) * (1.0 + mu * mu);
-  float g = uMieG;
-  float pm = 3.0 / (8.0 * PI) * ((1.0 - g * g) * (1.0 + mu * mu)) / ((2.0 + g * g) * pow(max(1.0 + g * g - 2.0 * g * mu, 1e-4), 1.5));
-  vec3 L = uSunE * (sumR * uBetaR * pr + sumM * uBetaMs * pm + sumMS * uMulti * (1.0 / (4.0 * PI)));
-  // twilight glow + airglow near the horizon (artistic, small)
-  L += uGlow * (0.35 + 0.65 * exp(-el * 9.0));
-  // overcast: the diffuse luminance distribution under a closed cloud deck (zenith ≈ 3× horizon)
-  // under a closed deck the low sky is the haze lit by the deck: only mildly darker than the zenith
-  vec3 Lo = uOvercastCol * (0.72 + 0.28 * sin(el));
-  L = mix(L, Lo, uOvercast);
-  // night: scotopic (Purkinje) shift — moonlit skies read desaturated blue, not as a dim sunset
-  float lumL = dot(L, vec3(0.2126, 0.7152, 0.0722));
-  L = mix(L, lumL * vec3(0.6, 0.82, 1.2), uNight);
-  gl_FragColor = vec4(L, 1.0);
-}
-`;
-
-const VERT = /* glsl */ `
-varying vec2 vUv;
-void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }
-`;
-
-export class Atmosphere {
-  readonly target: THREE.WebGLRenderTarget;
-  private readonly quad: FullScreenQuad;
-  private readonly material: THREE.ShaderMaterial;
-
-  constructor() {
-    this.target = new THREE.WebGLRenderTarget(LUT_W, LUT_H, {
-      type: THREE.HalfFloatType,
-      format: THREE.RGBAFormat,
-      depthBuffer: false,
-      stencilBuffer: false,
-      generateMipmaps: false,
-      minFilter: THREE.LinearFilter,
-      magFilter: THREE.LinearFilter,
-      wrapS: THREE.RepeatWrapping,
-      wrapT: THREE.ClampToEdgeWrapping,
-    });
-    this.target.texture.name = 'env.skyLUT';
-    this.material = new THREE.ShaderMaterial({
-      name: 'env.skyLUT',
-      vertexShader: VERT,
-      fragmentShader: LUT_FRAG,
-      uniforms: {
-        uSun: { value: new THREE.Vector3(0, 1, 0) },
-        uBetaR: { value: new THREE.Vector3() },
-        uBetaMs: { value: 0 },
-        uBetaMe: { value: 0 },
-        uBetaO: { value: new THREE.Vector3() },
-        uMieG: { value: 0.8 },
-        uSunE: { value: new THREE.Vector3(1, 1, 1) },
-        uMulti: { value: 0.3 },
-        uGlow: { value: new THREE.Vector3() },
-        uOvercast: { value: 0 },
-        uOvercastCol: { value: new THREE.Vector3() },
-        uNight: { value: 0 },
-      },
-      depthTest: false,
-      depthWrite: false,
-    });
-    this.quad = new FullScreenQuad(this.material);
-  }
-
-  get texture(): THREE.Texture {
-    return this.target.texture;
-  }
-
-  /** Bake the LUT for a light direction and irradiance (our radiance units). */
-  bake(
-    renderer: THREE.WebGLRenderer,
-    c: AtmosphereCoeffs,
-    sunDir: THREE.Vector3,
-    sunE: THREE.Vector3,
-    multi: number,
-    glow: THREE.Vector3,
-    overcast = 0,
-    overcastCol: THREE.Vector3 = new THREE.Vector3(),
-    night = 0,
-  ): void {
-    const u = this.material.uniforms;
-    u.uNight.value = night;
-    u.uOvercast.value = overcast;
-    u.uOvercastCol.value.copy(overcastCol);
-    u.uSun.value.copy(sunDir);
-    u.uBetaR.value.copy(c.betaR);
-    u.uBetaMs.value = c.betaMs;
-    u.uBetaMe.value = c.betaMe;
-    u.uBetaO.value.copy(c.betaO);
-    u.uMieG.value = c.mieG;
-    u.uSunE.value.copy(sunE);
-    u.uMulti.value = multi;
-    u.uGlow.value.copy(glow);
-    const prev = renderer.getRenderTarget();
-    renderer.setRenderTarget(this.target);
-    this.quad.render(renderer);
-    renderer.setRenderTarget(prev);
-  }
-
-  dispose(): void {
-    this.target.dispose();
-    this.material.dispose();
-    this.quad.dispose();
-  }
-}
-
+const _ts = new Vector3();
 /**
- * CPU estimate of the sky radiance in a direction (single scattering, coarse) — used to derive the
- * hemisphere fill colours so they stay consistent with the baked LUT.
+ * CPU estimate of the clear-sky radiance in a direction (single scattering + the former cheap multiple-scattering
+ * proxy) — used for the ambient / haze reference terms so they stay consistent with the baked LUT.
  */
-export function skyRadianceCPU(
-  c: AtmosphereCoeffs,
-  dir: THREE.Vector3,
-  sun: THREE.Vector3,
-  sunE: THREE.Vector3,
-  multi: number,
-  out: THREE.Vector3,
-): THREE.Vector3 {
+export function skyRadianceCPU(c: AtmosphereCoeffs, dir: Vector3, sun: Vector3, sunE: Vector3, multi: number, out: Vector3): Vector3 {
   const oy = RG + VIEW_H;
   const tMax = raySphere(0, oy, 0, dir.x, dir.y, dir.z, RT);
   const n = 24;
   let odVR = 0;
   let odVM = 0;
   let odVO = 0;
-  const sR = [0, 0, 0];
-  let sM0 = 0;
-  let sM1 = 0;
-  let sM2 = 0;
-  const ms = [0, 0, 0];
-  const ts = new THREE.Vector3();
+  let sR0 = 0, sR1 = 0, sR2 = 0, sM0 = 0, sM1 = 0, sM2 = 0, ms0 = 0, ms1 = 0, ms2 = 0;
   const sunUp = Math.min(1, Math.max(0, sun.y * 4 + 0.35));
   for (let i = 0; i < n; i++) {
     const t0 = tMax * (i / n) ** 2;
@@ -322,34 +120,326 @@ export function skyRadianceCPU(
     odVR += dR * 0.5;
     odVM += dM * 0.5;
     odVO += dO * 0.5;
-    const tv = [
-      Math.exp(-(c.betaR.x * odVR + c.betaMe * odVM + c.betaO.x * odVO)),
-      Math.exp(-(c.betaR.y * odVR + c.betaMe * odVM + c.betaO.y * odVO)),
-      Math.exp(-(c.betaR.z * odVR + c.betaMe * odVM + c.betaO.z * odVO)),
-    ];
+    const tv0 = Math.exp(-(c.betaR.x * odVR + c.betaMe * odVM + c.betaO.x * odVO));
+    const tv1 = Math.exp(-(c.betaR.y * odVR + c.betaMe * odVM + c.betaO.y * odVO));
+    const tv2 = Math.exp(-(c.betaR.z * odVR + c.betaMe * odVM + c.betaO.z * odVO));
     odVR += dR * 0.5;
     odVM += dM * 0.5;
     odVO += dO * 0.5;
-    transmittance(c, sun, Math.max(0, h), ts);
-    const tsa = [ts.x, ts.y, ts.z];
-    const br = [c.betaR.x, c.betaR.y, c.betaR.z];
-    for (let k = 0; k < 3; k++) {
-      sR[k] += dR * tv[k] * tsa[k];
-      ms[k] += (br[k] * dR + c.betaMs * dM) * tv[k] * (0.25 * 0.4 + tsa[k] * 0.6) * sunUp;
-    }
-    sM0 += dM * tv[0] * tsa[0];
-    sM1 += dM * tv[1] * tsa[1];
-    sM2 += dM * tv[2] * tsa[2];
+    transmittance(c, sun, Math.max(0, h), _ts);
+    sR0 += dR * tv0 * _ts.x;
+    sR1 += dR * tv1 * _ts.y;
+    sR2 += dR * tv2 * _ts.z;
+    sM0 += dM * tv0 * _ts.x;
+    sM1 += dM * tv1 * _ts.y;
+    sM2 += dM * tv2 * _ts.z;
+    ms0 += (c.betaR.x * dR + c.betaMs * dM) * tv0 * (0.1 + _ts.x * 0.6) * sunUp;
+    ms1 += (c.betaR.y * dR + c.betaMs * dM) * tv1 * (0.1 + _ts.y * 0.6) * sunUp;
+    ms2 += (c.betaR.z * dR + c.betaMs * dM) * tv2 * (0.1 + _ts.z * 0.6) * sunUp;
   }
   const mu = dir.dot(sun);
   const pr = (3 / (16 * Math.PI)) * (1 + mu * mu);
   const g = c.mieG;
-  const pm =
-    ((3 / (8 * Math.PI)) * ((1 - g * g) * (1 + mu * mu))) / ((2 + g * g) * Math.pow(Math.max(1 + g * g - 2 * g * mu, 1e-4), 1.5));
+  const pm = ((3 / (8 * Math.PI)) * ((1 - g * g) * (1 + mu * mu))) / ((2 + g * g) * Math.pow(Math.max(1 + g * g - 2 * g * mu, 1e-4), 1.5));
   const k4 = multi / (4 * Math.PI);
   return out.set(
-    sunE.x * (sR[0] * c.betaR.x * pr + sM0 * c.betaMs * pm + ms[0] * k4),
-    sunE.y * (sR[1] * c.betaR.y * pr + sM1 * c.betaMs * pm + ms[1] * k4),
-    sunE.z * (sR[2] * c.betaR.z * pr + sM2 * c.betaMs * pm + ms[2] * k4),
+    sunE.x * (sR0 * c.betaR.x * pr + sM0 * c.betaMs * pm + ms0 * k4),
+    sunE.y * (sR1 * c.betaR.y * pr + sM1 * c.betaMs * pm + ms1 * k4),
+    sunE.z * (sR2 * c.betaR.z * pr + sM2 * c.betaMs * pm + ms2 * k4),
   );
+}
+
+// ─────────────────────────────────────────────────────────────── GPU bake
+
+function makeParams() {
+  return {
+    /** xyz: Rayleigh scattering, w: Mie scattering */
+    betaR: { value: new Vector4() },
+    /** xyz: ozone absorption, w: Mie extinction */
+    betaO: { value: new Vector4() },
+    /** xyz: sun direction, w: Mie g */
+    sun: { value: new Vector4(0, 1, 0, 0.8) },
+    /** rgb: sun irradiance scale (radiance units), w: multiple-scattering scale */
+    sunE: { value: new Vector4(1, 1, 1, 1) },
+    /** rgb: twilight glow, w: overcast mix */
+    glow: { value: new Vector4() },
+    /** rgb: overcast zenith luminance colour, w: night (Purkinje) mix */
+    ovCol: { value: new Vector4() },
+  };
+}
+
+const ATMO_COMMON = (P: Params<ReturnType<typeof makeParams>>) => /* wgsl */ `
+${P.decl(0, 0, 'P')}
+const RG: f32 = ${RG.toFixed(1)};
+const RT: f32 = ${RT.toFixed(1)};
+const HR: f32 = ${HR.toFixed(1)};
+const HM: f32 = ${HM.toFixed(1)};
+const PI: f32 = 3.14159265359;
+
+fn raySphereFar(o: vec3f, d: vec3f, r: f32) -> f32 {
+  let b = dot(o, d);
+  let c = dot(o, o) - r * r;
+  let disc = b * b - c;
+  if (disc < 0.0) { return -1.0; }
+  return -b + sqrt(disc);
+}
+/** Distance to the ground along d, or -1. */
+fn rayGround(o: vec3f, d: vec3f) -> f32 {
+  let b = dot(o, d);
+  let c = dot(o, o) - RG * RG;
+  let disc = b * b - c;
+  if (b >= 0.0 || disc < 0.0) { return -1.0; }
+  return -b - sqrt(disc);
+}
+fn densities(h: f32) -> vec3f {
+  return vec3f(exp(-h / HR), exp(-h / HM), max(0.0, 1.0 - abs(h - 25000.0) / 15000.0));
+}
+fn extinction(d: vec3f) -> vec3f {
+  return P.betaR.xyz * d.x + vec3f(P.betaO.w * d.y) + P.betaO.xyz * d.z;
+}
+`;
+
+const TRANS_LOOKUP = /* wgsl */ `
+fn transUV(r: f32, mu: f32) -> vec2f {
+  let H = sqrt(RT * RT - RG * RG);
+  let rho = sqrt(max(r * r - RG * RG, 0.0));
+  let disc = r * r * (mu * mu - 1.0) + RT * RT;
+  let d = max(0.0, -r * mu + sqrt(max(disc, 0.0)));
+  let dmin = RT - r;
+  let dmax = rho + H;
+  return vec2f((d - dmin) / max(dmax - dmin, 1.0), rho / H);
+}
+/** Transmittance from p to space toward s (0 in the planet's shadow). */
+fn transToSun(p: vec3f, s: vec3f) -> vec3f {
+  let r = length(p);
+  let mu = dot(p, s) / r;
+  let b = r * mu;
+  let c = r * r - RG * RG;
+  if (b < 0.0 && b * b - c > 0.0) { return vec3f(0.0); }
+  let uv = clamp(transUV(r, mu), vec2f(0.5 / 256.0, 0.5 / 64.0), vec2f(1.0 - 0.5 / 256.0, 1.0 - 0.5 / 64.0));
+  return textureSampleLevel(tTrans, sLin, uv, 0.0).rgb;
+}
+`;
+
+function transmittanceWGSL(P: Params<ReturnType<typeof makeParams>>): string {
+  return /* wgsl */ `
+${ATMO_COMMON(P)}
+@group(0) @binding(1) var dst: texture_storage_2d<rgba16float, write>;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let sz = textureDimensions(dst);
+  if (id.x >= sz.x || id.y >= sz.y) { return; }
+  let uv = (vec2f(id.xy) + 0.5) / vec2f(sz);
+  let H = sqrt(RT * RT - RG * RG);
+  let rho = H * uv.y;
+  let r = sqrt(rho * rho + RG * RG);
+  let dmin = RT - r;
+  let dmax = rho + H;
+  let d = dmin + uv.x * (dmax - dmin);
+  let mu = clamp(select((H * H - rho * rho - d * d) / (2.0 * r * d), 1.0, d < 1.0), -1.0, 1.0);
+  let dir = vec3f(sqrt(max(1.0 - mu * mu, 0.0)), mu, 0.0);
+  let o = vec3f(0.0, r, 0.0);
+  var od = vec3f(0.0);
+  let N = 40;
+  for (var i = 0; i < N; i++) {
+    let t0 = d * f32(i) / f32(N);
+    let t1 = d * f32(i + 1) / f32(N);
+    od += densities(length(o + dir * (0.5 * (t0 + t1))) - RG) * (t1 - t0);
+  }
+  textureStore(dst, id.xy, vec4f(exp(-extinction(od)), 1.0));
+}`;
+}
+
+function multiScatterWGSL(P: Params<ReturnType<typeof makeParams>>): string {
+  return /* wgsl */ `
+${ATMO_COMMON(P)}
+@group(0) @binding(1) var dst: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var tTrans: texture_2d<f32>;
+@group(0) @binding(3) var sLin: sampler;
+${TRANS_LOOKUP}
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let sz = textureDimensions(dst);
+  if (id.x >= sz.x || id.y >= sz.y) { return; }
+  let uv = (vec2f(id.xy) + 0.5) / vec2f(sz);
+  let mus = uv.x * 2.0 - 1.0;
+  let h = max(uv.y * (RT - RG), 10.0);
+  let o = vec3f(0.0, RG + h, 0.0);
+  let sun = vec3f(sqrt(max(1.0 - mus * mus, 0.0)), mus, 0.0);
+  var L2 = vec3f(0.0);
+  var fms = vec3f(0.0);
+  let SQ = 8;
+  for (var j = 0; j < SQ; j++) {
+    for (var i = 0; i < SQ; i++) {
+      let ct = 1.0 - 2.0 * (f32(j) + 0.5) / f32(SQ);
+      let st = sqrt(max(1.0 - ct * ct, 0.0));
+      let ph = 2.0 * PI * (f32(i) + 0.5) / f32(SQ);
+      let d = vec3f(cos(ph) * st, ct, sin(ph) * st);
+      let tg = rayGround(o, d);
+      let tMax = select(raySphereFar(o, d, RT), tg, tg > 0.0);
+      var T = vec3f(1.0);
+      var L = vec3f(0.0);
+      var F = vec3f(0.0);
+      let NS = 20;
+      let dt = tMax / f32(NS);
+      for (var k = 0; k < NS; k++) {
+        let p = o + d * ((f32(k) + 0.5) * dt);
+        let dn = densities(length(p) - RG);
+        let ss = P.betaR.xyz * dn.x + vec3f(P.betaR.w * dn.y);
+        let st2 = max(extinction(dn), vec3f(1e-12));
+        let Ts = transToSun(p, sun);
+        let Tk = exp(-st2 * dt);
+        let integ = (vec3f(1.0) - Tk) / st2;
+        L += T * ss * Ts * (1.0 / (4.0 * PI)) * integ;
+        F += T * ss * integ;
+        T *= Tk;
+      }
+      if (tg > 0.0) {
+        // the sea below: dark, slightly diffuse (albedo ~0.06)
+        let pg = o + d * tg;
+        let n = normalize(pg);
+        L += T * transToSun(pg, sun) * max(dot(n, sun), 0.0) * (0.06 / PI);
+      }
+      L2 += L / f32(SQ * SQ);
+      fms += F / f32(SQ * SQ);
+    }
+  }
+  let psi = L2 / max(vec3f(1.0) - fms, vec3f(1e-3));
+  textureStore(dst, id.xy, vec4f(psi, 1.0));
+}`;
+}
+
+function skyViewWGSL(P: Params<ReturnType<typeof makeParams>>): string {
+  return /* wgsl */ `
+${ATMO_COMMON(P)}
+@group(0) @binding(1) var dst: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var tTrans: texture_2d<f32>;
+@group(0) @binding(3) var sLin: sampler;
+@group(0) @binding(4) var tMS: texture_2d<f32>;
+${TRANS_LOOKUP}
+fn msAt(h: f32, mus: f32) -> vec3f {
+  let uv = clamp(vec2f(mus * 0.5 + 0.5, h / (RT - RG)), vec2f(0.5 / 32.0), vec2f(1.0 - 0.5 / 32.0));
+  return textureSampleLevel(tMS, sLin, uv, 0.0).rgb;
+}
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let sz = textureDimensions(dst);
+  if (id.x >= sz.x || id.y >= sz.y) { return; }
+  let uv = (vec2f(id.xy) + 0.5) / vec2f(sz);
+  let az = (uv.x - 0.5) * 2.0 * PI;
+  let v = uv.y;
+  let el = v * v * 0.5 * PI;
+  let dir = vec3f(sin(az) * cos(el), sin(el), -cos(az) * cos(el));
+  let o = vec3f(0.0, RG + ${VIEW_H.toFixed(1)}, 0.0);
+  let sun = P.sun.xyz;
+  let tMax = raySphereFar(o, dir, RT);
+  let mu = dot(dir, sun);
+  let pr = 3.0 / (16.0 * PI) * (1.0 + mu * mu);
+  let g = P.sun.w;
+  let pm = 3.0 / (8.0 * PI) * ((1.0 - g * g) * (1.0 + mu * mu)) / ((2.0 + g * g) * pow(max(1.0 + g * g - 2.0 * g * mu, 1e-4), 1.5));
+  var T = vec3f(1.0);
+  var L = vec3f(0.0);
+  let N = 48;
+  for (var i = 0; i < N; i++) {
+    let u0 = f32(i) / f32(N);
+    let u1 = f32(i + 1) / f32(N);
+    let t0 = tMax * u0 * u0;
+    let t1 = tMax * u1 * u1;
+    let dt = t1 - t0;
+    let p = o + dir * (0.5 * (t0 + t1));
+    let r = length(p);
+    let dn = densities(r - RG);
+    let sR = P.betaR.xyz * dn.x;
+    let sM = vec3f(P.betaR.w * dn.y);
+    let st = max(extinction(dn), vec3f(1e-12));
+    let Ts = transToSun(p, sun);
+    let S = (sR * pr + sM * pm) * Ts + (sR + sM) * msAt(r - RG, dot(p, sun) / r) * P.sunE.w;
+    let Tk = exp(-st * dt);
+    L += T * S * (vec3f(1.0) - Tk) / st;
+    T *= Tk;
+  }
+  L *= P.sunE.rgb;
+  // twilight glow + airglow near the horizon (artistic, small)
+  L += P.glow.rgb * (0.35 + 0.65 * exp(-el * 9.0));
+  // overcast: the diffuse luminance distribution under a closed cloud deck
+  let Lo = P.ovCol.rgb * (0.72 + 0.28 * sin(el));
+  L = mix(L, Lo, P.glow.w);
+  // night: scotopic (Purkinje) shift — moonlit skies read desaturated blue, not as a dim sunset
+  let lumL = dot(L, vec3f(0.2126, 0.7152, 0.0722));
+  L = mix(L, lumL * vec3f(0.6, 0.82, 1.2), P.ovCol.w);
+  textureStore(dst, id.xy, vec4f(L, 1.0));
+}`;
+}
+
+export class Atmosphere {
+  /** 2-layer array: 0 = clear sky-view LUT, 1 = sky with the 2D cloud deck (IBL source). */
+  readonly sky: RenderTarget;
+  private readonly trans: RenderTarget;
+  private readonly ms: RenderTarget;
+  private readonly params: Params<ReturnType<typeof makeParams>>;
+  private readonly kTrans: ComputeKernel;
+  private readonly kMS: ComputeKernel;
+  private readonly kSky: ComputeKernel;
+  private readonly skyLayer0: GPUTextureView;
+
+  constructor(private readonly renderer: Renderer) {
+    const dev = renderer.device;
+    this.sky = storageTarget(SKY_W, SKY_H, 'rgba16float', { label: 'env.skyLUT', layers: 2 });
+    this.trans = storageTarget(256, 64, 'rgba16float', { label: 'env.transLUT' });
+    this.ms = storageTarget(32, 32, 'rgba16float', { label: 'env.msLUT' });
+    this.params = new Params(dev, 'AP', makeParams());
+    this.kTrans = kernel(renderer, transmittanceWGSL(this.params), 'main', 'env.atmoTrans');
+    this.kMS = kernel(renderer, multiScatterWGSL(this.params), 'main', 'env.atmoMS');
+    this.kSky = kernel(renderer, skyViewWGSL(this.params), 'main', 'env.atmoSky');
+    this.sky.ensure(dev);
+    this.skyLayer0 = this.sky.gpuColor[0].createView({ dimension: '2d', baseArrayLayer: 0, arrayLayerCount: 1, baseMipLevel: 0, mipLevelCount: 1 });
+  }
+
+  /** Record the LUT bakes for a light direction and irradiance (our radiance units) into the encoder. */
+  bake(
+    enc: GPUCommandEncoder,
+    c: AtmosphereCoeffs,
+    sunDir: Vector3,
+    sunE: Vector3,
+    multi: number,
+    glow: Vector3,
+    overcast: number,
+    overcastCol: Vector3,
+    night: number,
+  ): void {
+    const dev = this.renderer.device;
+    const u = this.params.u;
+    u.betaR.value.set(c.betaR.x, c.betaR.y, c.betaR.z, c.betaMs);
+    u.betaO.value.set(c.betaO.x, c.betaO.y, c.betaO.z, c.betaMe);
+    u.sun.value.set(sunDir.x, sunDir.y, sunDir.z, c.mieG);
+    u.sunE.value.set(sunE.x, sunE.y, sunE.z, multi * MS_PER_MULTI);
+    u.glow.value.set(glow.x, glow.y, glow.z, overcast);
+    u.ovCol.value.set(overcastCol.x, overcastCol.y, overcastCol.z, night);
+    this.params.upload();
+    const samp = linearSampler(this.renderer, false, false);
+    this.kTrans.dispatch(enc, [
+      { binding: 0, resource: { buffer: this.params.buffer } },
+      { binding: 1, resource: storageView(this.trans, dev) },
+    ], [256 / 8, 64 / 8]);
+    this.kMS.dispatch(enc, [
+      { binding: 0, resource: { buffer: this.params.buffer } },
+      { binding: 1, resource: storageView(this.ms, dev) },
+      { binding: 2, resource: sampleView(this.trans, dev) },
+      { binding: 3, resource: samp },
+    ], [32 / 8, 32 / 8]);
+    this.kSky.dispatch(enc, [
+      { binding: 0, resource: { buffer: this.params.buffer } },
+      { binding: 1, resource: this.skyLayer0 },
+      { binding: 2, resource: sampleView(this.trans, dev) },
+      { binding: 3, resource: samp },
+      { binding: 4, resource: sampleView(this.ms, dev) },
+    ], [SKY_W / 8, SKY_H / 8]);
+  }
+
+  dispose(): void {
+    this.sky.dispose();
+    this.trans.dispose();
+    this.ms.dispose();
+    this.params.destroy();
+  }
 }

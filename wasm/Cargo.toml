@@ -1,0 +1,23 @@
+[package]
+name = "steelwake-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "STEELWAKE procedural generation (fortress headland SDF + surface nets) for WebAssembly"
+
+# No dependencies on purpose: #![no_std] + `alloc`, a tiny bump allocator and a C ABI (see src/lib.rs).
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true
+
+[profile.dev]
+panic = "abort"

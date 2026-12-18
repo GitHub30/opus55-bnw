@@ -10,7 +10,7 @@
  *   A.muzzle(0, rec, [1.6, 0, 0], [1, 0, 0]);  // locator in the current frame of `rec`
  *   return A.build();
  */
-import * as THREE from 'three';
+import { Box3, Euler, Matrix4, Quaternion, Vector3 } from '../../../gpu';
 import type { LocatorDesc, MaterialKey, ModelDesc, ModelNodeDesc } from '../../contracts';
 import type { UnitTypeId } from '../../../game/ids';
 import { MOUNTS } from '../../../game/mounts';
@@ -156,18 +156,18 @@ export class ModelAssembler {
   }
 
   /** World (model-space) rest matrices of every node. */
-  restMatrices(): THREE.Matrix4[] {
-    const out: THREE.Matrix4[] = [];
-    const e = new THREE.Euler();
-    const q = new THREE.Quaternion();
-    const s = new THREE.Vector3(1, 1, 1);
-    const p = new THREE.Vector3();
+  restMatrices(): Matrix4[] {
+    const out: Matrix4[] = [];
+    const e = new Euler();
+    const q = new Quaternion();
+    const s = new Vector3(1, 1, 1);
+    const p = new Vector3();
     for (const n of this.nodes) {
       const r = n.opts.rotation ?? [0, 0, 0];
       e.set(r[0], r[1], r[2], 'XYZ');
       q.setFromEuler(e);
       p.set(n.position[0], n.position[1], n.position[2]);
-      const local = new THREE.Matrix4().compose(p, q, s);
+      const local = new Matrix4().compose(p, q, s);
       out.push(n.parent >= 0 ? out[n.parent].clone().multiply(local) : local);
     }
     return out;
@@ -175,8 +175,8 @@ export class ModelAssembler {
 
   build(): ModelDesc {
     const mats = this.restMatrices();
-    const box = new THREE.Box3();
-    const v = new THREE.Vector3();
+    const box = new Box3();
+    const v = new Vector3();
     let triangles = 0;
     const nodes: ModelNodeDesc[] = this.nodes.map((n, ni) => {
       const parts: ModelNodeDesc['parts'] = [];
@@ -198,7 +198,7 @@ export class ModelAssembler {
       if (n.opts.spinSpeed !== undefined) d.spinSpeed = n.opts.spinSpeed;
       return d;
     });
-    if (box.isEmpty()) box.set(new THREE.Vector3(), new THREE.Vector3());
+    if (box.isEmpty()) box.set(new Vector3(), new Vector3());
     const desc: ModelDesc = {
       id: this.id,
       lod: this.lod,

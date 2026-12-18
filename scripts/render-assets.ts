@@ -1,5 +1,5 @@
 /**
- * Renders the marketing / PWA image assets from the real game (headless Chromium + SwiftShader WebGL2).
+ * Renders the marketing / PWA image assets from the real game (headless Chromium, WebGPU on SwiftShader Vulkan).
  *
  *   npx tsx scripts/render-assets.ts [--only=thumbs,hero,og,shots] [--port=5190] [--keep=dir]
  *
@@ -35,7 +35,18 @@ const ONLY = new Set((args.only ?? 'thumbs,hero,og,shots').split(','));
 const PORT = Number(args.port ?? 5190);
 const KEEP = args.keep ? resolve(args.keep) : null;
 const BASE = `http://127.0.0.1:${PORT}`;
-const LAUNCH_ARGS = ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--enable-webgl', '--autoplay-policy=no-user-gesture-required'];
+// WebGPU in headless Chromium: SwiftShader Vulkan for both WebGPU and the compositor (without the Vulkan/ANGLE
+// flags, presenting a WebGPU canvas drops the GPU instance).
+const LAUNCH_ARGS = [
+  '--enable-unsafe-webgpu',
+  '--enable-features=Vulkan',
+  '--use-vulkan=swiftshader',
+  '--use-angle=vulkan',
+  '--use-webgpu-adapter=swiftshader',
+  '--disable-vulkan-fallback-to-gl-for-testing',
+  '--ignore-gpu-blocklist',
+  '--autoplay-policy=no-user-gesture-required',
+];
 
 /**
  * Cinematic stills (attract battle; zoom 1 = the in-game default framing). Tuned by looking at the renders:

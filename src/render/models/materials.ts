@@ -14,27 +14,33 @@
  *   import { registerMaterial } from '../materials';
  *   registerMaterial({
  *     key: 'canopy', teamVariant: false, desc: 'aircraft canopy glass',
- *     create: (ctx, team) => new THREE.MeshPhysicalMaterial({ color: 0x223344, roughness: 0.05, … }),
+ *     create: (ctx, team) => new PhysicalMaterial({ color: 0x223344, roughness: 0.05, clearcoat: 1, … }),
  *   });
  *
  * `ctx.tex` gives access to the shared procedural textures (see textures.ts), `ctx.paint(team)` to the
  * livery colours. UV convention for tiled maps: 1 uv = 1 world unit (see geom/builder.ts); use
  * `ctx.tiled(name, team)` to get a texture view with the right repeat for that convention.
+ *
+ * These are plain src/gpu Standard/Physical materials (usable on any part geometry). The unit renderer
+ * derives instanced variants from them (unitMaterials.ts: per-node instancing, scorch / hit flash,
+ * waterline wetness) and folds every untextured opaque key into one per-team palette material, so a
+ * material's parameters (color, roughness, metalness, emissive, clearcoat, envMapIntensity) are read
+ * when a model is first instanced — change them before that, not later.
  */
-import * as THREE from 'three';
+import { Color, FrontSide, PhysicalMaterial, StandardMaterial, Vector2, type Material, type PhysicalMaterialParameters, type Renderer, type StandardMaterialParameters, type Texture } from '../../gpu';
 import type { MaterialKey, QualitySettings } from '../contracts';
 import type { Team } from '../../game/ids';
 import { createTextureLibrary, LIVERY, TILE, type Livery, type TexName, type TextureLibrary } from './textures';
 import { CARRIER_DECK } from './ships/carrierDeck';
 
 export interface MaterialContext {
-  renderer: THREE.WebGLRenderer | null;
+  renderer: Renderer | null;
   quality: QualitySettings;
   tex: TextureLibrary;
   anisotropy: number;
   paint(team: Team): Livery;
   /** View of a plate texture with repeat for the world-unit UV convention. */
-  tiled(name: TexName, team: Team): THREE.Texture;
+  tiled(name: TexName, team: Team): Texture;
 }
 
 export interface MaterialDef {
@@ -42,7 +48,7 @@ export interface MaterialDef {
   /** True if each team gets its own instance (paint schemes). */
   teamVariant: boolean;
   desc: string;
-  create(ctx: MaterialContext, team: Team): THREE.Material;
+  create(ctx: MaterialContext, team: Team): Material;
 }
 
 const DEFS = new Map<MaterialKey, MaterialDef>();
@@ -57,10 +63,13 @@ export function materialDocs(): { key: string; teamVariant: boolean; desc: strin
   return [...DEFS.values()].map((d) => ({ key: d.key, teamVariant: d.teamVariant, desc: d.desc }));
 }
 
-const C = (hex: number) => new THREE.Color(hex);
+const C = (hex: number) => new Color(hex);
 
-function std(p: THREE.MeshStandardMaterialParameters): THREE.MeshStandardMaterial {
-  return new THREE.MeshStandardMaterial(p);
+function std(p: StandardMaterialParameters): StandardMaterial {
+  return new StandardMaterial(p);
+}
+function phys(p: PhysicalMaterialParameters): PhysicalMaterial {
+  return new PhysicalMaterial(p);
 }
 
 const tileOf = (name: TexName): readonly [number, number] =>
@@ -78,7 +87,7 @@ registerMaterial({
       color: 0xffffff,
       map: ctx.tiled('hullAlbedo', team),
       normalMap: ctx.tiled('hullNormal', team),
-      normalScale: new THREE.Vector2(0.9, 0.9),
+      normalScale: new Vector2(0.9, 0.9),
       roughnessMap: ctx.tiled('hullORM', team),
       aoMap: ctx.tiled('hullORM', team),
       aoMapIntensity: 0.8,
@@ -96,7 +105,7 @@ registerMaterial({
       color: 0xffffff,
       map: ctx.tiled('bottomAlbedo', 0),
       normalMap: ctx.tiled('hullNormal', 0),
-      normalScale: new THREE.Vector2(0.7, 0.7),
+      normalScale: new Vector2(0.7, 0.7),
       roughnessMap: ctx.tiled('hullORM', 0),
       roughness: 1.25,
       metalness: 0.0,
@@ -111,7 +120,7 @@ registerMaterial({
       name: 'bootTop',
       color: 0x0d0e0f,
       normalMap: ctx.tiled('hullNormal', 0),
-      normalScale: new THREE.Vector2(0.7, 0.7),
+      normalScale: new Vector2(0.7, 0.7),
       roughnessMap: ctx.tiled('hullORM', 0),
       roughness: 1.05,
       metalness: 0.05,
@@ -127,7 +136,7 @@ registerMaterial({
       color: 0xffffff,
       map: ctx.tiled('superAlbedo', team),
       normalMap: ctx.tiled('superNormal', team),
-      normalScale: new THREE.Vector2(0.8, 0.8),
+      normalScale: new Vector2(0.8, 0.8),
       roughnessMap: ctx.tiled('superORM', team),
       aoMap: ctx.tiled('superORM', team),
       aoMapIntensity: 0.7,
@@ -157,7 +166,7 @@ registerMaterial({
       color: C(ctx.paint(team).deck),
       map: ctx.tiled('deckAlbedo', team),
       normalMap: ctx.tiled('deckNormal', team),
-      normalScale: new THREE.Vector2(0.9, 0.9),
+      normalScale: new Vector2(0.9, 0.9),
       roughnessMap: ctx.tiled('deckORM', team),
       aoMap: ctx.tiled('deckORM', team),
       aoMapIntensity: 0.6,
@@ -177,7 +186,7 @@ registerMaterial({
       color: 0xffffff,
       map: ctx.tex.get('flightDeck', team),
       normalMap: ctx.tex.view('deckNormal', team, dx, dz),
-      normalScale: new THREE.Vector2(0.8, 0.8),
+      normalScale: new Vector2(0.8, 0.8),
       roughnessMap: ctx.tex.view('deckORM', team, dx, dz),
       roughness: 1,
       metalness: 0,
@@ -195,7 +204,8 @@ registerMaterial({
   teamVariant: true,
   desc: 'faction flag cloth (atlas cell "flag"/"ensign"); geometry should be double-sided',
   create: (ctx, team) =>
-    std({ name: `flag.${team}`, map: ctx.tex.get('markings', team), roughness: 0.85, metalness: 0, side: THREE.FrontSide }),
+    // woven bunting: soft sheen lobe at grazing angles
+    phys({ name: `flag.${team}`, map: ctx.tex.get('markings', team), roughness: 0.85, metalness: 0, sheen: 0.6, sheenColor: 0xffffff, sheenRoughness: 0.55, side: FrontSide }),
 });
 registerMaterial({
   key: 'markings',
@@ -235,8 +245,8 @@ registerMaterial({
 registerMaterial({
   key: 'glass',
   teamVariant: false,
-  desc: 'dark reflective bridge / window glass',
-  create: () => std({ name: 'glass', color: 0x0a1016, roughness: 0.04, metalness: 0.2, envMapIntensity: 1.6 }),
+  desc: 'dark reflective bridge / window glass (sharp clear-coat sky reflections over a tinted, slightly hazy pane)',
+  create: () => phys({ name: 'glass', color: 0x0a1016, roughness: 0.22, metalness: 0.1, clearcoat: 1, clearcoatRoughness: 0.03, envMapIntensity: 1.5 }),
 });
 registerMaterial({
   key: 'rubber',
@@ -247,20 +257,20 @@ registerMaterial({
 registerMaterial({
   key: 'radome',
   teamVariant: false,
-  desc: 'off-white fibreglass radomes and satcom domes',
-  create: () => std({ name: 'radome', color: 0xe3e1da, roughness: 0.5, metalness: 0 }),
+  desc: 'off-white fibreglass radomes and satcom domes (semi-gloss gel coat)',
+  create: () => phys({ name: 'radome', color: 0xe3e1da, roughness: 0.55, metalness: 0, clearcoat: 0.3, clearcoatRoughness: 0.3 }),
 });
 registerMaterial({
   key: 'white',
   teamVariant: false,
-  desc: 'white paint (life-raft canisters, boat hulls, markings geometry)',
-  create: () => std({ name: 'white', color: 0xd9d8d2, roughness: 0.55, metalness: 0 }),
+  desc: 'white paint / gel coat (life-raft canisters, boat hulls, markings geometry)',
+  create: () => phys({ name: 'white', color: 0xd9d8d2, roughness: 0.55, metalness: 0, clearcoat: 0.35, clearcoatRoughness: 0.25 }),
 });
 registerMaterial({
   key: 'bronze',
   teamVariant: false,
   desc: 'nickel-aluminium bronze propellers',
-  create: () => std({ name: 'bronze', color: 0xb58a55, roughness: 0.3, metalness: 1 }),
+  create: () => std({ name: 'bronze', color: 0xb58a55, roughness: 0.26, metalness: 1 }),
 });
 registerMaterial({
   key: 'soot',
@@ -283,8 +293,8 @@ registerMaterial({
 registerMaterial({
   key: 'orange',
   teamVariant: false,
-  desc: 'international orange (rescue boats, lifebuoys)',
-  create: () => std({ name: 'orange', color: 0xd4501c, roughness: 0.6, metalness: 0 }),
+  desc: 'international orange gel coat (rescue boats, lifebuoys)',
+  create: () => phys({ name: 'orange', color: 0xd4501c, roughness: 0.6, metalness: 0, clearcoat: 0.4, clearcoatRoughness: 0.2 }),
 });
 registerMaterial({
   key: 'yellow',
@@ -319,17 +329,17 @@ nav('lamp', 0xfff0c8, 'emissive warm lamp (searchlight lens, deck floodlight)');
 // ─────────────────────────────────────────────────────────────── library
 
 export interface MaterialLibrary {
-  get(key: MaterialKey, team: Team): THREE.Material;
-  all(): THREE.Material[];
+  get(key: MaterialKey, team: Team): Material;
+  all(): Material[];
   readonly textures: TextureLibrary;
   dispose(): void;
 }
 
-export function createMaterialLibrary(renderer: THREE.WebGLRenderer | null, quality: QualitySettings): MaterialLibrary {
-  const maxAniso = renderer ? renderer.capabilities.getMaxAnisotropy() : 1;
-  const anisotropy = Math.min(maxAniso, quality.level === 'low' ? 1 : quality.level === 'medium' ? 4 : 8);
+export function createMaterialLibrary(renderer: Renderer | null, quality: QualitySettings): MaterialLibrary {
+  // WebGPU guarantees anisotropic filtering up to 16× on every adapter
+  const anisotropy = quality.level === 'low' ? 2 : quality.level === 'medium' ? 4 : quality.level === 'high' ? 8 : 16;
   const tex = createTextureLibrary(quality, anisotropy);
-  const tiledCache = new Map<string, THREE.Texture>();
+  const tiledCache = new Map<string, Texture>();
   const ctx: MaterialContext = {
     renderer,
     quality,
@@ -348,8 +358,8 @@ export function createMaterialLibrary(renderer: THREE.WebGLRenderer | null, qual
       return t;
     },
   };
-  const cache = new Map<string, THREE.Material>();
-  const fallback = new Map<Team, THREE.Material>();
+  const cache = new Map<string, Material>();
+  const fallback = new Map<Team, Material>();
   return {
     textures: tex,
     get(key, team) {

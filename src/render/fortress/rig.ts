@@ -4,18 +4,18 @@
  * turrets, while every part still moves independently through its bone (yaw, pitch, recoil, spin,
  * hiding = scaling the base bone to ~0). Geometry is authored in each bone's rest frame.
  */
-import * as THREE from 'three';
+import { Bone, BufferAttribute, BufferGeometry, Material, Matrix4, Skeleton, SkinnedMesh, Uint16BufferAttribute } from '../../gpu';
 import { Batch, type AddOpts } from './geom';
 import type { MatKey } from './matset';
 
 export type RigKey = 'rigPaint' | 'rigSteel' | 'rigPlain';
 export const RIG_KEYS: RigKey[] = ['rigPaint', 'rigSteel', 'rigPlain'];
 
-const _m = new THREE.Matrix4();
+const _m = new Matrix4();
 
 export class Rig {
-  readonly root = new THREE.Bone();
-  readonly bones: THREE.Bone[] = [];
+  readonly root = new Bone();
+  readonly bones: Bone[] = [];
   readonly batches: Record<RigKey, Batch>;
   private dirty = true;
 
@@ -31,7 +31,7 @@ export class Rig {
 
   /** New bone under `parent` (index), local rest position + optional Y rotation. Returns its index. */
   bone(parent: number, x: number, y: number, z: number, ry = 0): number {
-    const b = new THREE.Bone();
+    const b = new Bone();
     b.position.set(x, y, z);
     b.rotation.y = ry;
     this.bones[parent].add(b);
@@ -40,7 +40,7 @@ export class Rig {
     return this.bones.length - 1;
   }
 
-  restWorld(i: number): THREE.Matrix4 {
+  restWorld(i: number): Matrix4 {
     if (this.dirty) {
       this.root.updateMatrixWorld(true);
       this.dirty = false;
@@ -49,7 +49,7 @@ export class Rig {
   }
 
   /** Add geometry expressed in bone `bi`'s rest frame (optionally transformed by `local`). */
-  add(key: RigKey, bi: number, geo: THREE.BufferGeometry, local: THREE.Matrix4 | null, o: AddOpts = {}): void {
+  add(key: RigKey, bi: number, geo: BufferGeometry, local: Matrix4 | null, o: AddOpts = {}): void {
     _m.copy(this.restWorld(bi));
     if (local) _m.multiply(local);
     this.batches[key].add(geo, _m, { ...o, extra: { skinIndex: [bi, 0, 0, 0], skinWeight: [1, 0, 0, 0] } });
@@ -61,23 +61,28 @@ export class Rig {
     return t;
   }
 
-  /** Build the skinned meshes (all sharing one skeleton). The root bone must be added to the scene graph by the caller. */
-  build(get: (k: MatKey) => THREE.Material, depth: THREE.Material): THREE.SkinnedMesh[] {
+  /**
+   * Build the skinned meshes (all sharing one skeleton; 'attached' bind with an identity bind matrix: the
+   * geometry is in rest world space and every vertex follows bone.matrixWorld × boneInverse). The renderer
+   * writes the bone matrices into the mesh's instance block, so the shadow pass (same material program,
+   * SHADOW_PASS variant) poses the parts identically. The root bone must be added to the scene graph by
+   * the caller.
+   */
+  build(get: (k: MatKey) => Material): SkinnedMesh[] {
     this.root.updateMatrixWorld(true);
-    const skeleton = new THREE.Skeleton(this.bones);
-    const out: THREE.SkinnedMesh[] = [];
+    const skeleton = new Skeleton(this.bones);
+    const out: SkinnedMesh[] = [];
     for (const k of RIG_KEYS) {
       const g = this.batches[k].build();
       if (!g) continue;
-      const si = g.getAttribute('skinIndex') as THREE.BufferAttribute;
-      g.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(Uint16Array.from(si.array as Float32Array), 4));
-      const mesh = new THREE.SkinnedMesh(g, get(k));
+      const si = g.getAttribute('skinIndex') as BufferAttribute;
+      g.setAttribute('skinIndex', new Uint16BufferAttribute(Uint16Array.from(si.array as Float32Array), 4));
+      const mesh = new SkinnedMesh(g, get(k));
       mesh.name = 'fortress.' + k;
-      mesh.bind(skeleton, new THREE.Matrix4());
+      mesh.bind(skeleton, new Matrix4());
       mesh.frustumCulled = false;
       mesh.castShadow = true;
       mesh.receiveShadow = true;
-      mesh.customDepthMaterial = depth;
       out.push(mesh);
     }
     return out;

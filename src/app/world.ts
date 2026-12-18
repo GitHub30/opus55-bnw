@@ -4,7 +4,7 @@
  *   events → muzzle flashes, explosions, splashes, audio, camera shake
  *   teams  → fortress turrets, fortress damage + fires
  */
-import * as THREE from 'three';
+import { Vector3 } from '../gpu';
 import type { Domain, ProjectileKind, Team, UnitTypeId } from '../game/ids';
 import { MOUNTS } from '../game/mounts';
 import type { ProjectileState, SimEvent, SimulationView, UnitState } from '../game/types';
@@ -95,11 +95,11 @@ const IMPACT_SIZE: Record<ProjectileKind, ExplosionSize> = {
 };
 const BOOM_SCALE: Record<ExplosionSize, number> = { small: 1, medium: 2.2, large: 4, huge: 7 };
 
-const _p = new THREE.Vector3();
-const _d = new THREE.Vector3();
-const _n = new THREE.Vector3();
-const _v = new THREE.Vector3();
-const _up = new THREE.Vector3(0, 1, 0);
+const _p = new Vector3();
+const _d = new Vector3();
+const _n = new Vector3();
+const _v = new Vector3();
+const _up = new Vector3(0, 1, 0);
 
 /** Visual offset that blends a projectile from its model muzzle into its simulated path. */
 interface ProjOffset {
@@ -177,7 +177,7 @@ export class WorldView {
           id: u.id,
           type: u.type,
           team: u.team,
-          position: new THREE.Vector3(u.x, u.y, u.z),
+          position: new Vector3(u.x, u.y, u.z),
           facing: u.facing,
           roll: 0,
           pitch: 0,

@@ -1,14 +1,24 @@
 /**
  * Distant scenery (cheap): an island chain and a mountainous far coastline along the horizon
  * (z ≈ −700 … −3000), a far lighthouse and a few tiny moored ships, all original. Vertex-coloured
- * heightfields (beach / scrub / forest / bare rock by height and slope) with a few large-scale tints;
- * aerial perspective comes from env.patchMaterial (applied by the integration). Nothing is placed in
- * the lane band (z > −600). Lights are night-only emissive points.
+ * heightfields (beach / scrub / forest / bare rock by height and slope) with a few large-scale tints; per
+ * pixel the land gets the terrain detail extension (relief normals, rock / vegetation / snow by slope and
+ * height) and every material gets the engine's aerial perspective (envFog). Nothing is placed in the lane
+ * band (z > −600). Lights are night-only emissive points that grow a little at night (glow stand-in) and
+ * blink where flagged. Three draw calls, no shadows.
  */
-import * as THREE from 'three';
-import type { FrameInfo, RenderDeps, SceneryVisual } from '../contracts';
+import { BasicMaterial, BufferAttribute, BufferGeometry, Color, Group, Mesh, StandardMaterial, type Material } from '../../gpu';
+import type { Environment, FrameInfo, RenderDeps, SceneryVisual } from '../contracts';
 import { Noise3, rng, smoothstep } from './noise';
-import { Batch, bbox, ccyl, clearPrimitiveCache, lathe, mat, setGeomLod, sphere } from './geom';
+import { Batch, bbox, ccyl, clearPrimitiveCache, lathe, mat, releaseGeometry, setGeomLod, sphere } from './geom';
+import { NightProbe } from './night';
+import { terrainExtension } from '../env/terrain';
+
+/** SceneryVisual + engine-specific extras (optional for the integration), see FortressVisualExt. */
+export interface SceneryVisualExt extends SceneryVisual {
+  useEnvironment(env: Environment | null): void;
+  setNight(k: number | null): void;
+}
 
 interface IslandSpec {
   x: number;
@@ -30,18 +40,21 @@ const ISLANDS: IslandSpec[] = [
   { x: -180, z: -760, rx: 46, rz: 28, h: 16, rough: 0.8, seed: 31 },
 ];
 
-const SAND = new THREE.Color(0.42, 0.37, 0.28);
-const SCRUB = new THREE.Color(0.17, 0.19, 0.1);
-const FOREST = new THREE.Color(0.07, 0.1, 0.055);
-const ROCK = new THREE.Color(0.24, 0.22, 0.2);
-const ROCK2 = new THREE.Color(0.33, 0.31, 0.28);
+const SAND = new Color(0.42, 0.37, 0.28);
+const SCRUB = new Color(0.17, 0.19, 0.1);
+const FOREST = new Color(0.07, 0.1, 0.055);
+const ROCK = new Color(0.24, 0.22, 0.2);
+const ROCK2 = new Color(0.33, 0.31, 0.28);
+
+const _c = new Color();
+const _rock = new Color();
 
 function shadeLand(col: Float32Array, i: number, y: number, slope: number, n: number, hMax: number): void {
-  const c = new THREE.Color();
+  const c = new Color();
   // vegetation on gentle slopes, rock on steep / high ground, sand at the waterline
   const veg = (1 - smoothstep(0.35, 0.65, slope)) * (1 - smoothstep(hMax * 0.7, hMax * 0.95, y));
   c.copy(SCRUB).lerp(FOREST, smoothstep(-0.2, 0.4, n));
-  const rock = ROCK.clone().lerp(ROCK2, smoothstep(-0.3, 0.5, n));
+  const rock = _rock.copy(ROCK).lerp(ROCK2, smoothstep(-0.3, 0.5, n));
   c.lerp(rock, 1 - veg);
   c.lerp(SAND, 1 - smoothstep(0.8, 3.2, y));
   col[i * 3] = c.r;
@@ -49,7 +62,7 @@ function shadeLand(col: Float32Array, i: number, y: number, slope: number, n: nu
   col[i * 3 + 2] = c.b;
 }
 
-function islandGeo(s: IslandSpec, noise: Noise3, res: number): THREE.BufferGeometry {
+function islandGeo(s: IslandSpec, noise: Noise3, res: number): BufferGeometry {
   const nx = res;
   const nz = Math.max(8, Math.round((res * s.rz) / s.rx));
   const x0 = s.x - s.rx * 1.25;
@@ -93,17 +106,17 @@ function islandGeo(s: IslandSpec, noise: Noise3, res: number): THREE.BufferGeome
       idx.push(a, c, b, b, c, d);
     }
   }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const g = new BufferGeometry();
+  g.setAttribute('position', new BufferAttribute(pos, 3));
   g.setIndex(idx);
   g.computeVertexNormals();
-  const nor = g.getAttribute('normal') as THREE.BufferAttribute;
+  const nor = g.getAttribute('normal') as BufferAttribute;
   for (let o = 0; o < nx * nz; o++) shadeLand(col, o, pos[o * 3 + 1], 1 - Math.abs(nor.getY(o)), hn[o], s.h);
-  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  g.setAttribute('color', new BufferAttribute(col, 3));
   return g;
 }
 
-function coastGeo(noise: Noise3, res: number): THREE.BufferGeometry {
+function coastGeo(noise: Noise3, res: number): BufferGeometry {
   const nx = res;
   const nz = 26;
   const x0 = -5200;
@@ -138,19 +151,19 @@ function coastGeo(noise: Noise3, res: number): THREE.BufferGeometry {
       idx.push(a, a + nx, a + 1, a + 1, a + nx, a + nx + 1);
     }
   }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const g = new BufferGeometry();
+  g.setAttribute('position', new BufferAttribute(pos, 3));
   g.setIndex(idx);
   g.computeVertexNormals();
-  const nor = g.getAttribute('normal') as THREE.BufferAttribute;
+  const nor = g.getAttribute('normal') as BufferAttribute;
   for (let o = 0; o < nx * nz; o++) shadeLand(col, o, pos[o * 3 + 1], 1 - Math.abs(nor.getY(o)), hn[o], 380);
-  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  g.setAttribute('color', new BufferAttribute(col, 3));
   return g;
 }
 
-export function createScenery(deps: RenderDeps): SceneryVisual {
+export function createScenery(deps: RenderDeps): SceneryVisualExt {
   const lod = deps.quality.modelLod;
-  const group = new THREE.Group();
+  const group = new Group();
   group.name = 'fortress.scenery';
   setGeomLod(lod);
   const noise = new Noise3(4242);
@@ -158,28 +171,38 @@ export function createScenery(deps: RenderDeps): SceneryVisual {
   const uNight = { value: 0 };
   const uTime = { value: 0 };
 
-  const land = new THREE.MeshStandardMaterial({ name: 'scenery.land', vertexColors: true, roughness: 0.96, metalness: 0 });
-  const built = new THREE.MeshStandardMaterial({ name: 'scenery.built', vertexColors: true, roughness: 0.7, metalness: 0.15 });
-  const lights = new THREE.MeshBasicMaterial({ name: 'scenery.lights', vertexColors: true });
-  lights.onBeforeCompile = (sh) => {
-    sh.uniforms.uNight = uNight;
-    sh.uniforms.uTime = uTime;
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec2 aBlink;\nuniform float uNight;\nuniform float uTime;\nvarying float vK;')
-      .replace(
-        '#include <begin_vertex>',
-        '#include <begin_vertex>\nvK = uNight * (aBlink.x > 0.0 ? step(0.82, fract(uTime * aBlink.x + aBlink.y)) : 1.0);\ntransformed *= 1.0 + 2.0 * uNight;',
-      );
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying float vK;')
-      .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.rgb *= vK;');
-  };
-  lights.customProgramCacheKey = () => 'steelwake-scenery-lights';
-  const mats: THREE.Material[] = [land, built, lights];
+  // far land: vertex colours + per-pixel terrain detail (env's terrain shading)
+  const land = new StandardMaterial({
+    name: 'scenery.land',
+    vertexColors: true,
+    roughness: 0.96,
+    metalness: 0,
+    extension: terrainExtension(),
+  });
+  const built = new StandardMaterial({ name: 'scenery.built', vertexColors: true, roughness: 0.7, metalness: 0.15 });
+  // aBlink: x blink frequency (0 = steady), y phase, z sphere radius (grown around its centre at night)
+  const lights = new BasicMaterial({
+    name: 'scenery.lights',
+    vertexColors: true,
+    extension: {
+      uniforms: { uNight, uTime },
+      attributes: { aBlink: 'vec3f' },
+      varyings: { lightK: 'f32' },
+      vertex: /* wgsl */ `
+  let bk = select(1.0, step(0.82, fract(material.uTime * in.aBlink.x + in.aBlink.y)), in.aBlink.x > 0.0);
+  out.lightK = material.uNight * bk;
+  p += n * in.aBlink.z * 2.0 * out.lightK; // grow only while lit (a dark blink-off sphere must stay small)
+`,
+      fragment: /* wgsl */ `
+  s.albedo *= in.lightK;
+`,
+    },
+  });
+  const mats: Material[] = [land, built, lights];
 
   // ── landmasses (one merged mesh)
   const res = lod === 0 ? 1 : lod === 1 ? 0.7 : 0.5;
-  const parts: THREE.BufferGeometry[] = [];
+  const parts: BufferGeometry[] = [];
   for (const s of ISLANDS) parts.push(islandGeo(s, noise, Math.max(24, Math.round((s.rx / 6) * res))));
   parts.push(coastGeo(noise, Math.round(420 * res)));
   const landBatch = new Batch();
@@ -188,15 +211,15 @@ export function createScenery(deps: RenderDeps): SceneryVisual {
     g.dispose();
   }
   const landGeo = landBatch.build()!;
-  const landMesh = new THREE.Mesh(landGeo, land);
+  const landMesh = new Mesh(landGeo, land);
   landMesh.name = 'scenery.land';
   group.add(landMesh);
 
   // ── man-made: a far lighthouse, a harbour village, moored ships (tiny)
   const B = new Batch();
-  const L = new Batch([{ name: 'aBlink', size: 2, def: [0, 0] }]);
+  const L = new Batch([{ name: 'aBlink', size: 3, def: [0, 0, 0] }]);
   const lit = (x: number, y: number, z: number, c: [number, number, number], r = 1.2, blink = 0) =>
-    L.add(sphere(r, 8, 6), mat(x, y, z), { tint: c, extra: { aBlink: [blink, rnd()] } });
+    L.add(sphere(r, 8, 6), mat(x, y, z), { tint: c, extra: { aBlink: [blink, rnd(), r] } });
   {
     // lighthouse on the small near islet
     const x = -180;
@@ -243,11 +266,11 @@ export function createScenery(deps: RenderDeps): SceneryVisual {
     lit(sx, 14 * s, sz, [16, 12, 7], 0.6);
   }
   const bGeo = B.build()!;
-  const bMesh = new THREE.Mesh(bGeo, built);
+  const bMesh = new Mesh(bGeo, built);
   bMesh.name = 'scenery.built';
   group.add(bMesh);
   const lGeo = L.build()!;
-  const lMesh = new THREE.Mesh(lGeo, lights);
+  const lMesh = new Mesh(lGeo, lights);
   lMesh.name = 'scenery.lights';
   group.add(lMesh);
   clearPrimitiveCache();
@@ -257,21 +280,27 @@ export function createScenery(deps: RenderDeps): SceneryVisual {
     m.receiveShadow = false;
   }
 
+  const night = new NightProbe(deps.scene);
+  const renderer = deps.renderer;
   return {
     group,
     update(frame: FrameInfo) {
       uTime.value = frame.time;
-      const ex = deps.renderer.toneMappingExposure;
-      const night = smoothstep(1.4, 1.85, ex);
-      uNight.value += (night - uNight.value) * Math.min(1, frame.dt * 2);
+      uNight.value += (night.value() - uNight.value) * Math.min(1, frame.dt * 2);
+    },
+    useEnvironment(env: Environment | null) {
+      night.useEnvironment(env);
+    },
+    setNight(k: number | null) {
+      night.set(k);
     },
     materials() {
       return mats;
     },
     dispose() {
-      landGeo.dispose();
-      bGeo.dispose();
-      lGeo.dispose();
+      releaseGeometry(renderer, landGeo);
+      releaseGeometry(renderer, bGeo);
+      releaseGeometry(renderer, lGeo);
       for (const m of mats) m.dispose();
       group.removeFromParent();
     },

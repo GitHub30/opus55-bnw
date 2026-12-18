@@ -3,10 +3,25 @@
  * extending from the cutaway plane back ~1.6 km so that every view ray below the front edge ends on it.
  * The height function is plain TypeScript, shared by the mesh and Environment.seabedHeight().
  * Boulders are smooth, high-resolution displaced spheres (instanced), denser near the coasts.
- * Materials are MeshStandardMaterials patched with the environment optics (absorption, caustics).
+ * Materials are StandardMaterials; the environment chunk (envModulateLighting / envFog) applies the water optics
+ * (depth absorption, caustics, in-scatter) to them like to every other lit material.
  */
-import * as THREE from 'three';
-import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+import {
+  BufferAttribute,
+  BufferGeometry,
+  Euler,
+  Group,
+  IcosahedronGeometry,
+  InstancedMesh,
+  Matrix4,
+  Mesh,
+  Quaternion,
+  StandardMaterial,
+  Vector2,
+  Vector3,
+  mergeVertices,
+  type Texture,
+} from '../../gpu';
 import { WORLD } from '../../game/world';
 import { rng, smoothstep } from './waves';
 
@@ -113,14 +128,14 @@ function axisSamples(from: number, to: number, dense: number, denseHalf: number,
 
 export interface SeabedOptions {
   lowSpec: boolean;
-  sand: THREE.Texture;
-  sandNormal: THREE.Texture;
+  sand: Texture;
+  sandNormal: Texture;
 }
 
 export class Seabed {
-  readonly group = new THREE.Group();
-  readonly materials: THREE.MeshStandardMaterial[] = [];
-  private readonly geos: THREE.BufferGeometry[] = [];
+  readonly group = new Group();
+  readonly materials: StandardMaterial[] = [];
+  private readonly geos: BufferGeometry[] = [];
 
   constructor(opts: SeabedOptions) {
     this.group.name = 'env.seabed';
@@ -152,7 +167,7 @@ export class Seabed {
         const h = seabedHeightAt(x, zz);
         const hx = seabedHeightAt(x + e, zz) - seabedHeightAt(x - e, zz);
         const hz = seabedHeightAt(x, zz + e) - seabedHeightAt(x, zz - e);
-        const n = new THREE.Vector3(-hx / (2 * e), 1, -hz / (2 * e)).normalize();
+        const n = new Vector3(-hx / (2 * e), 1, -hz / (2 * e)).normalize();
         pos[k * 3] = x;
         pos[k * 3 + 1] = h;
         pos[k * 3 + 2] = zz;
@@ -197,26 +212,26 @@ export class Seabed {
         idx[k++] = c;
       }
     }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
-    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-    geo.setIndex(new THREE.BufferAttribute(idx, 1));
+    const geo = new BufferGeometry();
+    geo.setAttribute('position', new BufferAttribute(pos, 3));
+    geo.setAttribute('normal', new BufferAttribute(nor, 3));
+    geo.setAttribute('uv', new BufferAttribute(uv, 2));
+    geo.setAttribute('color', new BufferAttribute(col, 3));
+    geo.setIndex(new BufferAttribute(idx, 1));
     geo.computeBoundingSphere();
     this.geos.push(geo);
-    const sandMat = new THREE.MeshStandardMaterial({
+    const sandMat = new StandardMaterial({
       name: 'env.seabed',
       map: opts.sand,
       normalMap: opts.sandNormal,
-      normalScale: new THREE.Vector2(0.9, 0.9),
+      normalScale: new Vector2(0.9, 0.9),
       roughness: 0.95,
       metalness: 0,
       vertexColors: true,
       envMapIntensity: 0.6,
     });
     this.materials.push(sandMat);
-    const mesh = new THREE.Mesh(geo, sandMat);
+    const mesh = new Mesh(geo, sandMat);
     mesh.name = 'env.seabedMesh';
     mesh.matrixAutoUpdate = false;
     mesh.receiveShadow = false;
@@ -275,14 +290,14 @@ export class Seabed {
           cidx[q++] = d;
         }
       }
-      const cgeo = new THREE.BufferGeometry();
-      cgeo.setAttribute('position', new THREE.BufferAttribute(cpos, 3));
-      cgeo.setAttribute('normal', new THREE.BufferAttribute(cnor, 3));
-      cgeo.setAttribute('color', new THREE.BufferAttribute(ccol, 3));
-      cgeo.setIndex(new THREE.BufferAttribute(cidx, 1));
+      const cgeo = new BufferGeometry();
+      cgeo.setAttribute('position', new BufferAttribute(cpos, 3));
+      cgeo.setAttribute('normal', new BufferAttribute(cnor, 3));
+      cgeo.setAttribute('color', new BufferAttribute(ccol, 3));
+      cgeo.setIndex(new BufferAttribute(cidx, 1));
       cgeo.computeBoundingSphere();
       this.geos.push(cgeo);
-      const cutMat = new THREE.MeshStandardMaterial({
+      const cutMat = new StandardMaterial({
         name: 'env.seabedCut',
         color: 0x9a8c78,
         roughness: 1,
@@ -291,14 +306,14 @@ export class Seabed {
         envMapIntensity: 0.5,
       });
       this.materials.push(cutMat);
-      const cut = new THREE.Mesh(cgeo, cutMat);
+      const cut = new Mesh(cgeo, cutMat);
       cut.name = 'env.seabedCut';
       cut.matrixAutoUpdate = false;
       this.group.add(cut);
     }
 
     // ── boulders
-    const rockMat = new THREE.MeshStandardMaterial({
+    const rockMat = new StandardMaterial({
       name: 'env.rock',
       color: 0x8a8378,
       roughness: 0.88,
@@ -310,15 +325,15 @@ export class Seabed {
     const variants = low ? 2 : 3;
     const perVariant = low ? 60 : 150;
     const r = rng(4242);
-    const m4 = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const s = new THREE.Vector3();
-    const p = new THREE.Vector3();
-    const eul = new THREE.Euler();
+    const m4 = new Matrix4();
+    const q = new Quaternion();
+    const s = new Vector3();
+    const p = new Vector3();
+    const eul = new Euler();
     for (let v = 0; v < variants; v++) {
       const g = makeRock(v * 31 + 7, low ? 3 : 5);
       this.geos.push(g);
-      const inst = new THREE.InstancedMesh(g, rockMat, perVariant);
+      const inst = new InstancedMesh(g, rockMat, perVariant);
       inst.name = `env.rocks${v}`;
       let n = 0;
       let guard = 0;
@@ -351,16 +366,16 @@ export class Seabed {
   }
 }
 
-function makeRock(seed: number, detail: number): THREE.BufferGeometry {
-  let g: THREE.BufferGeometry = new THREE.IcosahedronGeometry(1, detail);
+function makeRock(seed: number, detail: number): BufferGeometry {
+  let g: BufferGeometry = new IcosahedronGeometry(1, detail);
   g.deleteAttribute('uv');
   g.deleteAttribute('normal');
   g = mergeVertices(g);
-  const pos = g.getAttribute('position') as THREE.BufferAttribute;
+  const pos = g.getAttribute('position') as BufferAttribute;
   const r = rng(seed);
   const ox = r() * 100;
   const oz = r() * 100;
-  const v = new THREE.Vector3();
+  const v = new Vector3();
   const colors = new Float32Array(pos.count * 3);
   for (let i = 0; i < pos.count; i++) {
     v.fromBufferAttribute(pos, i);
@@ -378,7 +393,7 @@ function makeRock(seed: number, detail: number): THREE.BufferGeometry {
     colors[i * 3 + 1] = base * (1 - top * 0.08);
     colors[i * 3 + 2] = base * (1 - top * 0.42);
   }
-  g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  g.setAttribute('color', new BufferAttribute(colors, 3));
   g.computeVertexNormals();
   return g;
 }

@@ -8,7 +8,15 @@
  * spawns (flashes, fireballs) steal the probed slot. `load` (live / ring size, refreshed 4×/s) lets
  * effect recipes thin out their particle counts before the pool is full (graceful degradation).
  */
-import * as THREE from 'three';
+import {
+  BufferAttribute,
+  DynamicDrawUsage,
+  InstancedBufferGeometry,
+  InstancedInterleavedBuffer,
+  InterleavedBufferAttribute,
+  Mesh,
+} from '../../gpu';
+import type { Renderer, ShaderMaterial } from '../../gpu';
 
 export const STRIDE = 32;
 const MAX_PROBE = 24;
@@ -114,10 +122,13 @@ export class Spawn {
   }
 }
 
+/** Upload-range entries kept before collapsing them into one full upload (pool not drawn for a while). */
+const MAX_RANGES = 24;
+
 export class ParticlePool {
-  readonly mesh: THREE.Mesh;
-  readonly geometry: THREE.InstancedBufferGeometry;
-  private buffer: THREE.InstancedInterleavedBuffer;
+  readonly mesh: Mesh;
+  readonly geometry: InstancedBufferGeometry;
+  private buffer: InstancedInterleavedBuffer;
   private data: Float32Array;
   private death: Float32Array;
   private capacity: number;
@@ -136,28 +147,29 @@ export class ParticlePool {
 
   constructor(
     readonly name: string,
-    material: THREE.ShaderMaterial,
+    material: ShaderMaterial,
     size: number,
+    private readonly renderer: Renderer | null = null,
   ) {
     this.capacity = Math.max(64, size);
     this.ringSize = this.capacity;
     this.data = new Float32Array(this.capacity * STRIDE);
     this.death = new Float32Array(this.capacity);
-    this.geometry = new THREE.InstancedBufferGeometry();
+    this.geometry = new InstancedBufferGeometry();
     const quad = new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]);
-    this.geometry.setAttribute('position', new THREE.BufferAttribute(quad, 3));
-    this.geometry.setIndex([0, 1, 2, 0, 2, 3]);
+    this.geometry.setAttribute('position', new BufferAttribute(quad, 3));
+    this.geometry.setIndex(new BufferAttribute(new Uint16Array([0, 1, 2, 0, 2, 3]), 1));
     this.buffer = this.makeBuffer();
-    this.mesh = new THREE.Mesh(this.geometry, material);
+    this.mesh = new Mesh(this.geometry, material);
     this.mesh.name = 'fx.' + name;
     this.mesh.frustumCulled = false;
     this.mesh.matrixAutoUpdate = false;
   }
 
-  private makeBuffer(): THREE.InstancedInterleavedBuffer {
-    const buf = new THREE.InstancedInterleavedBuffer(this.data, STRIDE, 1);
-    buf.setUsage(THREE.DynamicDrawUsage);
-    for (let i = 0; i < 8; i++) this.geometry.setAttribute('a' + i, new THREE.InterleavedBufferAttribute(buf, 4, i * 4));
+  private makeBuffer(): InstancedInterleavedBuffer {
+    const buf = new InstancedInterleavedBuffer(this.data, STRIDE, 1);
+    buf.setUsage(DynamicDrawUsage);
+    for (let i = 0; i < 8; i++) this.geometry.setAttribute('a' + i, new InterleavedBufferAttribute(buf, 4, i * 4));
     this.geometry.instanceCount = this.ringSize;
     return buf;
   }
@@ -173,7 +185,7 @@ export class ParticlePool {
       this.data = data;
       this.death = death;
       this.capacity = n;
-      this.geometry.dispose(); // drops the old GL buffer
+      this.renderer?.resources.releaseBuffer(this.buffer); // drops the old GPU buffer
       this.buffer = this.makeBuffer();
       this.buffer.needsUpdate = true;
     }
@@ -269,7 +281,8 @@ export class ParticlePool {
     const ring = this.ringSize;
     const start = this.frameStart;
     const n = Math.min(this.frameAdvance, ring);
-    if (n >= ring) {
+    if (n >= ring || this.buffer.updateRanges.length > MAX_RANGES) {
+      this.buffer.clearUpdateRanges();
       this.buffer.addUpdateRange(0, ring * STRIDE);
     } else if (start + n <= ring) {
       this.buffer.addUpdateRange(start * STRIDE, n * STRIDE);
@@ -294,10 +307,16 @@ export class ParticlePool {
     if (n === 0 && this.frameStart < 0) this.geometry.instanceCount = 0;
   }
 
+  /** Draw (dead, degenerate) slots until the next census so renderer.compile() builds the pipeline. */
+  warmup(): void {
+    if (this.geometry.instanceCount === 0) this.geometry.instanceCount = 1;
+  }
+
   /** Kill everything (reset / dispose). */
   clear(): void {
     this.death.fill(0);
     this.data.fill(0);
+    this.buffer.clearUpdateRanges();
     this.buffer.addUpdateRange(0, this.ringSize * STRIDE);
     this.buffer.needsUpdate = true;
     this.live = 0;
@@ -306,5 +325,6 @@ export class ParticlePool {
 
   dispose(): void {
     this.geometry.dispose();
+    this.renderer?.resources.releaseBuffer(this.buffer);
   }
 }

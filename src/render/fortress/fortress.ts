@@ -1,23 +1,29 @@
 /**
  * FortressVisual runtime shared by both teams: materials, merged static batches (one mesh per
  * material), the skinned rig (turrets, radar antennas, lighthouse optic), damage state (scorch growth,
- * failing lights, breaking parts), night detection and the FX anchors.
+ * failing lights, breaking parts), night factor and the FX anchors.
+ *
+ * Draw calls: one per material batch (~12), three skinned rig meshes sharing ONE skeleton (all turrets and
+ * spinners), the terrain and the flag. Every material's WGSL vertex stage also runs in the shadow pass.
  */
-import * as THREE from 'three';
-import type { FortressVisual, FrameInfo, RenderDeps } from '../contracts';
+import { Color, Group, Mesh, PlaneGeometry, Vector3, type Material } from '../../gpu';
+import type { Environment, FortressVisual, FrameInfo, RenderDeps } from '../contracts';
 import type { Team } from '../../game/ids';
 import { FORTRESS_TURRET_SLOTS } from '../../game/world';
 import { acquireTextures, releaseTextures, textureSizeFor } from './textures';
 import { N_FALL, N_SCORCH, createUniforms, fallBucket } from './materials';
 import { LIVERY, createMaterialSet, type MatKey, type MaterialSet } from './matset';
 import { FLAG_ASPECT } from './flags';
-import { Batch, clearPrimitiveCache, setGeomLod, type ExtraAttr } from './geom';
+import { Batch, clearPrimitiveCache, releaseGeometry, setGeomLod, type ExtraAttr } from './geom';
 import { Rig } from './rig';
 import { TurretSet, buildTurret, quality } from './turrets';
 import { emplacement, type Kit, type Spinner } from './props';
 import { buildAzure, type SiteResult } from './azure';
 import { buildEmber } from './ember';
 import { rng, smoothstep } from './noise';
+import { NightProbe } from './night';
+import { lastHeadlandBackend } from './headland';
+import { initWasm } from '../../wasm';
 
 const EXTRAS: Partial<Record<MatKey, ExtraAttr[]>> = {
   lights: [{ name: 'aLight', size: 4, def: [0, 0, 0.9, 1] }],
@@ -28,20 +34,46 @@ const EXTRAS: Partial<Record<MatKey, ExtraAttr[]>> = {
 };
 const NO_SHADOW = new Set<MatKey>(['lights', 'beams', 'glass', 'kelp']);
 
-export function createFortress(deps: RenderDeps, team: Team): FortressVisual {
+/**
+ * Async part of the fortress setup, awaited by the integration during loading, BEFORE createFortress():
+ * loads the Rust/WebAssembly terrain generator (src/wasm) so the team 0 headland is built in WASM
+ * (~3-5x faster than the TypeScript generator). Never rejects: on failure createFortress() silently uses
+ * the TypeScript generator. createFortress() itself stays synchronous.
+ */
+export async function prepareFortressAssets(): Promise<void> {
+  try {
+    await initWasm();
+  } catch (e) {
+    console.warn('[fortress] WebAssembly terrain generator unavailable, using the TypeScript one', e);
+  }
+}
+
+/** FortressVisual + engine-specific extras (optional for the integration). */
+export interface FortressVisualExt extends FortressVisual {
+  /**
+   * Derive the night factor (window glow, floodlights, light cones) from the environment's exposure and
+   * sun like the old renderer did. Without it a weak shadow-casting sun in the scene reads as night.
+   */
+  useEnvironment(env: Environment | null): void;
+  /** Force the night factor 0..1 (null = automatic). */
+  setNight(k: number | null): void;
+}
+
+export function createFortress(deps: RenderDeps, team: Team): FortressVisualExt {
   const t0 = performance.now();
   const lod = deps.quality.modelLod;
   setGeomLod(lod);
-  const texSize = textureSizeFor(lod);
+  const texSize = textureSizeFor(lod, deps.quality.level);
   const tex = acquireTextures(deps.renderer, texSize);
+  const renderer = deps.renderer;
   const u = createUniforms();
-  const mats: MaterialSet = createMaterialSet(u, tex, team, lod);
-  const group = new THREE.Group();
+  const mats: MaterialSet = createMaterialSet(u, tex, team, lod, { detail: deps.quality.level === 'high' || deps.quality.level === 'ultra' });
+  const group = new Group();
   group.name = team === 0 ? 'fortress.azure' : 'fortress.ember';
 
   const batches = new Map<MatKey, Batch>();
   const rig = new Rig();
-  const acc = new THREE.Color(LIVERY[team].accent);
+  const acc = new Color(LIVERY[team].accent);
   const kit: Kit = {
     b(k: MatKey) {
       let b = batches.get(k);
@@ -74,7 +106,7 @@ export function createFortress(deps: RenderDeps, team: Team): FortressVisual {
   for (const s of FORTRESS_TURRET_SLOTS) {
     const x = team === 0 ? s.x : -s.x;
     emplacement(kit, s.kind, x, s.y, s.z, facing, s.slot, team === 0);
-    turrets.add(buildTurret(tctx, s.slot, s.kind, new THREE.Vector3(x, s.y, s.z), facing, site.torpedoFace));
+    turrets.add(buildTurret(tctx, s.slot, s.kind, new Vector3(x, s.y, s.z), facing, site.torpedoFace));
   }
 
   // national flag (own mesh: cloth wave in local space). 2:3 like both national flags; the hoist edge is
@@ -83,13 +115,12 @@ export function createFortress(deps: RenderDeps, team: Team): FortressVisual {
   {
     const FH = 2.8;
     const FL = FH * FLAG_ASPECT;
-    const g = new THREE.PlaneGeometry(FL, FH, lod === 0 ? 42 : lod === 1 ? 24 : 12, lod === 0 ? 28 : lod === 1 ? 16 : 8);
+    const g = new PlaneGeometry(FL, FH, lod === 0 ? 42 : lod === 1 ? 24 : 12, lod === 0 ? 28 : lod === 1 ? 16 : 8);
     g.translate(FL / 2, -FH / 2, 0);
-    const flag = new THREE.Mesh(g, mats.flag);
+    const flag = new Mesh(g, mats.flag);
     flag.name = 'fortress.flag';
     flag.position.copy(site.flagTop);
     flag.castShadow = true;
-    flag.customDepthMaterial = mats.depth;
     flag.updateMatrix();
     flag.matrixAutoUpdate = false;
     group.add(flag);
@@ -101,12 +132,11 @@ export function createFortress(deps: RenderDeps, team: Team): FortressVisual {
   for (const [k, b] of batches) {
     const g = b.build();
     if (!g) continue;
-    const m = new THREE.Mesh(g, mats.get(k));
+    const m = new Mesh(g, mats.get(k));
     m.name = 'fortress.' + k;
     m.matrixAutoUpdate = false;
     m.castShadow = !NO_SHADOW.has(k);
     m.receiveShadow = k !== 'lights' && k !== 'beams';
-    if (m.castShadow) m.customDepthMaterial = mats.depth;
     if (k === 'beams') m.renderOrder = 2;
     group.add(m);
     tris += (g.index ? g.index.count : g.getAttribute('position').count) / 3;
@@ -114,7 +144,7 @@ export function createFortress(deps: RenderDeps, team: Team): FortressVisual {
   }
   group.add(rig.root);
   const rigTris = rig.triangles;
-  for (const m of rig.build((k) => mats.get(k), mats.depth)) {
+  for (const m of rig.build((k) => mats.get(k))) {
     group.add(m);
     calls++;
   }
@@ -124,7 +154,7 @@ export function createFortress(deps: RenderDeps, team: Team): FortressVisual {
   const genMs = performance.now() - t0;
   // FX locators beyond the contract (flare-stack smoke): world points, read by integration if wanted
   group.userData.smokeLocators = kit.smoke;
-  group.userData.stats = { genMs: Math.round(genMs), terrainMs: Math.round(site.stats.terrainMs), terrainTris: site.stats.terrainTris, tris, rigTris, calls, bones: rig.bones.length };
+  group.userData.stats = { genMs: Math.round(genMs), terrainMs: Math.round(site.stats.terrainMs), terrainTris: site.stats.terrainTris, terrain: team === 0 ? lastHeadlandBackend : 'none', tris, rigTris, calls, bones: rig.bones.length };
 
   // ───────────────────────────────────────── collapse registry → uniforms
   const fallTh: number[] = []; // bucket → threshold (−1 = unused)
@@ -133,15 +163,14 @@ export function createFortress(deps: RenderDeps, team: Team): FortressVisual {
   const fallT = u.uFallT.value;
   /** Rest world position of every breakable rig bone (radar heads ride their mast down). */
   const boneRest = site.breakBones.map(([bi]) => rig.bones[bi].position.clone());
-  const _r = new THREE.Vector3();
+  const _r = new Vector3();
 
   // ───────────────────────────────────────── runtime state
   const scorch = kit.scorch.slice(0, N_SCORCH);
   const spinners: Spinner[] = kit.spinners;
   let damage = 0;
   let started = false;
-  let sun: THREE.DirectionalLight | null = null;
-  let sunScan = 0;
+  const night = new NightProbe(deps.scene);
   const applyDamage = () => {
     u.uDamage.value = damage;
     const arr = u.uScorch.value;
@@ -198,7 +227,7 @@ export function createFortress(deps: RenderDeps, team: Team): FortressVisual {
     poseBones();
   };
 
-  const visual: FortressVisual = {
+  const visual: FortressVisualExt = {
     group,
     team,
     setTurretActive(slot: number, active: boolean) {
@@ -207,7 +236,7 @@ export function createFortress(deps: RenderDeps, team: Team): FortressVisual {
     setTurretAim(slot: number, aim: number, fired: number) {
       turrets.setAim(slot, aim, fired);
     },
-    turretMuzzle(slot: number, index: number, outPos: THREE.Vector3, outDir?: THREE.Vector3) {
+    turretMuzzle(slot: number, index: number, outPos: Vector3, outDir?: Vector3) {
       return turrets.muzzle(slot, index, outPos, outDir);
     },
     setDamage(frac: number) {
@@ -229,18 +258,8 @@ export function createFortress(deps: RenderDeps, team: Team): FortressVisual {
         }
       }
       if (falling) poseBones();
-      // night factor: the env raises exposure at night; dusk gets a little window glow
-      if (!sun && sunScan-- <= 0) {
-        sunScan = 120;
-        deps.scene.traverse((o) => {
-          if (!sun && (o as THREE.DirectionalLight).isDirectionalLight && (o as THREE.DirectionalLight).castShadow) sun = o as THREE.DirectionalLight;
-        });
-      }
-      const ex = deps.renderer.toneMappingExposure;
-      let night = smoothstep(1.4, 1.85, ex);
-      const s = sun as THREE.DirectionalLight | null;
-      if (s) night = Math.max(night, 0.35 * smoothstep(1.0, 0.45, s.intensity) * smoothstep(1.2, 1.45, ex));
-      u.uNight.value += (night - u.uNight.value) * Math.min(1, dt * 2);
+      // night factor (window glow, floodlights): eased toward the probe's estimate
+      u.uNight.value += (night.value() - u.uNight.value) * Math.min(1, dt * 2);
       turrets.update(dt);
       for (const sp of spinners) {
         const want = damage >= sp.stopAt ? 0 : sp.speed;
@@ -249,22 +268,26 @@ export function createFortress(deps: RenderDeps, team: Team): FortressVisual {
         rig.bones[sp.bone].rotation[sp.axis] = sp.ang;
       }
     },
+    useEnvironment(env: Environment | null) {
+      night.useEnvironment(env);
+    },
+    setNight(k: number | null) {
+      night.set(k);
+    },
     materials() {
       return mats.all;
     },
     dispose() {
       group.traverse((o) => {
-        const m = o as THREE.Mesh;
-        if (m.geometry) m.geometry.dispose();
-        const sk = o as THREE.SkinnedMesh;
-        if (sk.isSkinnedMesh && sk.skeleton) sk.skeleton.dispose();
+        const m = o as Mesh;
+        if (m.geometry) releaseGeometry(renderer, m.geometry);
       });
       for (const m of mats.all) {
-        const mm = m as THREE.MeshStandardMaterial;
-        if (mm.map && mm.map.name !== 'fortress.shared') mm.map.dispose();
+        const map = (m as Material & { map?: { dispose(): void } | null }).map;
+        if (map) map.dispose();
         m.dispose();
       }
-      releaseTextures(deps.renderer, texSize);
+      releaseTextures(renderer, texSize);
       group.removeFromParent();
     },
   };

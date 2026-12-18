@@ -13,7 +13,7 @@
  *  surface    parametric grid surface with accumulated normals
  *  ellipsoid, sphere, torus, disc, quad, panel
  */
-import * as THREE from 'three';
+import { ShapeUtils, Vector2 } from '../../../gpu';
 import type { MeshBuilder } from './builder';
 
 export const FACE = { PX: 1, NX: 2, PY: 4, NY: 8, PZ: 16, NZ: 32, ALL: 63, NO_BOTTOM: 63 & ~8 } as const;
@@ -545,7 +545,7 @@ export function sweep(b: MeshBuilder, O: Outline, P: readonly ProfilePt[], o: Sw
     }
   }
   const cap = (q: ProfilePt, up: boolean) => {
-    const pts: THREE.Vector2[] = [];
+    const pts: Vector2[] = [];
     const idx: number[] = [];
     const start = b.vc;
     let lx = NaN;
@@ -558,11 +558,11 @@ export function sweep(b: MeshBuilder, O: Outline, P: readonly ProfilePt[], o: Sw
       if (Math.abs(x - lx) < 1e-9 && Math.abs(z - lz) < 1e-9) continue; // collapsed arc points
       lx = x;
       lz = z;
-      pts.push(new THREE.Vector2(x, z));
+      pts.push(new Vector2(x, z));
       idx.push(b.v(x, q.y, z, 0, up ? 1 : -1, 0, x, up ? -z : z));
     }
     if (pts.length < 3) return;
-    const tris = THREE.ShapeUtils.triangulateShape(pts, []);
+    const tris = ShapeUtils.triangulateShape(pts, []);
     for (const t of tris) {
       const A = pts[t[0]];
       const B = pts[t[1]];

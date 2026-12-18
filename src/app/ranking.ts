@@ -8,6 +8,9 @@
  *  - board(): top entries (best score per player) + the player's own rank.
  *
  * Boards: c1…c12 = campaign stages, s0…s4 = skirmish difficulty presets.
+ *
+ * Served from localhost / 127.0.0.1 (development, automated tests) nothing is written to the public
+ * ranking unless localStorage `sw.ranking.local` is '1'; boards are still read so the UI works.
  */
 import { getLang, seedStrings, type Lang } from '../i18n';
 import { readJsonObject, safeStorage } from './settings';
@@ -20,6 +23,12 @@ const TIMEOUT_MS = 8000;
 const MAX_QUEUE = 20;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const KEY_RE = /^[0-9a-f]{64}$/;
+const LOCAL_KEY = 'sw.ranking.local';
+const LOCAL = typeof location !== 'undefined' && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+/** Whether this page may write to the public ranking (dev and test runs from localhost may not). */
+function writable(): boolean {
+  return !LOCAL || safeStorage.get(LOCAL_KEY) === '1';
+}
 
 export type BoardId = string;
 
@@ -158,6 +167,7 @@ export const ranking = {
     const id = loadIdentity();
     const name = cleanName(raw) || id.name;
     safeStorage.set(ID_KEY, JSON.stringify({ ...id, name }));
+    if (!writable()) return name;
     try {
       await request('/v1/name', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cid: id.cid, key: id.key, name }) });
     } catch {
@@ -168,6 +178,7 @@ export const ranking = {
 
   /** Submit a finished run and return the updated board (or null when it could not be sent now). */
   async submit(run: RunRecord, limit = 10): Promise<BoardView | null> {
+    if (!writable()) return this.board(run.board, limit);
     const id = loadIdentity();
     const body = {
       cid: id.cid,
@@ -201,6 +212,7 @@ export const ranking = {
   /** Send runs that could not be submitted earlier (spaced to respect the server's rate limit). */
   flush(): Promise<void> {
     if (flushing) return flushing;
+    if (!writable()) return Promise.resolve();
     flushing = (async () => {
       let q = loadQueue();
       while (q.length && navigator.onLine !== false) {

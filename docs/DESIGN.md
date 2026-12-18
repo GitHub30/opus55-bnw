@@ -83,8 +83,9 @@ Light and dark themes (system default + manual toggle), 5 languages (ja, en, zh-
 dropdown, fully keyboard and touch operable, responsive from 568×320 phone landscape to 4K.
 
 ## Engineering rules for every agent
-* TypeScript strict, ES2022 modules, three.js r187 (`import * as THREE from 'three'`, addons from
-  `three/addons/...`). No new npm dependencies (do not run npm install).
+* TypeScript strict, ES2022 modules. Rendering uses the project's own WebGPU engine `src/gpu` (WGSL shaders,
+  a three.js-like scene API — see `src/gpu/PORTING.md`); terrain generation runs in Rust/WebAssembly
+  (`wasm/` → `src/wasm`). No new npm dependencies (do not run npm install).
 * Only write files inside your own directories (listed in your brief) plus your own `dev/<name>.html` +
   `dev/<name>.ts` sandbox. Never edit contract files (`src/game/ids.ts`, `src/game/world.ts`,
   `src/game/types.ts`, `src/render/contracts.ts`, `src/app/contracts.ts`, `src/render/engine.ts`,
@@ -93,8 +94,8 @@ dropdown, fully keyboard and touch operable, responsive from 568×320 phone land
   `VITE_CACHE_DIR=node_modules/.vite-<name> npx vite --port <port> &` then screenshot with
   `node scripts/shot.cjs http://127.0.0.1:<port>/dev/<name>.html shots/<name>-x.png --ready --wait=500`
   and LOOK at the PNG with the Read tool. Iterate on visual quality until it is genuinely convincing.
-  Set `window.__ready = true` in your sandbox once a few frames have rendered. Headless WebGL is SwiftShader
-  (slow) — keep sandbox resolution 1280×720 or less. Stop your dev server when done.
+  Set `window.__ready = true` in your sandbox once a few frames have rendered. Headless WebGPU is SwiftShader
+  (slow; Chromium needs the Vulkan/SwiftShader flags in `scripts/render-assets.ts`) — keep sandbox resolution 1280×720 or less. Stop your dev server when done.
 * Type-check: `npx tsc --noEmit -p tsconfig.json 2>&1 | grep -E '<your paths>'` must print nothing.
 * Performance matters (mobile GPUs): share geometries/materials, avoid per-frame allocations, avoid
   shader recompiles at runtime, keep light count constant.

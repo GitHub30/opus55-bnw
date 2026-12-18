@@ -5,8 +5,8 @@
  * radar lattice mast, control tower, vaulted hangar, tank farm, masts, floodlights, kelp and boulders.
  * Coordinates are world space (the fortress group stays at the origin).
  */
-import * as THREE from 'three';
-import { buildHeadland, turretFlats, type CutBox, type Flat, type HeadlandResult } from './headland';
+import { CircleGeometry, CylinderGeometry, Group, MathUtils, Mesh, Vector3, Vector4 } from '../../gpu';
+import { buildHeadlandAuto, turretFlats, type CutBox, type Flat, type HeadlandResult } from './headland';
 import { alongY, bbox, boulder, ccyl, lathe, mat, sphere, torus, unitStrut, V3 } from './geom';
 import type { MaterialSet } from './matset';
 import {
@@ -36,7 +36,7 @@ import {
 export interface SiteResult {
   stats: { terrainMs: number; terrainTris: number };
   /** Flag pole top (flag hangs from here). */
-  flagTop: THREE.Vector3;
+  flagTop: Vector3;
   /** Outer face distance from the torpedo slot along the facing. */
   torpedoFace: number;
   /** Rig bones scaled away at high damage (radar antenna, …): [bone, damage threshold]. */
@@ -76,7 +76,7 @@ export function azureCuts(): CutBox[] {
 export interface AzureCtx {
   lod: 0 | 1 | 2;
   mats: MaterialSet;
-  group: THREE.Group;
+  group: Group;
   kit: Kit;
 }
 
@@ -85,13 +85,12 @@ const RUBBER: [number, number, number] = [0.05, 0.05, 0.05];
 
 export function buildAzure(ctx: AzureCtx): SiteResult {
   const { kit, lod } = ctx;
-  const head: HeadlandResult = buildHeadland({ lod, flats: azureFlats(), cuts: azureCuts() });
-  const rock = new THREE.Mesh(head.geometry, ctx.mats.get('rock'));
+  const head: HeadlandResult = buildHeadlandAuto({ lod, flats: azureFlats(), cuts: azureCuts() });
+  const rock = new Mesh(head.geometry, ctx.mats.get('rock'));
   rock.name = 'azure.rock';
   rock.castShadow = true;
   rock.receiveShadow = true;
   rock.matrixAutoUpdate = false;
-  rock.customDepthMaterial = ctx.mats.depth;
   ctx.group.add(rock);
 
   const C = kit.b('concrete');
@@ -252,7 +251,7 @@ export function buildAzure(ctx: AzureCtx): SiteResult {
     W.add(bbox(1.5, 0.03, 0.35, 0.01), mat(cx, DY + 0.01, cz + 1.6), { tint: 0.92 });
     A.add(bbox(DX1 - DX0, 0.08, 0.3, 0.02), mat(cx, DY + 0.02, DZ1 - 0.2));
     // safety net outriggers on three sides
-    const net = (a: THREE.Vector3, b: THREE.Vector3) => {
+    const net = (a: Vector3, b: Vector3) => {
       const n = Math.max(2, Math.round(a.distanceTo(b) / 1.2));
       for (let i = 0; i <= n; i++) {
         const p = a.clone().lerp(b, i / n);
@@ -415,12 +414,12 @@ export function buildAzure(ctx: AzureCtx): SiteResult {
     const R = 6.6;
     const L = x1 - x0;
     const seg = q.seg(40);
-    const vault = new THREE.CylinderGeometry(R, R, L, seg, 1, true, 0, Math.PI);
+    const vault = new CylinderGeometry(R, R, L, seg, 1, true, 0, Math.PI);
     vault.deleteAttribute('uv');
     C.add(vault, mat((x0 + x1) / 2, y - 1.2, z, 0, 0, Math.PI / 2), { tint: 0.96 });
     vault.dispose();
     for (let x = x0 + 1; x < x1; x += 3.2) C.add(torus(R + 0.08, 0.14, 5, seg, Math.PI), mat(x, y - 1.2, z, 0, Math.PI / 2, 0), { tint: 0.9 });
-    const disc = new THREE.CircleGeometry(R, seg, 0, Math.PI);
+    const disc = new CircleGeometry(R, seg, 0, Math.PI);
     disc.deleteAttribute('uv');
     C.add(disc, mat(x0 + 0.01, y - 1.2, z, 0, -Math.PI / 2, 0), { tint: 0.85 });
     C.add(disc, mat(x1 - 0.01, y - 1.2, z, 0, Math.PI / 2, 0), { tint: 0.85 });
@@ -474,7 +473,7 @@ export function buildAzure(ctx: AzureCtx): SiteResult {
     const z = Math.min(11.0, faceZ(x, -0.5) + 1.2 + kit.rnd() * 1.5);
     boulders(kit, RB, x, -1.4, z, Math.round(3 * nb + 1), 4, 1.1);
   }
-  const seabed = (x: number) => -14 + 8.5 * THREE.MathUtils.smoothstep(-x, 300, 352);
+  const seabed = (x: number) => -14 + 8.5 * MathUtils.smoothstep(-x, 300, 352);
   const nk = Math.round(34 * nb);
   for (let i = 0; i < nk; i++) {
     const x = -428 + kit.rnd() * 116;
@@ -524,7 +523,7 @@ export function buildAzure(ctx: AzureCtx): SiteResult {
   const scorchR = [5, 4.5, 4.5, 3.5, 4, 5, 4, 4.5, 4.5, 5.5, 5.5, 6, 5, 5];
   for (let i = 0; i < 14; i++) {
     const a = kit.damage[i];
-    kit.scorch.push(new THREE.Vector4(a.x, a.y, a.z, scorchR[i]));
+    kit.scorch.push(new Vector4(a.x, a.y, a.z, scorchR[i]));
   }
 
   return {

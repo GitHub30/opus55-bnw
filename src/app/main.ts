@@ -79,7 +79,7 @@ function consumeStageParam(): void {
 function showFatal(root: HTMLElement, err: unknown, leave: () => void): void {
   root.hidden = false;
   root.querySelector('.sw-fatal')?.remove();
-  const webgl = /webgl/i.test(String((err as Error)?.message || err));
+  const noGpu = /webgpu/i.test(String((err as Error)?.message || err));
   const box = document.createElement('div');
   box.className = 'sw-fatal';
   box.setAttribute('role', 'alertdialog');
@@ -93,7 +93,7 @@ function showFatal(root: HTMLElement, err: unknown, leave: () => void): void {
   h.textContent = bootText('fatal.title');
   const p = document.createElement('p');
   p.id = 'sw-fatal-text';
-  p.textContent = bootText(webgl ? 'fatal.webgl' : 'fatal.generic');
+  p.textContent = bootText(noGpu ? 'fatal.webgpu' : 'fatal.generic');
   const b = document.createElement('button');
   b.type = 'button';
   b.textContent = bootText('fatal.back');

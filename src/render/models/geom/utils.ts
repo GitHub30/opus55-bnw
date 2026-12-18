@@ -8,10 +8,10 @@
  *   toContract(g)                  strip extra attributes, ensure index + uv
  *   scaleForLod(n, lod)            segment helper
  */
-import * as THREE from 'three';
+import { BufferAttribute, BufferGeometry, Float32BufferAttribute, Uint16BufferAttribute, Uint32BufferAttribute, Vector3 } from '../../../gpu';
 
 /** Keep only position/normal/uv, add index and uv if missing. */
-export function toContract(g: THREE.BufferGeometry): THREE.BufferGeometry {
+export function toContract(g: BufferGeometry): BufferGeometry {
   for (const name of Object.keys(g.attributes)) if (name !== 'position' && name !== 'normal' && name !== 'uv') g.deleteAttribute(name);
   if (!g.attributes.normal) g.computeVertexNormals();
   if (!g.attributes.uv) uvBox(g);
@@ -19,13 +19,13 @@ export function toContract(g: THREE.BufferGeometry): THREE.BufferGeometry {
     const n = g.attributes.position.count;
     const idx = n > 65535 ? new Uint32Array(n) : new Uint16Array(n);
     for (let i = 0; i < n; i++) idx[i] = i;
-    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    g.setIndex(new BufferAttribute(idx, 1));
   }
   return g;
 }
 
 /** Concatenate geometries into one indexed geometry with position/normal/uv. */
-export function mergeGeometries(list: readonly THREE.BufferGeometry[]): THREE.BufferGeometry {
+export function mergeGeometries(list: readonly BufferGeometry[]): BufferGeometry {
   let nv = 0;
   let ni = 0;
   for (const g of list) {
@@ -61,11 +61,11 @@ export function mergeGeometries(list: readonly THREE.BufferGeometry[]): THREE.Bu
     vo += p.count;
     io += g.index ? g.index.count : p.count;
   }
-  const out = new THREE.BufferGeometry();
-  out.setAttribute('position', new THREE.BufferAttribute(P, 3));
-  out.setAttribute('normal', new THREE.BufferAttribute(N, 3));
-  out.setAttribute('uv', new THREE.BufferAttribute(T, 2));
-  out.setIndex(new THREE.BufferAttribute(I, 1));
+  const out = new BufferGeometry();
+  out.setAttribute('position', new BufferAttribute(P, 3));
+  out.setAttribute('normal', new BufferAttribute(N, 3));
+  out.setAttribute('uv', new BufferAttribute(T, 2));
+  out.setIndex(new BufferAttribute(I, 1));
   out.computeBoundingBox();
   out.computeBoundingSphere();
   return out;
@@ -75,16 +75,16 @@ export function mergeGeometries(list: readonly THREE.BufferGeometry[]): THREE.Bu
  * Crease-angle normals: vertices at the same position share a normal only with faces whose normals are
  * within `angleDeg`. Output is indexed (vertices are split where creases occur, welded elsewhere).
  */
-export function creaseNormals(g: THREE.BufferGeometry, angleDeg = 35): THREE.BufferGeometry {
+export function creaseNormals(g: BufferGeometry, angleDeg = 35): BufferGeometry {
   const src = g.index ? g.toNonIndexed() : g;
   const pos = src.attributes.position;
   const uv = src.attributes.uv;
   const nf = pos.count / 3;
   const fn = new Float32Array(nf * 3);
   const fa = new Float32Array(nf);
-  const a = new THREE.Vector3();
-  const b = new THREE.Vector3();
-  const c = new THREE.Vector3();
+  const a = new Vector3();
+  const b = new Vector3();
+  const c = new Vector3();
   for (let f = 0; f < nf; f++) {
     a.fromBufferAttribute(pos, f * 3);
     b.fromBufferAttribute(pos, f * 3 + 1);
@@ -151,11 +151,11 @@ export function creaseNormals(g: THREE.BufferGeometry, angleDeg = 35): THREE.Buf
     }
     idx.push(id);
   }
-  const out = new THREE.BufferGeometry();
-  out.setAttribute('position', new THREE.Float32BufferAttribute(P2, 3));
-  out.setAttribute('normal', new THREE.Float32BufferAttribute(N2, 3));
-  out.setAttribute('uv', new THREE.Float32BufferAttribute(T2, 2));
-  out.setIndex(P2.length / 3 > 65535 ? new THREE.Uint32BufferAttribute(idx, 1) : new THREE.Uint16BufferAttribute(idx, 1));
+  const out = new BufferGeometry();
+  out.setAttribute('position', new Float32BufferAttribute(P2, 3));
+  out.setAttribute('normal', new Float32BufferAttribute(N2, 3));
+  out.setAttribute('uv', new Float32BufferAttribute(T2, 2));
+  out.setIndex(P2.length / 3 > 65535 ? new Uint32BufferAttribute(idx, 1) : new Uint16BufferAttribute(idx, 1));
   if (!uv) uvBox(out);
   out.computeBoundingBox();
   out.computeBoundingSphere();
@@ -163,7 +163,7 @@ export function creaseNormals(g: THREE.BufferGeometry, angleDeg = 35): THREE.Buf
 }
 
 /** Box-projected UVs in world units (projection axis = dominant normal axis). */
-export function uvBox(g: THREE.BufferGeometry, scale = 1): THREE.BufferGeometry {
+export function uvBox(g: BufferGeometry, scale = 1): BufferGeometry {
   const p = g.attributes.position;
   const n = g.attributes.normal;
   const uv = new Float32Array(p.count * 2);
@@ -186,12 +186,12 @@ export function uvBox(g: THREE.BufferGeometry, scale = 1): THREE.BufferGeometry 
     uv[i * 2] = u * scale;
     uv[i * 2 + 1] = v * scale;
   }
-  g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  g.setAttribute('uv', new BufferAttribute(uv, 2));
   return g;
 }
 
 /** Planar UVs projected along an axis ('x' | 'y' | 'z'), world units. */
-export function uvPlanar(g: THREE.BufferGeometry, axis: 'x' | 'y' | 'z' = 'y', scale = 1): THREE.BufferGeometry {
+export function uvPlanar(g: BufferGeometry, axis: 'x' | 'y' | 'z' = 'y', scale = 1): BufferGeometry {
   const p = g.attributes.position;
   const uv = new Float32Array(p.count * 2);
   for (let i = 0; i < p.count; i++) {
@@ -202,12 +202,12 @@ export function uvPlanar(g: THREE.BufferGeometry, axis: 'x' | 'y' | 'z' = 'y', s
     uv[i * 2] = u * scale;
     uv[i * 2 + 1] = v * scale;
   }
-  g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  g.setAttribute('uv', new BufferAttribute(uv, 2));
   return g;
 }
 
 /** Cylindrical UVs around an axis: u = angle · radius (arc length), v = along axis. */
-export function uvCylinder(g: THREE.BufferGeometry, axis: 'x' | 'y' | 'z' = 'y', scale = 1): THREE.BufferGeometry {
+export function uvCylinder(g: BufferGeometry, axis: 'x' | 'y' | 'z' = 'y', scale = 1): BufferGeometry {
   const p = g.attributes.position;
   const uv = new Float32Array(p.count * 2);
   for (let i = 0; i < p.count; i++) {
@@ -219,7 +219,7 @@ export function uvCylinder(g: THREE.BufferGeometry, axis: 'x' | 'y' | 'z' = 'y',
     uv[i * 2] = Math.atan2(a, b) * r * scale;
     uv[i * 2 + 1] = h * scale;
   }
-  g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  g.setAttribute('uv', new BufferAttribute(uv, 2));
   return g;
 }
 

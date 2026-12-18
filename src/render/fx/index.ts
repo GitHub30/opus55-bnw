@@ -6,11 +6,23 @@
  *   const fx = createFx(deps, env); scene.add(fx.group);
  *   every frame (after the game has issued its fx calls): fx.update(frame)
  *
- * Draw calls (all permanent, no runtime shader compiles): 3 particle pools (underwater / alpha / additive),
- * 1 sprite batch (tracers, motors, engine glows), ≤ 7 projectile body meshes (only when present),
- * 1 health-bar batch, 2 reticle meshes (only while targeting). 6 PointLights always in the scene.
+ * Runs on the WebGPU engine (src/gpu): every material is a WGSL ShaderMaterial (or a StandardMaterial for
+ * projectile bodies) reading lighting from the engine's Frame uniforms and the environment's WGSL chunk.
+ * The sprite atlas is generated on the GPU inside createFx (recorded into renderer.encoder, submitted
+ * right away when called outside a frame).
+ *
+ * Draw calls (all permanent, no runtime shader compiles once warmed up): 3 particle pools (underwater /
+ * alpha / additive, only while they hold live particles), 1 sprite batch (tracers, motors, engine glows),
+ * ≤ 7 projectile body meshes (only when present), 1 health-bar batch, 2 reticle meshes (only while
+ * targeting). MAX_FLASH (8) PointLights live in the scene; only lit ones reach the GPU.
+ *
+ * Pipeline warm-up: right after createFx every draw holds one invisible instance, so a
+ * `await renderer.compile(scene, camera, target)` behind the loading screen builds all FX pipelines
+ * (call fx.warmup() first if frames have already run).
  */
-import * as THREE from 'three';
+import { Group } from '../../gpu';
+import type { Material, Vector3 } from '../../gpu';
+import type { ColorRepresentation } from '../../gpu';
 import type {
   Emitter,
   EmitterKind,
@@ -32,7 +44,7 @@ import type { FxCtx } from './effects';
 import { FxEmitter } from './emitters';
 import type { AnyEmitterKind, TrailKind } from './emitters';
 import { FlashLights } from './lights';
-import { SceneLighting, createFxUniforms, createParticleMaterial } from './materials';
+import { createFxUniforms, createParticleMaterial, updateFxUniforms } from './materials';
 import { ParticlePool, Spawn } from './particles';
 import { ProjectileRenderer } from './projectiles';
 import { Reticle } from './reticle';
@@ -54,6 +66,7 @@ export interface FxStats {
   emitters: number;
   trails: number;
   sprites: number;
+  flashes: number;
 }
 
 /** Extra (non-contract) helpers used by the sandbox and diagnostics. */
@@ -63,36 +76,45 @@ export interface FxSystemExt extends FxSystem {
   /** Kill every particle, emitter and trail. */
   clear(): void;
   stats(): FxStats;
-  /** All materials (for diagnostics; they are already env-patched / fog-aware). */
-  materials(): THREE.Material[];
+  /** All materials (diagnostics / disposal). */
+  materials(): Material[];
+  /** Make every FX draw hold one invisible instance until the next update (pipeline warm-up via renderer.compile). */
+  warmup(): void;
+  /**
+   * Exposure of the post chain, used to pre-distort the health-bar colours through the inverse ACES curve.
+   * Default: env.exposure (what the integration applies). Pass null to return to the default.
+   */
+  setExposure(exposure: number | null): void;
+  /** Health-bar height multiplier (1 ≈ 5 CSS px at 720p). */
+  setBarScale(k: number): void;
 }
 
 export function createFx(deps: RenderDeps, env: Environment): FxSystemExt {
-  const { renderer, scene } = deps;
+  const { renderer } = deps;
   let quality: QualitySettings = { ...deps.quality };
-  const group = new THREE.Group();
+  const group = new Group();
   group.name = 'fx';
 
   const atlas = createSpriteAtlas(renderer, quality.level === 'low' ? 512 : 1024);
+  let atlasFresh = true;
   const lights = new FlashLights();
   group.add(lights.group);
-  const u = createFxUniforms(env, lights, atlas.texture);
-  const lighting = new SceneLighting(scene, env, u);
+  const u = createFxUniforms(atlas.texture);
 
-  const matAlpha = createParticleMaterial('alpha', u, env);
-  const matGlow = createParticleMaterial('additive', u, env);
-  const matUnder = createParticleMaterial('under', u, env);
+  const matAlpha = createParticleMaterial('alpha', u);
+  const matGlow = createParticleMaterial('additive', u);
+  const matUnder = createParticleMaterial('under', u);
   const budget = (q: QualitySettings) => Math.max(600, q.particleBudget | 0);
-  const alpha = new ParticlePool('alpha', matAlpha, Math.floor(budget(quality) * SHARE.alpha));
-  const glow = new ParticlePool('glow', matGlow, Math.floor(budget(quality) * SHARE.glow));
-  const under = new ParticlePool('under', matUnder, Math.floor(budget(quality) * SHARE.under));
+  const alpha = new ParticlePool('alpha', matAlpha, Math.floor(budget(quality) * SHARE.alpha), renderer);
+  const glow = new ParticlePool('glow', matGlow, Math.floor(budget(quality) * SHARE.glow), renderer);
+  const under = new ParticlePool('under', matUnder, Math.floor(budget(quality) * SHARE.under), renderer);
   under.mesh.renderOrder = 4;
   alpha.mesh.renderOrder = 12;
   glow.mesh.renderOrder = 13;
   group.add(under.mesh, alpha.mesh, glow.mesh);
   const pools = [alpha, glow, under];
 
-  const sprites = new SpriteBatch('main', u, env, 1024);
+  const sprites = new SpriteBatch('main', u, 1024, renderer);
   sprites.mesh.renderOrder = 14;
   group.add(sprites.mesh);
 
@@ -130,9 +152,11 @@ export function createFx(deps: RenderDeps, env: Environment): FxSystemExt {
   }
   const makeTrail = (kind: TrailKind, x: number, y: number, z: number, scale: number) => spawnEmitter(kind, x, y, z, scale, true);
 
-  const projectiles = new ProjectileRenderer(env, sprites, makeTrail);
+  const projectiles = new ProjectileRenderer(sprites, makeTrail);
   group.add(projectiles.group);
   const bars = new HealthBars(renderer, deps.camera);
+  let exposureOverride: number | null = null;
+  bars.getExposure = () => exposureOverride ?? env.exposure;
   group.add(bars.mesh);
   const reticle = new Reticle(env);
   group.add(reticle.group);
@@ -141,9 +165,11 @@ export function createFx(deps: RenderDeps, env: Environment): FxSystemExt {
   let censusT = 0;
   let disposed = false;
 
-  function valid(v: THREE.Vector3): boolean {
+  function valid(v: Vector3): boolean {
     return Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z);
   }
+
+  projectiles.warmup();
 
   const fx: FxSystemExt = {
     group,
@@ -154,8 +180,12 @@ export function createFx(deps: RenderDeps, env: Environment): FxSystemExt {
       const dt = Math.max(0, frame.dt);
       lastDt = dt;
       ctx.now = now;
-      u.uTime.value = now;
-      lighting.update(now);
+      if (atlasFresh) {
+        // the frame that generated the atlas has been submitted: free the generation scratch
+        atlasFresh = false;
+        atlas.releaseScratch();
+      }
+      updateFxUniforms(u, env, now);
       lights.update(now);
       // continuous emitters (positions were set by the game this frame)
       const rateK = density * thin(Math.max(alpha.load, glow.load * 0.8));
@@ -186,35 +216,35 @@ export function createFx(deps: RenderDeps, env: Environment): FxSystemExt {
       lights.gain = 1;
     },
 
-    muzzleFlash(pos: THREE.Vector3, dir: THREE.Vector3, size: number, kind: ProjectileKind): void {
+    muzzleFlash(pos: Vector3, dir: Vector3, size: number, kind: ProjectileKind): void {
       if (!valid(pos)) return;
       FX.muzzleFlash(ctx, pos, dir, size, kind);
     },
-    explosion(pos: THREE.Vector3, size: ExplosionSize, medium: FxMedium): void {
+    explosion(pos: Vector3, size: ExplosionSize, medium: FxMedium): void {
       if (!valid(pos)) return;
       FX.explosion(ctx, pos, size, medium);
     },
-    splash(pos: THREE.Vector3, size: number): void {
+    splash(pos: Vector3, size: number): void {
       if (!valid(pos)) return;
       FX.splash(ctx, pos.x, pos.z, size);
     },
-    impactSparks(pos: THREE.Vector3, normal: THREE.Vector3, size: number): void {
+    impactSparks(pos: Vector3, normal: Vector3, size: number): void {
       if (!valid(pos)) return;
       FX.impactSparks(ctx, pos, normal, size);
     },
-    underwaterBlast(pos: THREE.Vector3, size: number): void {
+    underwaterBlast(pos: Vector3, size: number): void {
       if (!valid(pos)) return;
       FX.underwaterBlast(ctx, pos, size);
     },
-    launchPuff(pos: THREE.Vector3, dir: THREE.Vector3): void {
+    launchPuff(pos: Vector3, dir: Vector3): void {
       if (!valid(pos)) return;
       FX.launchPuff(ctx, pos, dir);
     },
-    flash(pos: THREE.Vector3, color: THREE.ColorRepresentation, intensity: number, radius: number, duration: number): void {
+    flash(pos: Vector3, color: ColorRepresentation, intensity: number, radius: number, duration: number): void {
       if (!valid(pos)) return;
       lights.flash(ctx.now, pos.x, pos.y, pos.z, color, intensity, radius, duration);
     },
-    createEmitter(kind: EmitterKind, pos: THREE.Vector3, scale = 1): Emitter {
+    createEmitter(kind: EmitterKind, pos: Vector3, scale = 1): Emitter {
       const e = spawnEmitter(kind, pos.x, pos.y, pos.z, scale, false);
       if (!valid(pos)) e.kill();
       return e;
@@ -262,10 +292,23 @@ export function createFx(deps: RenderDeps, env: Environment): FxSystemExt {
         emitters: active.length,
         trails: projectiles.trails,
         sprites: sprites.count,
+        flashes: lights.active,
       };
     },
-    materials(): THREE.Material[] {
-      return [matAlpha, matGlow, matUnder, sprites.mesh.material as THREE.Material, ...projectiles.materials()];
+    materials(): Material[] {
+      return [matAlpha, matGlow, matUnder, sprites.material, ...projectiles.materials(), ...bars.materials(), ...reticle.materials()];
+    },
+    warmup(): void {
+      for (const p of pools) p.warmup();
+      sprites.warmup();
+      projectiles.warmup();
+      bars.warmup();
+    },
+    setExposure(e: number | null): void {
+      exposureOverride = e !== null && Number.isFinite(e) ? e : null;
+    },
+    setBarScale(k: number): void {
+      bars.setHeightScale(k);
     },
 
     dispose(): void {

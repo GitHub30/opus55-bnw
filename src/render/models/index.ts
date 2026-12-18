@@ -9,7 +9,7 @@
  * paint schemes come from team-variant materials. See materials.ts for all material keys and
  * registerMaterial(), geom/* for the procedural geometry toolkit.
  */
-import type * as THREE from 'three';
+import type { Material } from '../../gpu';
 import type { MaterialKey, ModelDesc, ModelLibrary, RenderDeps } from '../contracts';
 import type { Team, UnitTypeId } from '../../game/ids';
 import { createMaterialLibrary } from './materials';
@@ -30,7 +30,7 @@ export interface ModelLibraryExt extends ModelLibrary {
   /** Milliseconds spent generating textures so far. */
   readonly textureMs: number;
   /** Pre-create every registered material for both teams (avoid hitches / allow precompile). */
-  warmMaterials(keys?: readonly MaterialKey[]): THREE.Material[];
+  warmMaterials(keys?: readonly MaterialKey[]): Material[];
 }
 
 export function createModelLibrary(deps: RenderDeps): ModelLibraryExt {
@@ -49,15 +49,15 @@ export function createModelLibrary(deps: RenderDeps): ModelLibraryExt {
       }
       return d;
     },
-    material(key: MaterialKey, team: Team): THREE.Material {
+    material(key: MaterialKey, team: Team): Material {
       return mats.get(key, team);
     },
-    allMaterials(): THREE.Material[] {
+    allMaterials(): Material[] {
       return mats.all();
     },
     warmMaterials(keys) {
       const list = keys ?? [...new Set([...cache.values()].flatMap((d) => d.nodes.flatMap((n) => n.parts.map((p) => p.material))))];
-      const out: THREE.Material[] = [];
+      const out: Material[] = [];
       for (const k of list) for (const t of [0, 1] as const) out.push(mats.get(k, t));
       return out;
     },

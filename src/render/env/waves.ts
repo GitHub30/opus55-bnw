@@ -9,13 +9,13 @@
  * variance is handed to the shading as extra roughness). World queries (x, z) invert the horizontal
  * displacement with Newton iterations (identically on GPU and CPU).
  */
-import * as THREE from 'three';
+import { Vector3, Vector4 } from '../../gpu';
 import type { SeaState } from './presets';
 import { WORLD } from '../../game/world';
 
 export const MAX_WAVES = 12;
 /** Gravity in world units (1 unit = 10 m). */
-const G = 0.981;
+export const G = 0.981;
 const TAU = Math.PI * 2;
 
 /** Mulberry32 deterministic PRNG. */
@@ -67,15 +67,16 @@ export class WaveSet {
   marginX = 4;
   readonly zFront = WORLD.zFront;
 
-  /** GPU uniforms (shared objects; values updated in place). */
+  /** GPU uniforms (shared objects; values updated in place) — spread into every material / pass that evaluates the swell. */
   readonly uniforms = {
-    uWaveA: { value: Array.from({ length: MAX_WAVES }, () => new THREE.Vector4()) },
-    uWaveB: { value: Array.from({ length: MAX_WAVES }, () => new THREE.Vector4()) },
-    uWaveCount: { value: 0 },
+    waveA: { value: Array.from({ length: MAX_WAVES }, () => new Vector4()) },
+    waveB: { value: Array.from({ length: MAX_WAVES }, () => new Vector4()) },
+    /** x: wave count */
+    waveInfo: { value: new Vector4() },
     /** x: invDStep, y: 2/cols, z: halfTan, w: marginX */
-    uWaveFade: { value: new THREE.Vector4() },
+    waveFade: { value: new Vector4() },
     /** x: camera x, y: camera z, z: zFront */
-    uWaveCam: { value: new THREE.Vector3() },
+    waveCam: { value: new Vector4() },
   };
 
   private readonly e: WaveEval = { dx: 0, h: 0, dz: 0, sxx: 0, szz: 0, sxz: 0, hx: 0, hz: 0, edge: 1 };
@@ -152,16 +153,16 @@ export class WaveSet {
     this.halfTan = halfTan;
     this.marginX = marginX;
     const u = this.uniforms;
-    u.uWaveFade.value.set(invDStep, this.colScale, halfTan, marginX);
-    u.uWaveCam.value.set(camX, camZ, this.zFront);
+    u.waveFade.value.set(invDStep, this.colScale, halfTan, marginX);
+    u.waveCam.value.set(camX, camZ, this.zFront, 0);
   }
 
   private pack(): void {
     const u = this.uniforms;
-    u.uWaveCount.value = this.count;
+    u.waveInfo.value.x = this.count;
     for (let i = 0; i < MAX_WAVES; i++) {
-      u.uWaveA.value[i].set(this.dirX[i], this.dirZ[i], this.k[i], this.amp[i]);
-      u.uWaveB.value[i].set(this.qa[i], this.phase[i], this.lambda[i], 0);
+      u.waveA.value[i].set(this.dirX[i], this.dirZ[i], this.k[i], this.amp[i]);
+      u.waveB.value[i].set(this.qa[i], this.phase[i], this.lambda[i], 0);
     }
   }
 
@@ -240,14 +241,14 @@ export class WaveSet {
     return this.invert(x, z).h;
   }
 
-  normal(x: number, z: number, out: THREE.Vector3): THREE.Vector3 {
+  normal(x: number, z: number, out: Vector3): Vector3 {
     const e = this.invert(x, z);
     return gerstnerNormal(e, out);
   }
 }
 
 /** Normal of the displaced surface from the accumulated partial sums (cross(Tz, Tx)). */
-export function gerstnerNormal(e: WaveEval, out: THREE.Vector3): THREE.Vector3 {
+export function gerstnerNormal(e: WaveEval, out: Vector3): Vector3 {
   // Tx = (1 - sxx, hx, -sxz·edge), Tz = (-sxz, hz, 1 - szz·edge)
   const txx = 1 - e.sxx;
   const txy = e.hx;
@@ -264,70 +265,74 @@ export function smoothstep(a: number, b: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
-/** GLSL twin of WaveSet.evalAt / invert. Requires the uniforms of WaveSet.uniforms. */
-export const GERSTNER_GLSL = /* glsl */ `
-#define ENV_MAX_WAVES ${MAX_WAVES}
-uniform vec4 uWaveA[ENV_MAX_WAVES];
-uniform vec4 uWaveB[ENV_MAX_WAVES];
-uniform int uWaveCount;
-uniform vec4 uWaveFade;
-uniform vec3 uWaveCam;
+/**
+ * WGSL twin of WaveSet.evalAt / invert. `U` is the expression that holds the WaveSet uniforms (`material` in a
+ * ShaderMaterial, the params struct of a compute pass). Every evaluation of the swell on the GPU goes through
+ * these functions, so the ocean mesh, the height field, the foam injection and the CPU queries agree.
+ */
+export function gerstnerWGSL(U: string): string {
+  return /* wgsl */ `
+struct WvEval { D: vec3f, S: vec3f, Hg: vec2f, lost: f32, edge: f32 }
 
-// D = (dx, h, dz·edge); S = (sxx, szz, sxz); Hg = (hx, hz); returns edge factor. lostVar = slope variance removed by the fade.
-float envGerstner(vec2 p0, out vec3 D, out vec3 S, out vec2 Hg, out float lostVar) {
-  float d = max(uWaveCam.y - p0.y, 1.0);
-  float rowSp = d * d * uWaveFade.x;
-  float colSp = (d * uWaveFade.z + uWaveFade.w) * uWaveFade.y;
-  float edge = clamp((uWaveCam.z - p0.y) * 0.25, 0.0, 1.0);
-  D = vec3(0.0); S = vec3(0.0); Hg = vec2(0.0); lostVar = 0.0;
-  for (int i = 0; i < ENV_MAX_WAVES; i++) {
-    if (i >= uWaveCount) break;
-    vec4 a = uWaveA[i];
-    vec4 b = uWaveB[i];
-    float sp = max(length(vec2(a.x * colSp, a.y * rowSp)), 1e-4);
-    float f = smoothstep(3.0, 6.0, b.z / sp);
-    float ka0 = a.w * a.z;
-    lostVar += (1.0 - f) * ka0 * ka0 * 0.5;
-    if (f <= 0.0) continue;
-    float amp = a.w * f;
-    float qa = b.x * f;
-    float th = a.z * dot(a.xy, p0) + b.y;
-    float s = sin(th);
-    float c = cos(th);
-    D.x += qa * a.x * c;
-    D.z += qa * a.y * c;
-    D.y += amp * s;
-    float qk = qa * a.z * s;
-    S += qk * vec3(a.x * a.x, a.y * a.y, a.x * a.y);
-    Hg += amp * a.z * c * a.xy;
+// D = (dx, h, dz·edge); S = (sxx, szz, sxz); Hg = (hx, hz); edge factor; lost = slope variance removed by the fade.
+fn wvGerstner(p0: vec2f) -> WvEval {
+  var e: WvEval;
+  let d = max(${U}.waveCam.y - p0.y, 1.0);
+  let rowSp = d * d * ${U}.waveFade.x;
+  let colSp = (d * ${U}.waveFade.z + ${U}.waveFade.w) * ${U}.waveFade.y;
+  e.edge = clamp((${U}.waveCam.z - p0.y) * 0.25, 0.0, 1.0);
+  e.D = vec3f(0.0); e.S = vec3f(0.0); e.Hg = vec2f(0.0); e.lost = 0.0;
+  let n = i32(${U}.waveInfo.x + 0.5);
+  for (var i = 0; i < ${MAX_WAVES}; i++) {
+    if (i >= n) { break; }
+    let a = ${U}.waveA[i];
+    let b = ${U}.waveB[i];
+    let sp = max(length(vec2f(a.x * colSp, a.y * rowSp)), 1e-4);
+    let f = smoothstep(3.0, 6.0, b.z / sp);
+    let ka0 = a.w * a.z;
+    e.lost += (1.0 - f) * ka0 * ka0 * 0.5;
+    if (f <= 0.0) { continue; }
+    let amp = a.w * f;
+    let qa = b.x * f;
+    let th = a.z * dot(a.xy, p0) + b.y;
+    let s = sin(th);
+    let c = cos(th);
+    e.D.x += qa * a.x * c;
+    e.D.z += qa * a.y * c;
+    e.D.y += amp * s;
+    let qk = qa * a.z * s;
+    e.S += qk * vec3f(a.x * a.x, a.y * a.y, a.x * a.y);
+    e.Hg += amp * a.z * c * a.xy;
   }
-  D.z *= edge;
-  return edge;
+  e.D.z *= e.edge;
+  return e;
 }
 
-vec3 envGerstnerNormal(vec3 S, vec2 Hg, float edge) {
-  vec3 Tx = vec3(1.0 - S.x, Hg.x, -S.z * edge);
-  vec3 Tz = vec3(-S.z, Hg.y, 1.0 - S.y * edge);
+fn wvNormal(e: WvEval) -> vec3f {
+  let Tx = vec3f(1.0 - e.S.x, e.Hg.x, -e.S.z * e.edge);
+  let Tz = vec3f(-e.S.z, e.Hg.y, 1.0 - e.S.y * e.edge);
   return normalize(cross(Tz, Tx));
 }
 
-// Height (and normal) of the water at displaced world XZ — Newton inversion, identical to the CPU.
-float envWaveHeightAt(vec2 p, out vec3 nrm, out float jac) {
-  vec2 p0 = p;
-  vec3 D; vec3 S; vec2 Hg; float lv;
-  float edge = envGerstner(p0, D, S, Hg, lv);
-  for (int it = 0; it < 3; it++) {
-    vec2 F = p0 + D.xz - p;
-    float a = 1.0 - S.x;
-    float b = -S.z;
-    float c = -S.z * edge;
-    float dd = 1.0 - S.y * edge;
-    float det = max(a * dd - b * c, 0.1);
-    p0 -= vec2(dd * F.x - b * F.y, -c * F.x + a * F.y) / det;
-    edge = envGerstner(p0, D, S, Hg, lv);
+fn wvJacobian(e: WvEval) -> f32 {
+  return (1.0 - e.S.x) * (1.0 - e.S.y * e.edge) - e.S.z * e.S.z * e.edge;
+}
+
+// Swell at displaced world XZ — Newton inversion of the horizontal displacement, identical to the CPU.
+fn wvAt(p: vec2f) -> WvEval {
+  var p0 = p;
+  var e = wvGerstner(p0);
+  for (var it = 0; it < 3; it++) {
+    let F = p0 + e.D.xz - p;
+    let a = 1.0 - e.S.x;
+    let b = -e.S.z;
+    let c = -e.S.z * e.edge;
+    let dd = 1.0 - e.S.y * e.edge;
+    let det = max(a * dd - b * c, 0.1);
+    p0 -= vec2f(dd * F.x - b * F.y, -c * F.x + a * F.y) / det;
+    e = wvGerstner(p0);
   }
-  nrm = envGerstnerNormal(S, Hg, edge);
-  jac = (1.0 - S.x) * (1.0 - S.y * edge) - S.z * S.z * edge;
-  return D.y;
+  return e;
 }
 `;
+}

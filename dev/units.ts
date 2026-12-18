@@ -1,22 +1,25 @@
 /**
- * Unit renderer sandbox (aircraft, submarines, BatchedMesh renderer, thumbnails).
+ * Unit renderer sandbox (all 13 unit models on the WebGPU engine: instanced batches, thumbnails).
  *
  *   /dev/units.html                          battle: ~60 mixed units of both teams at game framing
- *        &x=0 &n=60 &env=stub|real &preset=noon &q=high &lod=0|1|2 &t=8 (fast-forward seconds)
- *   ?view=close&model=fighter&team=0         close-up of one model (&az=deg &el=deg &dist=× &anim=0 &lod)
- *   ?view=thumbs&size=256                    13 types × 2 teams via units.thumbnail() as <img>s
+ *        &x=0 &n=60 &env=stub|real &preset=noon &q=high &lod=0|1|2 &t=8 (fast-forward seconds) &warm=0
+ *        &hp=1 (force everyone's hpFrac)
+ *   ?view=close&model=fighter&team=0         close-up of one model (&az=deg &el=deg &dist=× &anim=0 &lod
+ *        &hp=0.3 (damage) &hurt=0 (hit flash) &y=altitude &ty=look-at offset)
+ *   ?view=grid&team=0|1&lod=0                all 13 models side by side, LOD pinned (&cols=4 &el &dist) — LOD / team check
+ *   ?view=thumbs&size=256                    13 types × 2 teams via units.thumbnail() as <img>s (&only=a,b)
  *   ?view=bench&n=200                        sync() cost for 200 units (prints to HUD + console)
  *
- * HUD: draw calls, triangles, batches, instances, sync() ms, model build times.
- * Sets window.__ready after a few frames; window.__units exposes the renderer for --eval scripting.
+ * HUD: draw calls, triangles, batches / unit draws, instances, sync() ms, model build times.
+ * Sets window.__ready after a few frames; window.__units exposes the renderer, window.__errors collects
+ * console / GPU errors, window.__stats the HUD numbers.
  */
-import * as THREE from 'three';
-import { createEngine, qualityFromUrl } from '../src/render/engine';
+import { Vector3, MathUtils } from '../src/gpu';
+import { createEngine, qualityFromUrl, type Engine } from '../src/render/engine';
 import { createStubEnvironment } from '../src/render/stubs';
-import { createEnvironment } from '../src/render/env';
 import { createModelLibrary, validateModel } from '../src/render/models';
-import { createUnitRenderer } from '../src/render/models/unitRenderer';
-import type { Environment, FrameInfo, UnitVisualState } from '../src/render/contracts';
+import { createUnitRenderer, type UnitRendererExt } from '../src/render/models/unitRenderer';
+import type { Environment, FrameInfo, RenderDeps, UnitVisualState } from '../src/render/contracts';
 import { UNIT_IDS, type EnvPresetId, type Team, type UnitTypeId } from '../src/game/ids';
 import { MOUNTS } from '../src/game/mounts';
 
@@ -25,6 +28,7 @@ declare global {
     __ready?: boolean;
     __units?: unknown;
     __stats?: unknown;
+    __errors?: string[];
   }
 }
 
@@ -32,62 +36,46 @@ const q = new URLSearchParams(location.search);
 const num = (k: string, d: number) => (q.has(k) ? Number(q.get(k)) : d);
 const view = q.get('view') ?? 'battle';
 const hud = document.getElementById('hud') as HTMLElement;
+const errors: string[] = [];
+window.__errors = errors;
+{
+  const orig = console.error;
+  console.error = (...a: unknown[]) => {
+    errors.push(a.map(String).join(' '));
+    orig(...a);
+  };
+  addEventListener('error', (e) => errors.push('error: ' + e.message));
+  addEventListener('unhandledrejection', (e) => errors.push('rejection: ' + String(e.reason)));
+}
 
 const canvas = document.getElementById('c') as HTMLCanvasElement;
 const quality = qualityFromUrl('high');
 if (q.has('lod')) quality.modelLod = Math.max(0, Math.min(2, num('lod', 0))) as 0 | 1 | 2;
-const engine = createEngine(canvas, { quality, adaptive: false });
-engine.resize(innerWidth, innerHeight);
-const deps = { renderer: engine.renderer, scene: engine.scene, camera: engine.camera, quality };
 const preset = (q.get('preset') as EnvPresetId) || 'noon';
 const realEnv = q.get('env') === 'real';
-let env: Environment;
-if (realEnv) {
-  env = createEnvironment(deps, preset);
-  engine.scene.environment = env.envMap;
+
+let engine!: Engine;
+let env!: Environment;
+let units!: UnitRendererExt;
+let lib!: ReturnType<typeof createModelLibrary>;
+
+async function boot(): Promise<void> {
+  engine = await createEngine(canvas, { quality, adaptive: false, onGPUError: (m) => errors.push('gpu: ' + m), onDeviceLost: (i) => errors.push('lost: ' + i.reason + ' ' + i.message) });
+  engine.resize(innerWidth, innerHeight);
+  const deps: RenderDeps = { renderer: engine.renderer, scene: engine.scene, camera: engine.camera, quality };
+  if (realEnv) {
+    const mod = await import('../src/render/env');
+    env = mod.createEnvironment(deps, preset);
+    engine.onBeforeRender((r, s, c) => env.beforeRender(r, s, c));
+  } else {
+    env = createStubEnvironment(deps, preset);
+  }
   engine.setExposure(env.exposure);
   engine.setBloom(env.bloomStrength);
-  engine.onBeforeRender((r, s, c) => env.beforeRender(r, s, c));
-} else {
-  env = createStubEnvironment(deps, preset);
-  skyEnvironment();
-}
-
-const lib = createModelLibrary(deps);
-const units = createUnitRenderer(deps, lib, env);
-engine.scene.add(units.group);
-window.__units = units;
-
-/** Simple sky radiance for the stub environment (PMREM of a gradient). */
-function skyEnvironment(): void {
-  const W = 512;
-  const H = 256;
-  const c = document.createElement('canvas');
-  c.width = W;
-  c.height = H;
-  const g = c.getContext('2d')!;
-  const grd = g.createLinearGradient(0, 0, 0, H);
-  grd.addColorStop(0, '#3d6fb0');
-  grd.addColorStop(0.32, '#7fa8d8');
-  grd.addColorStop(0.48, '#dfe8ef');
-  grd.addColorStop(0.5, '#9fb2bd');
-  grd.addColorStop(0.56, '#2b4a5c');
-  grd.addColorStop(1, '#0e2230');
-  g.fillStyle = grd;
-  g.fillRect(0, 0, W, H);
-  const rg = g.createRadialGradient(W * 0.62, H * 0.2, 0, W * 0.62, H * 0.2, 60);
-  rg.addColorStop(0, 'rgba(255,250,235,1)');
-  rg.addColorStop(1, 'rgba(255,250,235,0)');
-  g.fillStyle = rg;
-  g.fillRect(0, 0, W, H);
-  const tex = new THREE.CanvasTexture(c);
-  tex.mapping = THREE.EquirectangularReflectionMapping;
-  tex.colorSpace = THREE.SRGBColorSpace;
-  const pm = new THREE.PMREMGenerator(engine.renderer);
-  engine.scene.environment = pm.fromEquirectangular(tex).texture;
-  engine.scene.environmentIntensity = num('envI', 0.6);
-  tex.dispose();
-  pm.dispose();
+  lib = createModelLibrary(deps);
+  units = createUnitRenderer(deps, lib, env);
+  engine.scene.add(units.group);
+  window.__units = units;
 }
 
 // ─────────────────────────────────────────────────────────────── scripted actors
@@ -151,7 +139,7 @@ function addActor(type: UnitTypeId, team: Team, x: number, z: number, range = 60
     id: nextId++,
     type,
     team,
-    position: new THREE.Vector3(x, y, z),
+    position: new Vector3(x, y, z),
     facing: team === 0 ? 1 : -1,
     roll: 0,
     pitch: 0,
@@ -271,9 +259,19 @@ let frames = 0;
 const syncHist: number[] = [];
 const list: UnitVisualState[] = [];
 
+/** Build everything up front and compile the unit pipelines (what the game's loading screen does). */
+async function warmUp(): Promise<void> {
+  if (!num('warm', 1)) return;
+  const t0 = performance.now();
+  units.prepare();
+  const t1 = performance.now();
+  units.warm(true);
+  await engine.renderer.compile(engine.scene, engine.camera, engine.hdr);
+  units.warm(false);
+  console.log(`[units] prepare ${(t1 - t0).toFixed(0)} ms (textures ${lib.textureMs.toFixed(0)} ms), compile ${(performance.now() - t1).toFixed(0)} ms`);
+}
+
 function startBattle(): void {
-  // warm every LOD behind the "loading" phase so the screen-size LOD switch is immediate
-  if (num('warm', 1)) (units as unknown as { prepare(): void }).prepare();
   const cx = num('x', 0);
   const n = num('n', 60);
   const ships: UnitTypeId[] = ['patrol', 'corvette', 'destroyer', 'cruiser', 'battleship', 'carrier'];
@@ -293,7 +291,7 @@ function startBattle(): void {
     addActor(type, team, x, z, 58);
     i++;
   }
-  actors.forEach((a, j) => (a.v.hpFrac = j % 7 === 3 ? 0.25 : j % 5 === 1 ? 0.6 : 1));
+  actors.forEach((a, j) => (a.v.hpFrac = q.has('hp') ? num('hp', 1) : j % 7 === 3 ? 0.25 : j % 5 === 1 ? 0.6 : 1));
   engine.camera.fov = 30;
   engine.camera.position.set(cx, num('cy', 16), num('cz', 118));
   engine.camera.lookAt(cx, num('ly', 7), 0);
@@ -306,21 +304,56 @@ function startClose(): void {
   const a = addActor(type, team, 0, 0, 1e9);
   a.speed = 0;
   a.v.facing = 1;
+  if (q.has('y')) ALT[type] = num('y', 0);
+  a.v.position.y = DOMAIN[type] === 'surface' ? 0 : (ALT[type] ?? 0);
+  a.v.hpFrac = num('hp', 1);
+  if (q.has('hurt')) a.v.hurtT = num('hurt', 0);
   const desc = lib.get(type, quality.modelLod);
   const errs = validateModel(desc);
   if (errs.length) console.warn('[units] validate', type, errs);
   const L = Math.max(desc.bounds.length, desc.bounds.beam);
-  const az = THREE.MathUtils.degToRad(num('az', 38));
-  const el = THREE.MathUtils.degToRad(num('el', 16));
-  const dist = L * num('dist', 1.25) * (30 / 30);
+  const az = MathUtils.degToRad(num('az', 38));
+  const el = MathUtils.degToRad(num('el', 16));
+  const dist = L * num('dist', 1.25);
   engine.camera.fov = 30;
   const ty = a.v.position.y + num('ty', 0);
   engine.camera.position.set(Math.sin(az) * Math.cos(el) * dist, ty + Math.sin(el) * dist, Math.cos(az) * Math.cos(el) * dist);
   engine.camera.lookAt(0, ty, 0);
+  engine.camera.near = Math.max(0.05, dist * 0.02);
   engine.camera.updateProjectionMatrix();
-  if (q.get('water') === '0' || DOMAIN[type] === 'air') {
-    // stub water plane hidden for aircraft close-ups at altitude (keeps the horizon clean)
-  }
+}
+
+/** All 13 models in a grid (one team, one LOD pinned via &lod, default LOD0), parked. */
+function startGrid(): void {
+  const team = num('team', 0) as Team;
+  const cols = num('cols', 4);
+  const gx = num('gx', 46);
+  const gz = num('gz', 34);
+  const rows = Math.ceil(UNIT_IDS.length / cols);
+  units.pinLod(Math.max(0, Math.min(2, num('lod', 0))) as 0 | 1 | 2);
+  UNIT_IDS.forEach((u, i) => {
+    const c = i % cols;
+    const r = Math.floor(i / cols);
+    const a = addActor(u, team, (c - (cols - 1) / 2) * gx, (r - (rows - 1) / 2) * gz, 1e9);
+    a.speed = 0;
+    a.v.facing = 1;
+    a.v.hpFrac = num('hp', 1);
+    const y = DOMAIN[u] === 'surface' ? 0 : DOMAIN[u] === 'sub' ? num('suby', -1.5) : num('airy', 6);
+    a.v.position.y = y;
+    (a as Actor & { fixedY: number }).fixedY = y;
+  });
+  // frame the whole grid: half-width (cols·gx/2) must fit the horizontal half-fov
+  engine.camera.fov = 30;
+  const aspect = innerWidth / innerHeight;
+  const hh = Math.tan(MathUtils.degToRad(15));
+  const halfW = (cols * gx) / 2;
+  const halfD = (rows * gz) / 2;
+  const el = MathUtils.degToRad(num('el', 42));
+  const dist = num('dist', 1) * Math.max(halfW / (hh * aspect), (halfD * Math.sin(el) + 6) / hh) * 1.08;
+  engine.camera.position.set(num('cx', 0), num('cy', Math.sin(el) * dist), num('cz', Math.cos(el) * dist));
+  engine.camera.lookAt(num('lx', 0), 0, num('lz', 0));
+  engine.camera.far = 4000;
+  engine.camera.updateProjectionMatrix();
 }
 
 async function startThumbs(): Promise<void> {
@@ -345,18 +378,23 @@ async function startThumbs(): Promise<void> {
       grid.append(fig);
     }
   }
-  console.log(`[units] thumbnails in ${(performance.now() - t0).toFixed(0)} ms`);
+  const ms = performance.now() - t0;
+  console.log(`[units] thumbnails in ${ms.toFixed(0)} ms`);
+  window.__stats = { thumbsMs: ms };
   window.__ready = true;
 }
 
 function bench(): void {
   const n = num('n', 200);
   const types = UNIT_IDS;
-  if (num('warm', 1)) (units as unknown as { prepare(): void }).prepare();
   for (let i = 0; i < n; i++) addActor(types[i % types.length], (i % 2) as Team, -280 + (i / n) * 560, -6 + (i % 9), 30);
   const f: FrameInfo = { time: 0, dt: 1 / 60, camera: engine.camera };
   for (const a of actors) list.push(a.v);
-  // warm-up (builds models, uploads geometry)
+  engine.camera.position.set(0, 60, 520);
+  engine.camera.lookAt(0, 0, 0);
+  engine.camera.far = 4000;
+  engine.camera.updateProjectionMatrix();
+  // warm-up (builds models, merges geometry)
   units.sync(list, f);
   const times: number[] = [];
   for (let k = 0; k < 240; k++) {
@@ -369,58 +407,71 @@ function bench(): void {
   times.sort((a, b) => a - b);
   const med = times[times.length >> 1];
   const p95 = times[Math.floor(times.length * 0.95)];
-  const st = (units as unknown as { stats(): unknown }).stats();
+  const st = units.stats();
   const msg = `bench ${n} units: sync median ${med.toFixed(3)} ms, p95 ${p95.toFixed(3)} ms ${JSON.stringify(st)}`;
   console.log(msg);
   window.__stats = { median: med, p95, n, stats: st };
   hud.textContent = msg;
 }
 
-if (view === 'battle') startBattle();
-else if (view === 'close') startClose();
-else if (view === 'bench') bench();
-for (const a of actors) list.push(a.v);
-
-// fast-forward (lets aircraft get into turns for screenshots)
-{
-  const ff = num('t', 0);
-  const f: FrameInfo = { time: 0, dt: 1 / 30, camera: engine.camera };
-  for (let k = 0; k < ff * 30; k++) {
-    f.time += f.dt;
-    for (const a of actors) stepActor(a, f.dt, f.time);
-    units.sync(list, f);
+async function main(): Promise<void> {
+  await boot();
+  if (view === 'thumbs') {
+    await startThumbs();
+    return;
   }
-}
+  if (view !== 'close' && view !== 'grid') await warmUp();
+  if (view === 'battle') startBattle();
+  else if (view === 'close') startClose();
+  else if (view === 'grid') startGrid();
+  else if (view === 'bench') bench();
+  if (view !== 'bench') for (const a of actors) list.push(a.v);
 
-if (view === 'thumbs') {
-  void startThumbs();
-} else {
-  const anim = q.get('anim') !== '0';
+  // fast-forward (lets aircraft get into turns for screenshots)
+  {
+    const ff = num('t', 0);
+    const f: FrameInfo = { time: 0, dt: 1 / 30, camera: engine.camera };
+    for (let k = 0; k < ff * 30; k++) {
+      f.time += f.dt;
+      for (const a of actors) stepActor(a, f.dt, f.time);
+      units.sync(list, f);
+    }
+  }
+
+  const anim = q.get('anim') !== '0' && view !== 'grid';
   let simT = num('t', 0);
   engine.onFrame((f) => {
     env.update(f);
     simT += anim ? f.dt : 0;
     if (anim && view !== 'bench') for (const a of actors) stepActor(a, f.dt, simT);
+    if (view === 'grid') for (const a of actors) a.v.position.y = (a as Actor & { fixedY: number }).fixedY;
     const fr: FrameInfo = { time: simT, dt: anim ? f.dt : 0, camera: f.camera };
     if (view !== 'bench') units.sync(list, fr);
-    const st = (units as unknown as { stats(): { syncMs: number; batches: number; instances: number; units: number; triangles: number; lods: string; lodQueue: number } }).stats();
+    const st = units.stats();
     syncHist.push(st.syncMs);
     if (syncHist.length > 60) syncHist.shift();
-    if (++frames === 6) window.__ready = true;
+    if (++frames === num('frames', 4)) window.__ready = true;
     if (view === 'bench') return;
     const es = engine.stats();
     // median of the last 60 syncs (robust to the frames that build models / upload geometry)
     const avg = [...syncHist].sort((a, b) => a - b)[syncHist.length >> 1];
-    const builds = [...(lib as unknown as { buildTimes: Map<string, number> }).buildTimes]
+    const builds = [...lib.buildTimes]
       .filter(([k]) => k.endsWith(':0'))
       .map(([k, v]) => `${k.slice(0, -2)} ${v.toFixed(0)}`)
       .join('  ');
-    hud.textContent =
-      `draw calls ${es.calls}  tris ${(es.triangles / 1e6).toFixed(2)}M  frame ${es.frameMs.toFixed(1)}ms\n` +
-      `units ${st.units}  batches ${st.batches}  instances ${st.instances}  unit tris ${(st.triangles / 1e6).toFixed(2)}M  sync(med) ${avg.toFixed(3)}ms  lod0/1/2 ${st.lods} (queue ${st.lodQueue})\n` +
-      `LOD0 build ms: ${builds}`;
-    window.__stats = { calls: es.calls, sceneTriangles: es.triangles, ...st, syncAvg: avg };
+    if (q.get('hud') !== '0')
+      hud.textContent =
+        `draw calls ${es.calls}  tris ${(es.triangles / 1e6).toFixed(2)}M  frame ${es.frameMs.toFixed(1)}ms  pipelines ${es.pipelines}\n` +
+        `units ${st.units} (drawn ${st.instances}, culled ${st.culled})  batches ${st.batches}  unit draws ${st.draws} (+${st.shadowDraws}/cascade)  unit tris ${(st.triangles / 1e6).toFixed(2)}M  sync(med) ${avg.toFixed(3)}ms  lod0/1/2 ${st.lods} (queue ${st.lodQueue})\n` +
+        `LOD0 build ms: ${builds}  textures ${lib.textureMs.toFixed(0)} ms`;
+    window.__stats = { calls: es.calls, sceneTriangles: es.triangles, frameMs: es.frameMs, ...st, syncAvg: avg };
   });
-  window.addEventListener('resize', () => engine.resize(innerWidth, innerHeight));
+  addEventListener('resize', () => engine.resize(innerWidth, innerHeight));
   engine.start();
 }
+
+main().catch((e) => {
+  errors.push('main: ' + (e instanceof Error ? e.stack ?? e.message : String(e)));
+  console.error(e);
+  window.__ready = true;
+});

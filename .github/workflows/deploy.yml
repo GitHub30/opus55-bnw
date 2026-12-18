@@ -24,6 +24,12 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # Rebuild src/wasm/steelwake.wasm from wasm/ (Rust) so the deployed module always matches the source
+      # (ubuntu-latest ships rustup + stable Rust).
+      - name: Install the WebAssembly target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Build the WebAssembly module
+        run: npm run wasm
       - name: Type-check
         run: npm run typecheck
       - name: Build

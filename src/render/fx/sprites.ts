@@ -1,12 +1,24 @@
 /**
  * Per-frame sprite batch: instanced quads rewritten by the CPU every frame (tracers, projectile glows,
  * rocket motors, jet engine glows). One draw call; only [0, count) is uploaded. Emissive / blackbody
- * shading identical to the particle pools, with env fog transmittance.
+ * shading identical to the particle pools, with env fog transmittance; HDR output feeds the bloom.
  */
-import * as THREE from 'three';
-import type { Environment } from '../contracts';
-import { ATLAS_GRID } from './atlas';
+import {
+  AddEquation,
+  BufferAttribute,
+  CustomBlending,
+  DynamicDrawUsage,
+  InstancedBufferGeometry,
+  InstancedInterleavedBuffer,
+  InterleavedBufferAttribute,
+  Mesh,
+  OneFactor,
+  OneMinusSrcAlphaFactor,
+  ShaderMaterial,
+} from '../../gpu';
+import type { Renderer } from '../../gpu';
 import type { FxUniforms } from './materials';
+import { ATLAS_GRID, FX_BLACKBODY_WGSL } from './shaders';
 
 const STRIDE = 16;
 
@@ -23,132 +35,139 @@ export const SF = {
   ABOVE: 16,
 } as const;
 
-const VERT = /* glsl */ `
-attribute vec4 b0; // pos, size (half width)
-attribute vec4 b1; // axis (world, length = full length), aspect
-attribute vec4 b2; // rgb, alpha (occlusion)
-attribute vec4 b3; // frame, flags, emit, rot
-varying vec2 vUv;
-varying vec3 vWorld;
-varying vec4 vColor;
-varying float vEmit;
-flat varying int vFlags;
-void main() {
-  int fl = int(b3.y + 0.5);
-  vFlags = fl;
-  vec3 camR = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
-  vec3 camU = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
-  vec3 X;
-  vec3 Y;
-  vec2 ext = vec2(b0.w, b0.w * b1.w);
-  vec3 center = b0.xyz;
-  float al = length(b1.xyz);
+const SPRITE_WGSL = /* wgsl */ `
+${FX_BLACKBODY_WGSL}
+const SF_EMISSIVE: u32 = 1u;
+const SF_FIRE: u32 = 2u;
+const SF_BASE: u32 = 4u;
+const SF_ABOVE: u32 = 16u;
+const FX_GRID: f32 = ${ATLAS_GRID}.0;
+
+struct SIn {
+  @location(0) position: vec3f,
+  @location(1) b0: vec4f, // pos, size (half width)
+  @location(2) b1: vec4f, // axis (world, length = full length), aspect
+  @location(3) b2: vec4f, // rgb, alpha (occlusion)
+  @location(4) b3: vec4f, // frame, flags, emit, rot
+}
+struct SOut {
+  @builtin(position) clip: vec4f,
+  @location(0) uv: vec2f,
+  @location(1) wp: vec3f,
+  @location(2) color: vec4f,
+  @location(3) emit: f32,
+  @location(4) @interpolate(flat) flags: u32,
+}
+
+@vertex fn vs(in: SIn) -> SOut {
+  var o: SOut;
+  let fl = u32(in.b3.y + 0.5);
+  o.flags = fl;
+  let camR = frame.invView[0].xyz;
+  let camU = frame.invView[1].xyz;
+  var X: vec3f;
+  var Y: vec3f;
+  var ext = vec2f(in.b0.w, in.b0.w * in.b1.w);
+  var center = in.b0.xyz;
+  let al = length(in.b1.xyz);
   if (al > 1e-6) {
-    vec3 av = mat3(viewMatrix) * b1.xyz;
-    float l = length(av.xy);
-    vec2 d = l > 1e-6 ? av.xy / l : vec2(1.0, 0.0);
+    let av = (frame.view * vec4f(in.b1.xyz, 0.0)).xyz;
+    let l = length(av.xy);
+    var d = vec2f(1.0, 0.0);
+    if (l > 1e-6) { d = av.xy / l; }
     X = camR * d.x + camU * d.y;
     Y = -camR * d.y + camU * d.x;
-    float halfLen = 0.5 * l + b0.w;
-    ext = vec2(halfLen, b0.w * b1.w);
-    if ((fl & 4) != 0) center = b0.xyz + X * halfLen * 0.85;
-    else center = b0.xyz - X * (halfLen - b0.w);
+    let halfLen = 0.5 * l + in.b0.w;
+    ext = vec2f(halfLen, in.b0.w * in.b1.w);
+    if ((fl & SF_BASE) != 0u) { center = in.b0.xyz + X * halfLen * 0.85; }
+    else { center = in.b0.xyz - X * (halfLen - in.b0.w); }
   } else {
-    float c = cos(b3.w);
-    float s = sin(b3.w);
+    let c = cos(in.b3.w);
+    let s = sin(in.b3.w);
     X = camR * c + camU * s;
     Y = -camR * s + camU * c;
   }
-  vec3 wp = center + X * position.x * ext.x + Y * position.y * ext.y;
-  vWorld = wp;
-  gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
-  float frame = b3.x;
-  vec2 cell = vec2(mod(frame, ${ATLAS_GRID}.0), floor(frame / ${ATLAS_GRID}.0));
-  vUv = (cell + position.xy * 0.5 + 0.5) / ${ATLAS_GRID}.0;
-  vColor = b2;
-  vEmit = b3.z;
+  let wp = center + X * in.position.x * ext.x + Y * in.position.y * ext.y;
+  o.wp = wp;
+  o.clip = frame.viewProj * vec4f(wp, 1.0);
+  let fr = in.b3.x;
+  let cell = vec2f(fr - FX_GRID * floor(fr / FX_GRID), floor(fr / FX_GRID));
+  o.uv = (cell + vec2f(in.position.x * 0.5 + 0.5, 0.5 - in.position.y * 0.5)) / FX_GRID;
+  o.color = in.b2;
+  o.emit = in.b3.z;
+  return o;
 }
-`;
 
-function frag(fog: string): string {
-  return /* glsl */ `
-uniform sampler2D uAtlas;
-uniform float uFireGain;
-${fog}
-varying vec2 vUv;
-varying vec3 vWorld;
-varying vec4 vColor;
-varying float vEmit;
-flat varying int vFlags;
-vec3 bbChroma(float T) {
-  float g;
-  float b;
-  if (T < 1200.0) { g = mix(0.012, 0.086, clamp((T - 800.0) / 400.0, 0.0, 1.0)); b = 0.0; }
-  else if (T < 2000.0) { g = mix(0.086, 0.25, (T - 1200.0) / 800.0); b = mix(0.0, 0.006, (T - 1200.0) / 800.0); }
-  else if (T < 3000.0) { g = mix(0.25, 0.456, (T - 2000.0) / 1000.0); b = mix(0.006, 0.147, (T - 2000.0) / 1000.0); }
-  else { g = mix(0.456, 0.955, clamp((T - 3000.0) / 3500.0, 0.0, 1.0)); b = mix(0.147, 0.99, clamp((T - 3000.0) / 3500.0, 0.0, 1.0)); }
-  return vec3(1.0, g, b);
-}
-void main() {
-  vec4 tex = texture2D(uAtlas, vUv);
-  float cov = tex.b;
-  float aux = tex.a;
-  if (cov < 0.002) discard;
-  if ((vFlags & 16) != 0 && envUnderwater(vWorld) > 0.5) discard;
-  vec3 em;
-  if ((vFlags & 2) != 0) {
-    float T = vEmit * (0.42 + 0.78 * aux);
-    float x = max(T - 650.0, 0.0) / 850.0;
-    em = bbChroma(T) * (x * x * x) * uFireGain * (0.35 + 0.65 * cov) * vColor.rgb;
+@fragment fn fs(in: SOut) -> @location(0) vec4f {
+  let tex = textureSample(fxAtlas, fxAtlas_s, in.uv);
+  let cov = tex.b;
+  let aux = tex.a;
+  var a = cov;
+  if ((in.flags & SF_ABOVE) != 0u && envUnderwater(in.wp) > 0.5) { a = 0.0; }
+  if (a < 0.002) { discard; }
+  var em: vec3f;
+  if ((in.flags & SF_FIRE) != 0u) {
+    let T = in.emit * (0.42 + 0.78 * aux);
+    em = fxBlackbody(T, material.fireGain) * (0.35 + 0.65 * cov) * in.color.rgb;
   } else {
-    em = mix(vColor.rgb, vec3(1.0), aux * 0.7) * vEmit * (cov + aux * 1.5);
+    em = mix(in.color.rgb, vec3f(1.0), aux * 0.7) * in.emit * (cov + aux * 1.5);
   }
-  vec3 f0 = envFog(vec3(0.0), vWorld);
-  vec3 tr = envFog(vec3(1.0), vWorld) - f0;
-  float occ = vColor.a * cov;
-  gl_FragColor = vec4(em * tr * cov + f0 * occ, occ);
+  let occ = in.color.a * a;
+  let f0 = envFog(vec3f(0.0), in.wp);
+  let full = envFog(em * a, in.wp);
+  // fog(em·a) − fog(0) = em·a·T; in-scatter only behind the occluding part
+  return vec4f(full - f0 + f0 * occ, occ);
 }
 `;
-}
 
 export class SpriteBatch {
-  readonly mesh: THREE.Mesh;
-  private geometry: THREE.InstancedBufferGeometry;
-  private buffer!: THREE.InstancedInterleavedBuffer;
+  readonly mesh: Mesh;
+  readonly material: ShaderMaterial;
+  private geometry: InstancedBufferGeometry;
+  private buffer!: InstancedInterleavedBuffer;
   private data!: Float32Array;
   private capacity = 0;
   private n = 0;
 
-  constructor(name: string, u: FxUniforms, env: Environment, capacity = 1024) {
-    this.geometry = new THREE.InstancedBufferGeometry();
-    this.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
-    this.geometry.setIndex([0, 1, 2, 0, 2, 3]);
+  constructor(
+    name: string,
+    u: FxUniforms,
+    capacity = 1024,
+    private readonly renderer: Renderer | null = null,
+  ) {
+    this.geometry = new InstancedBufferGeometry();
+    this.geometry.setAttribute('position', new BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
+    this.geometry.setIndex(new BufferAttribute(new Uint16Array([0, 1, 2, 0, 2, 3]), 1));
     this.allocate(capacity);
-    const uniforms: Record<string, THREE.IUniform> = {};
-    const envU = env.fogShader.uniforms;
-    for (const k in envU) uniforms[k] = envU[k];
-    uniforms.uAtlas = u.uAtlas;
-    uniforms.uFireGain = u.uFireGain;
-    const material = new THREE.ShaderMaterial({
+    this.material = new ShaderMaterial({
       name: 'fx.sprites.' + name,
-      vertexShader: VERT,
-      fragmentShader: frag(env.fogShader.glsl),
-      uniforms,
+      code: SPRITE_WGSL,
+      uniforms: { fireGain: u.fireGain, fxAtlas: u.atlas },
+      attributes: ['position', 'b0', 'b1', 'b2', 'b3'],
       transparent: true,
       depthWrite: false,
       depthTest: true,
-      blending: THREE.CustomBlending,
-      blendEquation: THREE.AddEquation,
-      blendSrc: THREE.OneFactor,
-      blendDst: THREE.OneMinusSrcAlphaFactor,
-      blendSrcAlpha: THREE.OneFactor,
-      blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+      blending: CustomBlending,
+      blendEquation: AddEquation,
+      blendSrc: OneFactor,
+      blendDst: OneMinusSrcAlphaFactor,
+      blendSrcAlpha: OneFactor,
+      blendDstAlpha: OneMinusSrcAlphaFactor,
     });
-    this.mesh = new THREE.Mesh(this.geometry, material);
+    this.mesh = new Mesh(this.geometry, this.material);
     this.mesh.name = 'fx.sprites.' + name;
     this.mesh.frustumCulled = false;
     this.mesh.matrixAutoUpdate = false;
-    this.geometry.instanceCount = 0;
+    // one degenerate (zero-size) sprite until the first frame, so renderer.compile() builds the pipeline
+    this.geometry.instanceCount = 1;
+  }
+
+  /** Draw one invisible sprite until the next end() (pipeline warm-up through renderer.compile). */
+  warmup(): void {
+    this.data.fill(0, 0, STRIDE);
+    this.buffer.addUpdateRange(0, STRIDE);
+    this.buffer.needsUpdate = true;
+    if (this.geometry.instanceCount === 0) this.geometry.instanceCount = 1;
   }
 
   private allocate(cap: number): void {
@@ -156,10 +175,10 @@ export class SpriteBatch {
     this.capacity = cap;
     this.data = new Float32Array(cap * STRIDE);
     if (old) this.data.set(old.subarray(0, Math.min(old.length, this.data.length)));
-    if (this.buffer) this.geometry.dispose();
-    this.buffer = new THREE.InstancedInterleavedBuffer(this.data, STRIDE, 1);
-    this.buffer.setUsage(THREE.DynamicDrawUsage);
-    for (let i = 0; i < 4; i++) this.geometry.setAttribute('b' + i, new THREE.InterleavedBufferAttribute(this.buffer, 4, i * 4));
+    if (this.buffer) this.renderer?.resources.releaseBuffer(this.buffer);
+    this.buffer = new InstancedInterleavedBuffer(this.data, STRIDE, 1);
+    this.buffer.setUsage(DynamicDrawUsage);
+    for (let i = 0; i < 4; i++) this.geometry.setAttribute('b' + i, new InterleavedBufferAttribute(this.buffer, 4, i * 4));
   }
 
   /** true after end(): the next add() starts a new frame. */
@@ -210,12 +229,13 @@ export class SpriteBatch {
     this.n++;
   }
 
-  /** Upload this frame's sprites (an empty frame draws nothing; the mesh stays visible for precompile). */
+  /** Upload this frame's sprites (an empty frame draws nothing). */
   end(): void {
     if (this.ended) this.n = 0;
     this.ended = true;
     this.geometry.instanceCount = this.n;
     if (this.n > 0) {
+      this.buffer.clearUpdateRanges();
       this.buffer.addUpdateRange(0, this.n * STRIDE);
       this.buffer.needsUpdate = true;
     }
@@ -223,6 +243,7 @@ export class SpriteBatch {
 
   dispose(): void {
     this.geometry.dispose();
-    (this.mesh.material as THREE.Material).dispose();
+    this.material.dispose();
+    this.renderer?.resources.releaseBuffer(this.buffer);
   }
 }

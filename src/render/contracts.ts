@@ -5,8 +5,11 @@
  *
  * Every visual module is created with a RenderDeps object and must work standalone in a sandbox page
  * (dev/*.html) using src/render/engine.ts + src/render/stubs.ts.
+ *
+ * Rendering runs on STEELWAKE's own WebGPU engine (src/gpu, see src/gpu/PORTING.md). Its math / scene
+ * types keep three.js's API, so the `THREE.` names below refer to src/gpu classes.
  */
-import type * as THREE from 'three';
+import type * as THREE from '../gpu';
 import type { EnvPresetId, FortressTurretKind, ProjectileKind, Team, UnitTypeId } from '../game/ids';
 import type { ProjectileState } from '../game/types';
 
@@ -76,7 +79,7 @@ export interface FrameInfo {
 }
 
 export interface RenderDeps {
-  renderer: THREE.WebGLRenderer;
+  renderer: THREE.Renderer;
   scene: THREE.Scene;
   camera: THREE.PerspectiveCamera;
   quality: QualitySettings;
@@ -105,8 +108,11 @@ export interface Environment {
   setQuality(q: QualitySettings): void;
   /** Animate water, clouds, caustics; move shadow camera to cover the view. */
   update(frame: FrameInfo): void;
-  /** Called right before the main scene render each frame (planar reflection pass etc.). */
-  beforeRender(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera): void;
+  /**
+   * Called right before the main scene render each frame, after the shadow maps are prepared: record
+   * offscreen GPU work (ocean spectrum / FFT, foam, clouds, planar reflection) into renderer.encoder.
+   */
+  beforeRender(renderer: THREE.Renderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera): void;
 
   /** CPU evaluation of the exact same wave function the GPU uses: surface height at (x,z) now. */
   waterHeight(x: number, z: number): number;
@@ -118,19 +124,12 @@ export interface Environment {
   addFoam(x: number, z: number, radius: number, amount: number): void;
 
   /**
-   * Inject atmospheric haze + underwater absorption/scatter + underwater caustics into a built-in
-   * material (MeshStandardMaterial / MeshPhysicalMaterial / MeshLambertMaterial / MeshBasicMaterial).
-   * Must work for Mesh, InstancedMesh and BatchedMesh. Idempotent. Returns the same material.
+   * The environment's WGSL chunk (envSkyRadiance, envSunVisibility, envModulateLighting, envFog,
+   * envUnderwater + its uniforms/textures). createEnvironment installs it with
+   * deps.renderer.setEnvironment(shader); every material then gets haze, underwater absorption/scatter and
+   * caustics, and custom ShaderMaterials can call envFog / envUnderwater directly.
    */
-  patchMaterial<T extends THREE.Material>(m: T): T;
-  /**
-   * For custom ShaderMaterials (particles, projectiles): uniforms to merge (shared objects — do not
-   * clone) + GLSL defining `vec3 envFog(vec3 color, vec3 worldPos)` (applies haze/underwater tint) and
-   * `float envUnderwater(vec3 worldPos)` (1 below the local water surface, else 0).
-   */
-  readonly fogShader: { uniforms: Record<string, THREE.IUniform>; glsl: string };
-  /** Sky radiance environment (PMREM) — integration assigns it to scene.environment. */
-  readonly envMap: THREE.Texture | null;
+  readonly shader: THREE.EnvironmentShader;
   dispose(): void;
 }
 
@@ -168,7 +167,7 @@ export interface ModelNodeDesc {
   spinSpeed?: number;
   /**
    * Geometry pieces in node-local space. Each geometry MUST be an indexed BufferGeometry with exactly
-   * the attributes position (vec3), normal (vec3), uv (vec2) — no others — so they can share BatchedMeshes.
+   * the attributes position (vec3), normal (vec3), uv (vec2) — no others — so they can be merged/instanced.
    */
   parts: { geometry: THREE.BufferGeometry; material: MaterialKey }[];
 }
@@ -212,13 +211,13 @@ export interface ModelLibrary {
   get(id: UnitTypeId, lod: 0 | 1 | 2): ModelDesc;
   /** Shared material for a key and team. Same instance for repeated calls. */
   material(key: MaterialKey, team: Team): THREE.Material;
-  /** All material instances created so far (for patching / disposal / precompile). */
+  /** All material instances created so far (for disposal / precompile). */
   allMaterials(): THREE.Material[];
   dispose(): void;
 }
 
 /**
- * Renders all units of the battle efficiently (BatchedMesh per material). Implemented in
+ * Renders all units of the battle efficiently (instanced draws per part geometry + material). Implemented in
  * src/render/models/unitRenderer.ts:
  *   export function createUnitRenderer(deps: RenderDeps, lib: ModelLibrary, env: Environment): UnitRenderer
  */
@@ -285,7 +284,7 @@ export interface FortressVisual {
   /** World points where explosions should play when the fortress is destroyed. */
   readonly collapseAnchors: readonly THREE.Vector3[];
   update(frame: FrameInfo): void;
-  /** All materials (integration patches them with env.patchMaterial). */
+  /** All materials (for disposal / precompile). */
   materials(): THREE.Material[];
   dispose(): void;
 }

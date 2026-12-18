@@ -268,7 +268,7 @@ export default {
   'menu.loadingShaders': '正在编译着色器…',
   'menu.loadingStage': '舰队集结中…',
   'menu.ready': '准备就绪',
-  'menu.noWebgl': '此设备或浏览器不支持 WebGL 2。',
+  'menu.noWebgpu': '此设备或浏览器不支持 WebGPU。请使用最新版 Chrome 或 Edge、Safari 26 及以上版本，或 Firefox 141 及以上版本。',
   'menu.versus': '蔚蓝舰队 vs 余烬舰队',
 
   // ── 玩法说明

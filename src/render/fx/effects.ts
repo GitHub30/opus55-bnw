@@ -6,7 +6,7 @@
  * Scale conventions (world units, 1 u ≈ 10 m): explosion radius R = 1 / 1.8 / 3 / 5 for
  * small / medium / large / huge. Water columns: splash(size) rises ≈ 1.6·size^0.85 + 0.5 units.
  */
-import * as THREE from 'three';
+import { Vector3 } from '../../gpu';
 import type { Environment, ExplosionSize, FxMedium, ProjectileKind } from '../contracts';
 import type { FlashLights } from './lights';
 import { FRAME } from './atlas';
@@ -36,11 +36,11 @@ export const RADIUS: Record<ExplosionSize, number> = { small: 1, medium: 1.8, la
 const G_WATER = 9;
 const G_DEBRIS = 14;
 
-const _d = new THREE.Vector3();
-const _a = new THREE.Vector3();
-const _b = new THREE.Vector3();
+const _d = new Vector3();
+const _a = new Vector3();
+const _b = new Vector3();
 
-function randDir(rng: Rng, out: THREE.Vector3, upBias = 0): THREE.Vector3 {
+function randDir(rng: Rng, out: Vector3, upBias = 0): Vector3 {
   // uniform on the sphere, optionally pushed upward
   const z = rng.signed();
   const t = rng.next() * Math.PI * 2;
@@ -500,7 +500,7 @@ function bubbleBurst(ctx: FxCtx, x: number, y: number, z: number, R: number, n0:
 
 // ─────────────────────────────────────────────────────────────────────────────── explosions
 
-export function explosion(ctx: FxCtx, pos: THREE.Vector3, size: ExplosionSize, medium: FxMedium): void {
+export function explosion(ctx: FxCtx, pos: Vector3, size: ExplosionSize, medium: FxMedium): void {
   const R = RADIUS[size];
   if (medium === 'underwater') {
     underwaterBlast(ctx, pos, R * 1.1);
@@ -597,7 +597,7 @@ function dust(ctx: FxCtx, x: number, y: number, z: number, R: number): void {
 
 // ─────────────────────────────────────────────────────────────────────────────── underwater
 
-export function underwaterBlast(ctx: FxCtx, pos: THREE.Vector3, size: number): void {
+export function underwaterBlast(ctx: FxCtx, pos: Vector3, size: number): void {
   const { S, rng } = ctx;
   const s = Math.max(0.3, size);
   const x = pos.x;
@@ -734,7 +734,7 @@ function dome(ctx: FxCtx, x: number, z: number, s: number, delay: number): void 
 
 // ─────────────────────────────────────────────────────────────────────────────── small one-shots
 
-export function impactSparks(ctx: FxCtx, pos: THREE.Vector3, normal: THREE.Vector3, size: number): void {
+export function impactSparks(ctx: FxCtx, pos: Vector3, normal: Vector3, size: number): void {
   const s = Math.max(0.2, size);
   _a.copy(normal);
   if (_a.lengthSq() < 1e-6) _a.set(0, 1, 0);
@@ -775,7 +775,7 @@ export function impactSparks(ctx: FxCtx, pos: THREE.Vector3, normal: THREE.Vecto
   if (s > 0.9) ctx.lights.flash(ctx.now, pos.x, pos.y, pos.z, 0xffc080, 6 * s, 6 * s, 0.12);
 }
 
-export function launchPuff(ctx: FxCtx, pos: THREE.Vector3, dir: THREE.Vector3): void {
+export function launchPuff(ctx: FxCtx, pos: Vector3, dir: Vector3): void {
   const { S, rng } = ctx;
   _a.copy(dir);
   if (_a.lengthSq() < 1e-6) _a.set(0, 1, 0);
@@ -824,7 +824,7 @@ export function launchPuff(ctx: FxCtx, pos: THREE.Vector3, dir: THREE.Vector3): 
 }
 
 /** Muzzle flash sized by calibre: cone + core + smoke; heavy guns add a fireball and a smoke ring. */
-export function muzzleFlash(ctx: FxCtx, pos: THREE.Vector3, dir: THREE.Vector3, size: number, kind: ProjectileKind): void {
+export function muzzleFlash(ctx: FxCtx, pos: Vector3, dir: Vector3, size: number, kind: ProjectileKind): void {
   const { S, rng } = ctx;
   const s = Math.max(0.2, size);
   _a.copy(dir);
@@ -948,7 +948,7 @@ export function muzzleFlash(ctx: FxCtx, pos: THREE.Vector3, dir: THREE.Vector3, 
   }
 }
 
-function fireballDirected(ctx: FxCtx, pos: THREE.Vector3, dir: THREE.Vector3, s: number): void {
+function fireballDirected(ctx: FxCtx, pos: Vector3, dir: Vector3, s: number): void {
   const { S, rng } = ctx;
   const n = ctx.count(ctx.alpha, 12, 5);
   for (let i = 0; i < n; i++) {

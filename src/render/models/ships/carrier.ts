@@ -8,7 +8,7 @@
  * Mounts: 0 CIWS island + stern sponson (turret 2) · 1 SAM box launcher on the starboard quarter (launcher 2)
  *         · 2 catapult 0 launch point (1, direction +X).
  */
-import * as THREE from 'three';
+import { ShapeUtils, Vector2 } from '../../../gpu';
 import type { ModelDesc } from '../../contracts';
 import type { Lod } from '../geom/lod';
 import type { NodeCtx } from '../geom/model';
@@ -112,10 +112,10 @@ export function buildCarrier(lod: Lod): ModelDesc {
   {
     const b = N.m('flightDeck');
     const n = poly.length / 2;
-    const pts: THREE.Vector2[] = [];
-    for (let i = 0; i < n; i++) pts.push(new THREE.Vector2(poly[i * 2], poly[i * 2 + 1]));
+    const pts: Vector2[] = [];
+    for (let i = 0; i < n; i++) pts.push(new Vector2(poly[i * 2], poly[i * 2 + 1]));
     // subdivide the deck into a grid-friendly triangulation by adding the outline only (flat top)
-    const tris = THREE.ShapeUtils.triangulateShape(pts, []);
+    const tris = ShapeUtils.triangulateShape(pts, []);
     const base = b.vc;
     for (const p of pts) b.v(p.x, yTop, p.y, 0, 1, 0, (p.x - CD.x0) / (CD.x1 - CD.x0), (p.y - CD.z0) / (CD.z1 - CD.z0));
     for (const [a, c, d] of tris) {

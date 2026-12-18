@@ -3,7 +3,7 @@
  * close-in system, a trainable box launcher and an underwater torpedo door — all on the shared
  * skinned rig (bones: base → yaw → pitch → barrels / spin / door). Authored facing local +X.
  */
-import * as THREE from 'three';
+import { BufferGeometry, Vector3 } from '../../gpu';
 import type { FortressTurretKind } from '../../game/ids';
 import { bbox, ccyl, extrude, lathe, mat, sphere, torus, tubePath, V3 } from './geom';
 import type { Rig, RigKey } from './rig';
@@ -28,7 +28,7 @@ const alongX = (x: number, y: number, z: number, sx = 1, sy = 1, sz = 1) => mat(
 const alongZ = (x: number, y: number, z: number) => mat(x, y, z, HALF_PI, 0, 0);
 
 /** Lathe profile of a gun barrel: [x, r] stations (breech → muzzle), hollow bore at the muzzle. */
-function barrel(st: [number, number][], bore: number, boreDepth: number, seg: number): THREE.BufferGeometry {
+function barrel(st: [number, number][], bore: number, boreDepth: number, seg: number): BufferGeometry {
   const p: [number, number][] = [[0, st[0][0]]];
   for (const [x, r] of st) p.push([r, x]);
   const L = st[st.length - 1][0];
@@ -39,7 +39,7 @@ function barrel(st: [number, number][], bore: number, boreDepth: number, seg: nu
 }
 
 /** Ribbed cooling jacket profile (alternating radii). */
-function ribbed(x0: number, x1: number, r: number, rib: number, pitch: number, seg: number): THREE.BufferGeometry {
+function ribbed(x0: number, x1: number, r: number, rib: number, pitch: number, seg: number): BufferGeometry {
   const p: [number, number][] = [[0, x0], [r, x0]];
   for (let x = x0 + pitch * 0.5; x < x1 - pitch * 0.25; x += pitch) {
     p.push([r, x - pitch * 0.18]);
@@ -60,7 +60,7 @@ export interface TurretInst {
   barrels: number[];
   barrelRest: number[];
   muzzleBone: number[];
-  muzzleLocal: THREE.Vector3[];
+  muzzleLocal: Vector3[];
   spin: number;
   door: number;
   elevMin: number;
@@ -143,7 +143,7 @@ function roofHatch(c: TurretBuildCtx, bone: number, x: number, y: number, z: num
   rig.add('rigSteel', bone, bbox(0.1, 0.07, r * 0.9, 0.02), mat(x - r * 0.95, y + 0.05, z));
 }
 
-function handRail(c: TurretBuildCtx, bone: number, pts: THREE.Vector3[], r = 0.025): void {
+function handRail(c: TurretBuildCtx, bone: number, pts: Vector3[], r = 0.025): void {
   c.rig.add('rigSteel', bone, tubePath(pts, r, c.q.lod === 0 ? 6 : 4, 3), null);
 }
 
@@ -242,7 +242,7 @@ function coastalGun(c: TurretBuildCtx, slot: number, B: number, heavy: boolean):
     it.barrels.push(Bi);
     it.barrelRest.push(0.55 * s);
     it.muzzleBone.push(Bi);
-    it.muzzleLocal.push(new THREE.Vector3(L, 0, 0));
+    it.muzzleLocal.push(new Vector3(L, 0, 0));
   }
   return it;
 }
@@ -305,7 +305,7 @@ function aaGun(c: TurretBuildCtx, slot: number, B: number): TurretInst {
     it.barrels.push(Bi);
     it.barrelRest.push(0.95);
     it.muzzleBone.push(Bi);
-    it.muzzleLocal.push(new THREE.Vector3(3.12, 0, 0));
+    it.muzzleLocal.push(new Vector3(3.12, 0, 0));
   }
   return it;
 }
@@ -357,7 +357,7 @@ function ciws(c: TurretBuildCtx, slot: number, B: number): TurretInst {
   for (const x of [0.35, 1.25, 1.88]) rig.add('rigSteel', S, ccyl(0.16, 0.07, q.seg(18), 0.02), alongX(x, 0, 0));
   rig.add('rigSteel', S, lathe([[0.15, 0], [0.18, 0.05], [0.18, 0.22], [0, 0.22]], q.seg(18)), alongX(-0.1, 0, 0));
   it.muzzleBone.push(S);
-  it.muzzleLocal.push(new THREE.Vector3(1.98, 0, 0));
+  it.muzzleLocal.push(new Vector3(1.98, 0, 0));
   return it;
 }
 
@@ -405,7 +405,7 @@ function missileBattery(c: TurretBuildCtx, slot: number, B: number): TurretInst 
       rig.add('rigPlain', P, bbox(0.05, 0.56, 0.46, 0.03), mat(fx + 0.04, y, z), { tint: [0.72, 0.72, 0.68] });
       rig.add('rigSteel', P, ccyl(0.05, 0.03, 10, 0.01), alongX(fx + 0.06, y, z), { tint: DARK });
       it.muzzleBone.push(P);
-      it.muzzleLocal.push(new THREE.Vector3(fx + 0.2, y, z));
+      it.muzzleLocal.push(new Vector3(fx + 0.2, y, z));
     }
   }
   return it;
@@ -427,7 +427,7 @@ function torpedoTube(c: TurretBuildCtx, slot: number, B: number, faceX: number):
   rig.add('rigPlain', D, bbox(0.03, 0.12, 1.4, 0.01), mat(0.11, -1.36, 0), { tint: c.accent });
   const it = inst(slot, 'torpedoTube', B, Y, P, { elevMin: 0, elevMax: 0, rest: 0, recoil: 0, salvo: true, door: D });
   it.muzzleBone.push(B);
-  it.muzzleLocal.push(new THREE.Vector3(faceX + 0.4, 0, 0));
+  it.muzzleLocal.push(new Vector3(faceX + 0.4, 0, 0));
   return it;
 }
 
@@ -435,7 +435,7 @@ function torpedoTube(c: TurretBuildCtx, slot: number, B: number, faceX: number):
  * Build one turret on the rig at fortress-space position `pos`, facing `facing` (Y rotation; 0 = +X).
  * `faceX` (torpedo only): distance from the slot to the outer face along the facing.
  */
-export function buildTurret(c: TurretBuildCtx, slot: number, kind: FortressTurretKind, pos: THREE.Vector3, facing: number, faceX = 4.6): TurretInst {
+export function buildTurret(c: TurretBuildCtx, slot: number, kind: FortressTurretKind, pos: Vector3, facing: number, faceX = 4.6): TurretInst {
   const B = c.rig.bone(0, pos.x, pos.y, pos.z, facing);
   switch (kind) {
     case 'coastalGun':
@@ -580,7 +580,7 @@ export class TurretSet {
     }
   }
 
-  muzzle(slot: number, index: number, outPos: THREE.Vector3, outDir?: THREE.Vector3): boolean {
+  muzzle(slot: number, index: number, outPos: Vector3, outDir?: Vector3): boolean {
     const it = this.items[slot];
     if (!it || !it.active || it.muzzleLocal.length === 0) return false;
     const n = it.muzzleLocal.length;

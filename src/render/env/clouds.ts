@@ -1,439 +1,388 @@
 /**
  * Clouds.
- *  - CloudPass: volumetric ray-marched cloud slab (weather-map coverage + tiling 3D Perlin–Worley noise,
- *    sun light march with multiple-scattering octaves, dual-lobe phase, powder, height-graded ambient,
- *    aerial perspective) rendered into a reduced-resolution screen-space buffer. Because the game camera
- *    never rotates and clouds drift slowly, the buffer is refreshed in interleaved row bands over a few
- *    frames (full refresh when the projection changes).
- *  - CLOUD_GLSL: uniforms + a cheap 2D cloud layer (envCloud2D) used by the PMREM bake, low quality and
- *    for reflection directions outside the buffer.
+ *  - CloudPass (compute): volumetric ray-marched cloud slab (weather-map coverage eroding a tiling 3D
+ *    Perlin–Worley shape, light march toward the sun with multiple-scattering octaves, dual-lobe phase, powder,
+ *    two-stream ambient, aerial perspective) into a reduced-resolution buffer. Temporal stability: the start of
+ *    every ray is jittered with interleaved gradient noise rotated per frame, and the result is blended with the
+ *    reprojected history (clouds are direction-only, so reprojection is the camera rotation alone). On 'quarter'
+ *    mode only one pixel of every 2×2 block is marched per frame (checkerboard order); the others reproject.
+ *  - Cloud shadows (compute): transmittance of the deck toward the sun for ground points over env.cloudRect,
+ *    consumed by envSunVisibility.
+ *  - SkyEnvPass: layer 1 of the sky LUT array = clear sky × horizon tint with the 2D cloud deck composited
+ *    (IBL source, envSkyRadiance).
+ *  - cloudWGSL(U): uniforms access + cheap 2D cloud layer (cloud2D) for the sky on low quality, reflections
+ *    outside the buffer and the env bake. U is the uniform struct prefix (material / u / C).
  */
-import * as THREE from 'three';
-import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
+import { ExternalTexture, FullscreenPass, Matrix4, Vector4, type Renderer, type RenderTarget, type Texture, type ComputeKernel, type PerspectiveCamera } from '../../gpu';
+import { Params, kernel, linearSampler, sampleView, storageTarget, storageView } from './gpu';
 
 export function createCloudUniforms() {
   return {
-    uWeather: { value: null as THREE.Texture | null },
-    uNoise3D: { value: null as THREE.Data3DTexture | null },
     /** cover, density, base (m), thickness (m) */
-    uCloudA: { value: new THREE.Vector4(0.4, 1, 1500, 1500) },
+    cloudA: { value: new Vector4(0.4, 1, 1500, 1500) },
     /** layer (0 cumulus..1 stratus), scale, ambient, darkness */
-    uCloudB: { value: new THREE.Vector4(0, 1, 1, 0.5) },
+    cloudB: { value: new Vector4(0, 1, 1, 0.5) },
     /** wind offset x, z (m), cirrus amount, seed */
-    uCloudC: { value: new THREE.Vector4(0, 0, 0, 0) },
-    /** sun light reaching the clouds (irradiance colour) */
-    uCloudSun: { value: new THREE.Vector3(3, 3, 3) },
-    /** ambient sky light at the top / bottom of the layer */
-    uCloudAmb: { value: new THREE.Vector3(0.6, 0.7, 0.9) },
-    uCloudAmbLow: { value: new THREE.Vector3(0.3, 0.33, 0.4) },
+    cloudC: { value: new Vector4(0, 0, 0, 0) },
+    /** rgb: sun light reaching the clouds, w: aerial-perspective distance (m) */
+    cloudSun: { value: new Vector4(3, 3, 3, 55000) },
+    /** rgb: ambient sky light at the top of the layer, w: time (s) */
+    cloudAmb: { value: new Vector4(0.6, 0.7, 0.9, 0) },
+    /** rgb: ambient at the bottom of the layer */
+    cloudAmbLow: { value: new Vector4(0.3, 0.33, 0.4, 0) },
     /** lightning: xyz direction of the bolt, w: intensity */
-    uCloudFlash: { value: new THREE.Vector4(0, 0.2, -1, 0) },
-    /** aerial-perspective distance (m) over which clouds dissolve into the horizon haze */
-    uCloudFade: { value: 55000 },
+    cloudFlash: { value: new Vector4(0, 0.2, -1, 0) },
+    /** xyz: direction toward the sun / moon */
+    cloudSunDir: { value: new Vector4(0, 1, 0, 0) },
   };
 }
 export type CloudUniforms = ReturnType<typeof createCloudUniforms>;
 
-/** Requires ENV_COMMON_GLSL (uEnvSunDir, envSkyColor). */
-export const CLOUD_GLSL = /* glsl */ `
-uniform sampler2D uWeather;
-uniform vec4 uCloudA;
-uniform vec4 uCloudB;
-uniform vec4 uCloudC;
-uniform vec3 uCloudSun;
-uniform vec3 uCloudAmb;
-uniform vec3 uCloudAmbLow;
-uniform vec4 uCloudFlash;
-uniform float uCloudFade;
-
-#define CL_R 6360000.0
-float clShell(vec3 dir, float h) {
-  // distance from a viewer at sea level to the sphere of radius R + h
-  float b = CL_R * dir.y;
+/** Cloud helpers + the 2D layer. Requires textures tWeather / tWeather_s. */
+export function cloudWGSL(U: string): string {
+  return /* wgsl */ `
+const CL_R: f32 = 6360000.0;
+fn clShell(dir: vec3f, h: f32) -> f32 {
+  let b = CL_R * dir.y;
   return -b + sqrt(b * b + (2.0 * CL_R + h) * h);
 }
-float clHG(float mu, float g) {
-  float g2 = g * g;
+fn clHG(mu: f32, g: f32) -> f32 {
+  let g2 = g * g;
   return (1.0 - g2) / (4.0 * 3.14159265 * pow(max(1.0 + g2 - 2.0 * g * mu, 1e-4), 1.5));
 }
-float clRemap(float v, float a, float b, float c, float d) {
+fn clRemap(v: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
   return c + (v - a) / max(b - a, 1e-4) * (d - c);
 }
-/**
- * x: coverage 0..1 (fraction of sky ≈ uCloudA.x), y: cell field (for deck undulation). lod: weather-map
- * mip (pre-filtered coverage for wide footprints, e.g. reflections off a rough sea).
- */
-vec2 clCoverageL(vec2 xz, float lod) {
-  vec2 uv = (xz + uCloudC.xy) / (26000.0 * uCloudB.y) + uCloudC.w * 0.173;
-  vec4 w = textureLod(uWeather, uv, lod);
-  vec4 w2 = textureLod(uWeather, uv * 3.3 + 0.41, lod + 1.7);
-  float raw = w.r * 0.45 + w.g * 0.42 + w2.g * 0.08 + w2.b * 0.05;
-  float c = uCloudA.x;
-  float th = 0.66 - 0.34 * c - smoothstep(0.92, 1.0, c) * 0.2;
-  // a wide ramp: the density model erodes cells progressively toward their rim (rounded, noise-shaped flanks)
-  return vec2(smoothstep(th - 0.05, th + 0.17 + 0.02 * uCloudB.x, raw), w.g);
+/** x: coverage 0..1, y: cell field. lod: weather-map mip. */
+fn clCoverageL(xz: vec2f, lod: f32) -> vec2f {
+  let uv = (xz + ${U}.cloudC.xy) / (26000.0 * ${U}.cloudB.y) + ${U}.cloudC.w * 0.173;
+  let w = textureSampleLevel(tWeather, tWeather_s, uv, lod);
+  let w2 = textureSampleLevel(tWeather, tWeather_s, uv * 3.3 + 0.41, lod + 1.7);
+  let raw = w.r * 0.45 + w.g * 0.42 + w2.g * 0.08 + w2.b * 0.05;
+  let c = ${U}.cloudA.x;
+  let th = 0.66 - 0.34 * c - smoothstep(0.92, 1.0, c) * 0.2;
+  return vec2f(smoothstep(th - 0.05, th + 0.17 + 0.02 * ${U}.cloudB.x, raw), w.g);
 }
-vec2 clCoverage(vec2 xz) { return clCoverageL(xz, 0.0); }
-
-/**
- * Cheap single-layer clouds: premultiplied colour + transmittance. spread: angular radius (rad) of the
- * direction cone to average over (0 for a single ray): selects a pre-filtered weather-map mip.
- */
-vec4 envCloud2DL(vec3 dir, float spread) {
-  if (dir.y <= 0.002 || uCloudA.x <= 0.001) return vec4(0.0, 0.0, 0.0, 1.0);
-  float hMid = uCloudA.z + uCloudA.w * 0.45;
-  float t = clShell(dir, hMid);
-  vec2 xz = dir.xz * t;
-  // footprint on the layer (stretched along the view by 1/sin(elevation)) in weather-map texels
-  float lod = 0.0;
+fn clCirrus(dir: vec3f) -> f32 {
+  if (${U}.cloudC.z <= 0.0) { return 0.0; }
+  let tc = clShell(dir, 8500.0);
+  let cuv = (dir.xz * tc + ${U}.cloudC.xy * 2.5) / 60000.0 + 0.31;
+  let c = textureSampleLevel(tWeather, tWeather_s, cuv, 0.0).a;
+  let c2 = textureSampleLevel(tWeather, tWeather_s, cuv * 2.3 + 0.2, 0.0).a;
+  return smoothstep(0.52, 0.85, c * 0.7 + c2 * 0.3) * ${U}.cloudC.z * smoothstep(0.0, 0.06, dir.y);
+}
+/** Cheap single-layer clouds: premultiplied colour + transmittance. spread: cone radius (rad) → weather mip. */
+fn cloud2D(dir: vec3f, spread: f32) -> vec4f {
+  if (dir.y <= 0.002 || ${U}.cloudA.x <= 0.001) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+  let hMid = ${U}.cloudA.z + ${U}.cloudA.w * 0.45;
+  let t = clShell(dir, hMid);
+  let xz = dir.xz * t;
+  var lod = 0.0;
   if (spread > 0.0) {
-    float texelW = 26000.0 * uCloudB.y / float(textureSize(uWeather, 0).x);
+    let texelW = 26000.0 * ${U}.cloudB.y / f32(textureDimensions(tWeather).x);
     lod = log2(max(t * spread / max(dir.y, 0.06) / texelW, 1.0));
   }
-  float d = clCoverageL(xz, lod).x;
-  // self shadowing toward the sun (projected offset in the layer)
-  vec2 so = uEnvSunDir.xz / max(uEnvSunDir.y, 0.08);
-  float ds = clCoverageL(xz + so * (uCloudA.w * 0.35), lod).x;
-  float slant = 1.0 / max(dir.y, 0.12);
-  float od = d * uCloudA.y * (2.5 + 2.0 * uCloudB.x) * mix(1.0, slant, 0.35);
-  float T = exp(-od);
-  float mu = dot(dir, uEnvSunDir);
-  float phase = mix(clHG(mu, 0.7), clHG(mu, -0.2), 0.4) * 4.0 * 3.14159265;
-  float shade = exp(-ds * uCloudA.y * 3.0) * 0.8 + 0.2;
-  vec3 amb = mix(uCloudAmbLow, uCloudAmb, 0.65 - 0.35 * d) * uCloudB.z * (1.0 - uCloudB.w * d * 0.6);
-  vec3 col = uCloudSun * (0.16 * shade * phase + 0.06) + amb;
-  // high cirrus veil
-  float cirrus = 0.0;
-  if (uCloudC.z > 0.0) {
-    float tc = clShell(dir, 8500.0);
-    vec2 cuv = (dir.xz * tc + uCloudC.xy * 2.5) / 60000.0 + 0.31;
-    float c = texture2D(uWeather, cuv).a;
-    float c2 = texture2D(uWeather, cuv * 2.3 + 0.2).a;
-    cirrus = smoothstep(0.52, 0.85, c * 0.7 + c2 * 0.3) * uCloudC.z;
-  }
-  float fade = exp(-t / uCloudFade) * smoothstep(0.0, 0.03, dir.y);
-  vec3 cirCol = (uCloudSun * (0.08 * phase + 0.05) + uCloudAmb * 0.9) * cirrus * 0.35;
-  float a = (1.0 - T) * fade;
-  float ac = cirrus * 0.35 * smoothstep(0.0, 0.06, dir.y);
-  vec3 rgb = col * (1.0 - T) * fade;
-  rgb = rgb + cirCol * smoothstep(0.0, 0.06, dir.y) * (1.0 - a);
-  return vec4(rgb, (1.0 - a) * (1.0 - ac));
-}
-vec4 envCloud2D(vec3 dir) { return envCloud2DL(dir, 0.0); }
-`;
-
-// ─────────────────────────────────────────────────────────────── 3D noise volume
-
-const NOISE3D_FRAG = /* glsl */ `
-precision highp float;
-varying vec2 vUv;
-uniform float uZ;
-vec3 h33(vec3 p) {
-  p = fract(p * vec3(0.1031, 0.1030, 0.0973));
-  p += dot(p, p.yxz + 33.33);
-  return fract((p.xxy + p.yxx) * p.zyx);
-}
-float pworley3(vec3 p, float per) {
-  vec3 i = floor(p);
-  vec3 f = fract(p);
-  float d = 9.0;
-  for (int z = -1; z <= 1; z++)
-    for (int y = -1; y <= 1; y++)
-      for (int x = -1; x <= 1; x++) {
-        vec3 o = vec3(float(x), float(y), float(z));
-        vec3 r = o + h33(mod(i + o, per)) - f;
-        d = min(d, dot(r, r));
-      }
-  return 1.0 - sqrt(d);
-}
-vec3 pgrad3(vec3 c, float per) { return normalize(h33(mod(c, per)) * 2.0 - 1.0 + 1e-4); }
-float pperlin3(vec3 p, float per) {
-  vec3 i = floor(p);
-  vec3 f = fract(p);
-  vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-  float n000 = dot(pgrad3(i, per), f);
-  float n100 = dot(pgrad3(i + vec3(1, 0, 0), per), f - vec3(1, 0, 0));
-  float n010 = dot(pgrad3(i + vec3(0, 1, 0), per), f - vec3(0, 1, 0));
-  float n110 = dot(pgrad3(i + vec3(1, 1, 0), per), f - vec3(1, 1, 0));
-  float n001 = dot(pgrad3(i + vec3(0, 0, 1), per), f - vec3(0, 0, 1));
-  float n101 = dot(pgrad3(i + vec3(1, 0, 1), per), f - vec3(1, 0, 1));
-  float n011 = dot(pgrad3(i + vec3(0, 1, 1), per), f - vec3(0, 1, 1));
-  float n111 = dot(pgrad3(i + vec3(1, 1, 1), per), f - vec3(1, 1, 1));
-  return mix(mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y), mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y), u.z);
-}
-void main() {
-  vec3 p = vec3(vUv, uZ);
-  float pf = 0.0;
-  float amp = 0.5;
-  float per = 4.0;
-  float norm = 0.0;
-  for (int i = 0; i < 4; i++) {
-    pf += amp * pperlin3(p * per, per);
-    norm += amp;
-    amp *= 0.5;
-    per *= 2.0;
-  }
-  pf = pf / norm * 0.5 + 0.5;
-  float w1 = pworley3(p * 4.0, 4.0);
-  float w2 = pworley3(p * 8.0, 8.0);
-  float w3 = pworley3(p * 16.0, 16.0);
-  float w4 = pworley3(p * 32.0, 32.0);
-  float wf = w1 * 0.625 + w2 * 0.25 + w3 * 0.125;
-  // Perlin–Worley: Perlin remapped by the Worley FBM (billowy, connected)
-  float pw = clamp((pf - (wf - 1.0)) / (1.0 - (wf - 1.0)), 0.0, 1.0);
-  pw = clamp((pw - 0.35) / 0.65, 0.0, 1.0);
-  gl_FragColor = vec4(pw, w2 * 0.625 + w3 * 0.25 + w4 * 0.125, w3, w4);
+  let sunD = ${U}.cloudSunDir.xyz;
+  let d = clCoverageL(xz, lod).x;
+  let so = sunD.xz / max(sunD.y, 0.08);
+  let ds = clCoverageL(xz + so * (${U}.cloudA.w * 0.35), lod).x;
+  let slant = 1.0 / max(dir.y, 0.12);
+  let od = d * ${U}.cloudA.y * (2.5 + 2.0 * ${U}.cloudB.x) * mix(1.0, slant, 0.35);
+  let T = exp(-od);
+  let mu = dot(dir, sunD);
+  let phase = mix(clHG(mu, 0.7), clHG(mu, -0.2), 0.4) * 4.0 * 3.14159265;
+  let shade = exp(-ds * ${U}.cloudA.y * 3.0) * 0.8 + 0.2;
+  let amb = mix(${U}.cloudAmbLow.rgb, ${U}.cloudAmb.rgb, 0.65 - 0.35 * d) * ${U}.cloudB.z * (1.0 - ${U}.cloudB.w * d * 0.6);
+  let col = ${U}.cloudSun.rgb * (0.16 * shade * phase + 0.06) + amb;
+  let cirrus = clCirrus(dir);
+  let fade = exp(-t / ${U}.cloudSun.w) * smoothstep(0.0, 0.03, dir.y);
+  let cirCol = (${U}.cloudSun.rgb * (0.08 * phase + 0.05) + ${U}.cloudAmb.rgb * 0.9) * cirrus * 0.35;
+  let a = (1.0 - T) * fade;
+  let ac = cirrus * 0.35;
+  let rgb = col * (1.0 - T) * fade + cirCol * (1.0 - a);
+  return vec4f(rgb, (1.0 - a) * (1.0 - ac));
 }
 `;
-
-const VERT = /* glsl */ `
-varying vec2 vUv;
-void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }
-`;
-
-export function createNoise3D(renderer: THREE.WebGLRenderer, size: number): THREE.WebGL3DRenderTarget {
-  const rt = new THREE.WebGL3DRenderTarget(size, size, size, {
-    type: THREE.UnsignedByteType,
-    format: THREE.RGBAFormat,
-    depthBuffer: false,
-    stencilBuffer: false,
-    generateMipmaps: false,
-    minFilter: THREE.LinearFilter,
-    magFilter: THREE.LinearFilter,
-  });
-  rt.texture.wrapS = rt.texture.wrapT = rt.texture.wrapR = THREE.RepeatWrapping;
-  rt.texture.name = 'env.cloudNoise3D';
-  const mat = new THREE.ShaderMaterial({
-    vertexShader: VERT,
-    fragmentShader: NOISE3D_FRAG,
-    uniforms: { uZ: { value: 0 } },
-    depthTest: false,
-    depthWrite: false,
-  });
-  const quad = new FullScreenQuad(mat);
-  const prev = renderer.getRenderTarget();
-  for (let z = 0; z < size; z++) {
-    mat.uniforms.uZ.value = (z + 0.5) / size;
-    renderer.setRenderTarget(rt, z);
-    quad.render(renderer);
-  }
-  renderer.setRenderTarget(prev);
-  quad.dispose();
-  mat.dispose();
-  return rt;
 }
 
-// ─────────────────────────────────────────────────────────────── volumetric pass
-
-const MARCH_FRAG = /* glsl */ `
-precision highp float;
-precision highp sampler3D;
-varying vec2 vUv;
-uniform sampler3D uNoise3D;
-uniform mat4 uProjInv;
-uniform mat4 uCamWorld;
-uniform float uSteps;
-uniform float uTimeC;
-uniform vec2 uBufSize;
-#include <envcommon>
-#include <cloudcommon>
-
-// colH (out): normalised height of the cloud column above the sample × coverage (→ diffuse occlusion)
-//
-// Density model (Schneider-style): the 3D Perlin–Worley noise SHAPES the cloud everywhere and the weather-map
-// coverage ERODES it (remap(shape · profile, 1 − coverage, 1) · coverage). The previous model extruded the
-// 2D coverage map with a height profile and only let the noise nibble at the edges: inside covered areas the
-// density saturated at 1, so cells rendered as solid columns with vertical walls and flat lids at the slab
-// top — seen side-on from sea level they read as soft rectangles with straight vertical / horizontal edges.
-float clDensityC(vec3 p, float hf, float lod, out float colH) {
-  colH = 0.0;
-  vec2 cv = clCoverage(p.xz);
-  float cov = cv.x;
-  if (cov <= 0.002) return 0.0;
-  float layer = uCloudB.x;
-  // stratiform decks: undulating base, thickness following the cell field (dark thick rolls, lighter seams);
-  // cumulus: domed tops whose height follows coverage and the cell field (never one flat lid)
-  float h = clamp(hf - (0.5 - cv.y) * 0.22 * layer, 0.0, 1.0);
-  float topH = mix(0.2 + 0.8 * cov * (0.5 + 0.5 * cv.y), 0.16 + 0.84 * cv.y * cv.y, layer);
-  colH = max(topH - h, 0.0) * cov;
-  // rounded base, anvil-free dome toward the top
-  float prof = smoothstep(0.0, mix(0.1, 0.14, layer), h) * (1.0 - smoothstep(topH * mix(0.3, 0.62, layer), topH, h));
-  if (prof <= 0.002) return 0.0;
-  vec3 q = (p + vec3(uCloudC.x, 0.0, uCloudC.y) * 1.15 + vec3(0.0, uTimeC * 0.4, 0.0)) / (4200.0 * uCloudB.y);
-  vec4 n = texture(uNoise3D, q);
-  float shape = clamp(clRemap(n.r, -(1.0 - n.g), 1.0, 0.0, 1.0), 0.0, 1.0);
-  // decks keep a continuous (patchy) sheet; cumulus may break up completely
+/** Volumetric density (Schneider-style: 3D shape eroded by the weather coverage). Needs tNoise / sRep. */
+function densityWGSL(U: string): string {
+  return /* wgsl */ `
+struct ClD { d: f32, colH: f32 }
+fn clDensityC(p: vec3f, hf: f32, lod: f32) -> ClD {
+  var r: ClD;
+  r.d = 0.0;
+  r.colH = 0.0;
+  let cv = clCoverageL(p.xz, lod * 1.5);
+  let cov = cv.x;
+  if (cov <= 0.002) { return r; }
+  let layer = ${U}.cloudB.x;
+  let h = clamp(hf - (0.5 - cv.y) * 0.22 * layer, 0.0, 1.0);
+  let topH = mix(0.2 + 0.8 * cov * (0.5 + 0.5 * cv.y), 0.16 + 0.84 * cv.y * cv.y, layer);
+  r.colH = max(topH - h, 0.0) * cov;
+  let prof = smoothstep(0.0, mix(0.1, 0.14, layer), h) * (1.0 - smoothstep(topH * mix(0.3, 0.62, layer), topH, h));
+  if (prof <= 0.002) { return r; }
+  let q = (p + vec3f(${U}.cloudC.x, 0.0, ${U}.cloudC.y) * 1.15 + vec3f(0.0, ${U}.cloudAmb.w * 0.4, 0.0)) / (4200.0 * ${U}.cloudB.y);
+  let n = textureSampleLevel(tNoise, sRep, q, 0.0);
+  var shape = clamp(clRemap(n.r, -(1.0 - n.g), 1.0, 0.0, 1.0), 0.0, 1.0);
   shape = mix(shape, 0.45 + 0.55 * shape, layer);
-  float base = shape * prof;
-  float d = clamp(clRemap(base, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0) * cov;
+  let base = shape * prof;
+  var d = clamp(clRemap(base, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0) * cov;
   if (lod < 0.5 && d > 0.0 && d < 0.45) {
-    // fine erosion of the wispy edges (skipped for far / light samples): billowy at the top, wispy at the base
-    vec4 n2 = texture(uNoise3D, q * 4.7 + 0.17);
-    float hfreq = mix(n2.g, 1.0 - n2.g, clamp(h * 4.0, 0.0, 1.0));
+    let n2 = textureSampleLevel(tNoise, sRep, q * 4.7 + 0.17, 0.0);
+    let hfreq = mix(n2.g, 1.0 - n2.g, clamp(h * 4.0, 0.0, 1.0));
     d = clamp(clRemap(d, hfreq * 0.32, 1.0, 0.0, 1.0), 0.0, 1.0);
   }
-  return d;
+  r.d = d;
+  return r;
 }
-float clDensity(vec3 p, float hf, float lod) {
-  float c;
-  return clDensityC(p, hf, lod, c);
+fn clDensity(p: vec3f, lod: f32) -> f32 {
+  let yb = ${U}.cloudA.z;
+  let yt = ${U}.cloudA.z + ${U}.cloudA.w;
+  return clDensityC(p, clamp((p.y - yb) / max(yt - yb, 1.0), 0.0, 1.0), lod).d;
+}
+`;
 }
 
-void main() {
-  // world direction for this buffer texel
-  vec4 vp = uProjInv * vec4(vUv * 2.0 - 1.0, 1.0, 1.0);
-  vec3 vd = normalize(vp.xyz / vp.w);
-  vec3 dir = normalize(mat3(uCamWorld) * vd);
-  if (dir.y < -0.002 || uCloudA.x <= 0.001) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
-  float yb = uCloudA.z;
-  float yt = uCloudA.z + uCloudA.w;
-  float t0 = clShell(dir, yb);
-  float tMaxV = uCloudFade * 3.2;
-  if (t0 > tMaxV) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
-  float t1 = min(min(clShell(dir, yt), t0 + 30000.0), tMaxV);
-  float steps = uSteps;
-  float seg = t1 - t0;
-  // white-noise start jitter (integer hash; uncorrelated, so the composite's tent filter averages it out —
-  // ordered / gradient-noise patterns alias against the upsampling into visible stripes)
-  uvec2 fc = uvec2(gl_FragCoord.xy);
-  uint hh = fc.x * 1973u + fc.y * 9277u + 26699u;
-  hh = (hh ^ 61u) ^ (hh >> 16u);
-  hh *= 9u;
-  hh = hh ^ (hh >> 4u);
-  hh *= 0x27d4eb2du;
-  hh = hh ^ (hh >> 15u);
-  float jit = float(hh) * (1.0 / 4294967296.0);
-  vec3 sun = uEnvSunDir;
-  float mu = dot(dir, sun);
-  // multiple-scattering octaves (a = b = 0.5): forward + back lobes, softened per octave
-  float ph0 = mix(clHG(mu, 0.8), clHG(mu, -0.25), 0.3);
-  float ph1 = mix(clHG(mu, 0.4), clHG(mu, -0.12), 0.3);
-  float ph2 = mix(clHG(mu, 0.2), clHG(mu, -0.06), 0.3);
-  float sigmaS = uCloudA.y * 0.006;
-  vec3 L = vec3(0.0);
-  float T = 1.0;
-  float tw = 0.0;
-  float ww = 0.0;
-  float lod = smoothstep(16000.0, 36000.0, t0);
-  float lightStep = mix(55.0, 140.0, uCloudB.x) * (1.0 + lod * 2.0);
-  vec3 flashDir = normalize(uCloudFlash.xyz);
-  // non-uniform steps: denser where the ray enters the slab
-  for (int i = 0; i < 64; i++) {
-    if (float(i) >= steps) break;
-    float u0 = (float(i) + jit) / steps;
-    float u1 = (float(i) + 1.0 + jit) / steps;
-    float t = t0 + seg * u0 * u0;
-    float dt = seg * (u1 * u1 - u0 * u0);
-    vec3 p = dir * t;
-    p.y = length(vec3(p.x, p.y + CL_R, p.z)) - CL_R;
-    float hf = clamp((p.y - yb) / max(yt - yb, 1.0), 0.0, 1.0);
-    float colH;
-    float d = clDensityC(p, hf, lod, colH);
+function marchParams() {
+  return {
+    projInv: { value: new Matrix4() },
+    camRot: { value: new Matrix4() },
+    prevVP: { value: new Matrix4() },
+    /** buffer w, h, frame index, steps */
+    info: { value: new Vector4(1, 1, 0, 40) },
+    /** x: 1 = march every pixel, y: history valid, z: history weight, w: unused */
+    info2: { value: new Vector4(1, 0, 0.6, 0) },
+    /** rgb: haze tint, w: horizon tint mix */
+    haze: { value: new Vector4(1, 1, 1, 0) },
+  };
+}
+
+function marchWGSL(C: Params<CloudUniforms>, M: Params<ReturnType<typeof marchParams>>): string {
+  return /* wgsl */ `
+${C.decl(0, 0, 'C')}
+${M.decl(0, 1, 'M')}
+@group(0) @binding(2) var tWeather: texture_2d<f32>;
+@group(0) @binding(3) var tWeather_s: sampler;
+@group(0) @binding(4) var tNoise: texture_3d<f32>;
+@group(0) @binding(5) var sRep: sampler;
+@group(0) @binding(6) var tHist: texture_2d<f32>;
+@group(0) @binding(7) var sClamp: sampler;
+@group(0) @binding(8) var tSky: texture_2d_array<f32>;
+@group(0) @binding(9) var dst: texture_storage_2d<rgba16float, write>;
+${cloudWGSL('C')}
+${densityWGSL('C')}
+fn clSkyHorizon(dir: vec3f) -> vec3f {
+  let az = atan2(dir.x, -dir.z);
+  let el = asin(clamp(dir.y, 0.0, 1.0));
+  let h = f32(textureDimensions(tSky).y);
+  let uv = vec2f(az * (0.5 / 3.14159265) + 0.5, clamp(sqrt(el * (2.0 / 3.14159265)), 0.5 / h, 1.0 - 0.5 / h));
+  let sky = textureSampleLevel(tSky, sRep, uv, 0, 0.0).rgb;
+  let k = M.haze.w * exp(-max(dir.y, 0.0) * 9.0);
+  return sky * mix(vec3f(1.0), M.haze.rgb, k);
+}
+fn march(dir: vec3f, jit: f32) -> vec4f {
+  if (dir.y < -0.002 || C.cloudA.x <= 0.001) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+  let yb = C.cloudA.z;
+  let yt = C.cloudA.z + C.cloudA.w;
+  let t0 = clShell(dir, yb);
+  let tMaxV = C.cloudSun.w * 3.2;
+  if (t0 > tMaxV) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+  let t1 = min(min(clShell(dir, yt), t0 + 30000.0), tMaxV);
+  let steps = M.info.w;
+  let seg = t1 - t0;
+  let sun = C.cloudSunDir.xyz;
+  let mu = dot(dir, sun);
+  let ph0 = mix(clHG(mu, 0.8), clHG(mu, -0.25), 0.3);
+  let ph1 = mix(clHG(mu, 0.4), clHG(mu, -0.12), 0.3);
+  let ph2 = mix(clHG(mu, 0.2), clHG(mu, -0.06), 0.3);
+  let sigmaS = C.cloudA.y * 0.006;
+  var L = vec3f(0.0);
+  var T = 1.0;
+  var tw = 0.0;
+  var ww = 0.0;
+  let lod = smoothstep(16000.0, 36000.0, t0);
+  let lightStep = mix(55.0, 140.0, C.cloudB.x) * (1.0 + lod * 2.0);
+  let flashDir = normalize(C.cloudFlash.xyz);
+  for (var i = 0; i < 96; i++) {
+    if (f32(i) >= steps) { break; }
+    let u0 = (f32(i) + jit) / steps;
+    let u1 = (f32(i) + 1.0 + jit) / steps;
+    let t = t0 + seg * u0 * u0;
+    let dt = seg * (u1 * u1 - u0 * u0);
+    var p = dir * t;
+    p.y = length(vec3f(p.x, p.y + CL_R, p.z)) - CL_R;
+    let hf = clamp((p.y - yb) / max(yt - yb, 1.0), 0.0, 1.0);
+    let dc = clDensityC(p, hf, lod);
+    let d = dc.d;
     if (d > 0.003) {
-      float sig = d * sigmaS;
-      // light march toward the sun: 3 samples (near, mid, far)
-      float od = 0.0;
-      vec3 lp = p + sun * lightStep;
-      od += clDensity(lp, clamp((lp.y - yb) / (yt - yb), 0.0, 1.0), 1.0) * lightStep;
-      lp = p + sun * (lightStep * 3.5);
-      od += clDensity(lp, clamp((lp.y - yb) / (yt - yb), 0.0, 1.0), 1.0) * lightStep * 3.0;
-      lp = p + sun * (lightStep * 9.0);
-      od += clDensity(lp, clamp((lp.y - yb) / (yt - yb), 0.0, 1.0), 1.0) * lightStep * 7.0;
-      lp = p + sun * (lightStep * 21.0);
-      od += clDensity(lp, clamp((lp.y - yb) / (yt - yb), 0.0, 1.0), 1.0) * lightStep * 13.0;
-      float tau = od * sigmaS;
-      float beer = exp(-tau) * ph0 + 0.5 * exp(-tau * 0.5) * ph1 + 0.25 * exp(-tau * 0.25) * ph2;
-      // powder: dark edges where little light has been in-scattered yet (seen away from the sun)
-      float powder = 1.0 - exp(-d * 6.0);
+      let sig = d * sigmaS;
+      var od = clDensity(p + sun * lightStep, 1.0) * lightStep;
+      od += clDensity(p + sun * (lightStep * 3.5), 1.0) * lightStep * 3.0;
+      od += clDensity(p + sun * (lightStep * 9.0), 1.0) * lightStep * 7.0;
+      od += clDensity(p + sun * (lightStep * 21.0), 1.0) * lightStep * 13.0;
+      let tau = od * sigmaS;
+      var beer = exp(-tau) * ph0 + 0.5 * exp(-tau * 0.5) * ph1 + 0.25 * exp(-tau * 0.25) * ph2;
+      let powder = 1.0 - exp(-d * 6.0);
       beer *= mix(1.0, powder, 0.7 * (1.0 - clamp(mu * 0.6 + 0.4, 0.0, 1.0)));
-      // sky light from above, diffusely transmitted through the column overhead (two-stream estimate):
-      // thick cells get dark bases, thin seams stay light; plus bounce light from the sea below
-      float colOD = sigmaS * colH * (yt - yb) * 0.55;
-      float T2 = 1.0 / (1.0 + (0.1 + 0.35 * uCloudB.w) * colOD);
-      vec3 amb = (uCloudAmb * T2 + uCloudAmbLow * mix(0.55, 0.25, uCloudB.w) * (1.0 - T2 * 0.5)) * uCloudB.z;
-      // sunlight that diffuses through the column beyond the scattering octaves
-      amb += uCloudSun * max(sun.y, 0.0) * T2 * 0.12;
-      vec3 S = uCloudSun * beer * 4.0 * 3.14159265 * 0.5 + amb;
-      // lightning lights the cloud from inside around the bolt direction
-      S += uCloudFlash.w * vec3(0.7, 0.75, 1.0) * 6.0 * pow(max(dot(dir, flashDir), 0.0), 40.0);
-      float Ts = exp(-sig * dt);
-      // energy-conserving integration of the in-scattered light over the step
+      let colOD = sigmaS * dc.colH * (yt - yb) * 0.55;
+      let T2 = 1.0 / (1.0 + (0.1 + 0.35 * C.cloudB.w) * colOD);
+      var amb = (C.cloudAmb.rgb * T2 + C.cloudAmbLow.rgb * mix(0.55, 0.25, C.cloudB.w) * (1.0 - T2 * 0.5)) * C.cloudB.z;
+      amb += C.cloudSun.rgb * max(sun.y, 0.0) * T2 * 0.12;
+      var S = C.cloudSun.rgb * beer * 4.0 * 3.14159265 * 0.5 + amb;
+      S += C.cloudFlash.w * vec3f(0.7, 0.75, 1.0) * 6.0 * pow(max(dot(dir, flashDir), 0.0), 40.0);
+      let Ts = exp(-sig * dt);
       L += T * S * (1.0 - Ts);
       tw += t * T * (1.0 - Ts);
       ww += T * (1.0 - Ts);
       T *= Ts;
-      if (T < 0.01) break;
+      if (T < 0.01) { break; }
     }
   }
-  float tm = ww > 1e-4 ? tw / ww : t0;
-  // aerial perspective: distant clouds dissolve into the horizon haze (same colour as the sky / fog)
-  float fade = exp(-tm / uCloudFade) * smoothstep(-0.002, 0.03, dir.y);
-  vec3 hz = envSkyColor(dir) * envHorizonTint(dir);
+  let tm = select(t0, tw / ww, ww > 1e-4);
+  let fade = exp(-tm / C.cloudSun.w) * smoothstep(-0.002, 0.03, dir.y);
+  let hz = clSkyHorizon(dir);
   L = mix(hz * (1.0 - T), L, fade);
-  float a = 1.0 - T;
-  // cirrus veil (2D, very high)
-  vec4 cir = vec4(0.0, 0.0, 0.0, 1.0);
-  if (uCloudC.z > 0.0) {
-    float tc = clShell(dir, 8500.0);
-    vec2 cuv = (dir.xz * tc + uCloudC.xy * 2.5) / 60000.0 + 0.31;
-    float c = texture2D(uWeather, cuv).a;
-    float c2 = texture2D(uWeather, cuv * 2.3 + 0.2).a;
-    float cv = smoothstep(0.52, 0.85, c * 0.7 + c2 * 0.3) * uCloudC.z * smoothstep(0.0, 0.06, dir.y);
-    float phase = mix(clHG(mu, 0.7), clHG(mu, -0.2), 0.4) * 4.0 * 3.14159265;
-    cir.rgb = (uCloudSun * (0.08 * phase + 0.05) + uCloudAmb * 0.9) * cv * 0.35;
-    cir.a = 1.0 - cv * 0.35;
-  }
-  // cirrus sits behind the cumulus layer
-  vec3 rgb = L + cir.rgb * (1.0 - a);
-  gl_FragColor = vec4(rgb, (1.0 - a) * cir.a);
+  let a = 1.0 - T;
+  let cv = clCirrus(dir);
+  let phase = mix(clHG(mu, 0.7), clHG(mu, -0.2), 0.4) * 4.0 * 3.14159265;
+  let cirRgb = (C.cloudSun.rgb * (0.08 * phase + 0.05) + C.cloudAmb.rgb * 0.9) * cv * 0.35;
+  return vec4f(L + cirRgb * (1.0 - a), (1.0 - a) * (1.0 - cv * 0.35));
 }
-`;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let sz = vec2u(M.info.xy);
+  if (id.x >= sz.x || id.y >= sz.y) { return; }
+  let uv = (vec2f(id.xy) + 0.5) / vec2f(sz);
+  let vp = M.projInv * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0);
+  let vd = normalize(vp.xyz / vp.w);
+  let dir = normalize((M.camRot * vec4f(vd, 0.0)).xyz);
+  let frameNo = u32(M.info.z);
+  // history: the same direction in the previous frame's buffer
+  var hist = vec4f(0.0, 0.0, 0.0, 1.0);
+  var hOk = false;
+  if (M.info2.y > 0.5) {
+    let c = M.prevVP * vec4f(dir, 0.0);
+    if (c.w > 1e-5) {
+      let n = c.xy / c.w;
+      let huv = vec2f(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5);
+      if (all(huv > vec2f(0.0)) && all(huv < vec2f(1.0))) {
+        hist = textureSampleLevel(tHist, sClamp, huv, 0.0);
+        hOk = true;
+      }
+    }
+  }
+  // checkerboard: one pixel of each 2×2 block per frame (order 0, 3, 1, 2)
+  var order = array<u32, 4>(0u, 3u, 1u, 2u);
+  let cell = (id.x & 1u) + 2u * (id.y & 1u);
+  let mine = cell == order[frameNo & 3u];
+  if (!hOk || M.info2.x > 0.5 || mine) {
+    let fp = vec2f(id.xy) + 5.588238 * f32(frameNo % 64u);
+    let jit = fract(52.9829189 * fract(dot(fp, vec2f(0.06711056, 0.00583715))));
+    let cur = march(dir, jit);
+    var o = cur;
+    if (hOk) { o = mix(cur, hist, M.info2.z); }
+    textureStore(dst, id.xy, o);
+  } else {
+    textureStore(dst, id.xy, hist);
+  }
+}`;
+}
+
+function shadowParams() {
+  return {
+    /** world rect x0, z0, width, depth (units) */
+    rect: { value: new Vector4(-1200, -1700, 2400, 2400) },
+  };
+}
+
+function shadowWGSL(C: Params<CloudUniforms>, S: Params<ReturnType<typeof shadowParams>>): string {
+  return /* wgsl */ `
+${C.decl(0, 0, 'C')}
+${S.decl(0, 1, 'S')}
+@group(0) @binding(2) var tWeather: texture_2d<f32>;
+@group(0) @binding(3) var tWeather_s: sampler;
+@group(0) @binding(4) var tNoise: texture_3d<f32>;
+@group(0) @binding(5) var sRep: sampler;
+@group(0) @binding(6) var dst: texture_storage_2d<rgba8unorm, write>;
+${cloudWGSL('C')}
+${densityWGSL('C')}
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let sz = textureDimensions(dst);
+  if (id.x >= sz.x || id.y >= sz.y) { return; }
+  let uv = (vec2f(id.xy) + 0.5) / vec2f(sz);
+  // world units → cloud-space metres (1 unit = 10 m)
+  let g = vec3f(S.rect.x + uv.x * S.rect.z, 0.0, S.rect.y + uv.y * S.rect.w) * 10.0;
+  let sun = C.cloudSunDir.xyz;
+  let sy = max(sun.y, 0.06);
+  let yb = C.cloudA.z;
+  let th = C.cloudA.w;
+  var od = 0.0;
+  let N = 8;
+  let dl = th / sy / f32(N);
+  for (var i = 0; i < N; i++) {
+    let y = yb + th * (f32(i) + 0.5) / f32(N);
+    let p = g + sun * (y / sy);
+    od += clDensity(vec3f(p.x, y, p.z), 1.0) * dl;
+  }
+  let T = exp(-od * C.cloudA.y * 0.006 * 0.6);
+  textureStore(dst, id.xy, vec4f(T, T, T, 1.0));
+}`;
+}
+
+const _rot = new Matrix4();
+const _prevVP = new Matrix4();
+const _inv = new Matrix4();
+
+export interface CloudConfig {
+  scale: number;
+  steps: number;
+  /** march one pixel of each 2×2 block per frame */
+  quarter: boolean;
+  maxWidth: number;
+}
 
 export class CloudPass {
-  readonly target: THREE.WebGLRenderTarget;
-  private readonly quad: FullScreenQuad;
-  readonly material: THREE.ShaderMaterial;
-  private readonly lastProj = new THREE.Matrix4();
-  private readonly lastRot = new THREE.Matrix4();
+  /** Current cloud buffer (rgb premultiplied radiance, a transmittance) — what the sky samples. */
+  readonly current: RenderTarget;
+  private readonly history: RenderTarget;
+  readonly shadow: RenderTarget;
+  private readonly C: Params<CloudUniforms>;
+  private readonly M: Params<ReturnType<typeof marchParams>>;
+  private readonly S: Params<ReturnType<typeof shadowParams>>;
+  private readonly kMarch: ComputeKernel;
+  private readonly kShadow: ComputeKernel;
+  private bgMarch: GPUBindGroup | null = null;
+  private bgShadow: GPUBindGroup | null = null;
+  private cfg: CloudConfig = { scale: 0.5, steps: 44, quarter: true, maxWidth: 960 };
+  private readonly lastProj = new Matrix4();
+  private readonly lastRot = new Matrix4();
   private lastTime = -1e9;
-  private band = 0;
-  private bands = 3;
-  private scale = 0.5;
   private dirty = true;
+  private frameNo = 0;
 
-  constructor(shared: Record<string, THREE.IUniform>, cloud: CloudUniforms, commonGlsl: string, cloudGlsl: string) {
-    this.target = new THREE.WebGLRenderTarget(4, 4, {
-      type: THREE.HalfFloatType,
-      depthBuffer: false,
-      stencilBuffer: false,
-      minFilter: THREE.LinearMipmapLinearFilter,
-      magFilter: THREE.LinearFilter,
-      generateMipmaps: true,
-    });
-    this.target.texture.name = 'env.clouds';
-    this.material = new THREE.ShaderMaterial({
-      name: 'env.cloudMarch',
-      vertexShader: VERT,
-      fragmentShader: MARCH_FRAG.replace('#include <envcommon>', commonGlsl).replace('#include <cloudcommon>', cloudGlsl),
-      uniforms: {
-        ...shared,
-        ...cloud,
-        uProjInv: { value: new THREE.Matrix4() },
-        uCamWorld: { value: new THREE.Matrix4() },
-        uSteps: { value: 36 },
-        uTimeC: { value: 0 },
-        uBufSize: { value: new THREE.Vector2(1, 1) },
-      },
-      depthTest: false,
-      depthWrite: false,
-    });
-    this.quad = new FullScreenQuad(this.material);
+  constructor(
+    private readonly renderer: Renderer,
+    cloud: CloudUniforms,
+    private readonly weather: Texture,
+    private readonly noise: Texture,
+    private readonly sky: RenderTarget,
+  ) {
+    const dev = renderer.device;
+    this.C = new Params(dev, 'CloudU', cloud);
+    this.M = new Params(dev, 'CM', marchParams());
+    this.S = new Params(dev, 'CS', shadowParams());
+    this.current = storageTarget(16, 16, 'rgba16float', { label: 'env.clouds' });
+    this.history = storageTarget(16, 16, 'rgba16float', { label: 'env.cloudsHistory' });
+    this.shadow = storageTarget(256, 256, 'rgba8unorm', { label: 'env.cloudShadow' });
+    this.kMarch = kernel(renderer, marchWGSL(this.C, this.M), 'main', 'env.cloudMarch');
+    this.kShadow = kernel(renderer, shadowWGSL(this.C, this.S), 'main', 'env.cloudShadow');
   }
 
-  configure(scale: number, steps: number, bands: number): void {
-    this.scale = scale;
-    this.material.uniforms.uSteps.value = steps;
-    this.bands = Math.max(1, bands);
+  configure(cfg: CloudConfig): void {
+    this.cfg = cfg;
+    this.M.u.info.value.w = cfg.steps;
     this.dirty = true;
   }
 
@@ -441,63 +390,156 @@ export class CloudPass {
     this.dirty = true;
   }
 
-  /** Render (part of) the cloud buffer for the camera. `full` forces a complete refresh. */
-  render(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, time: number, full = false): void {
-    const size = renderer.getDrawingBufferSize(_v2);
-    const w = Math.max(16, Math.round(size.x * this.scale));
-    const h = Math.max(16, Math.round(size.y * this.scale));
-    if (this.target.width !== w || this.target.height !== h) {
-      this.target.setSize(w, h);
-      this.dirty = true;
+  get shadowRect(): Vector4 {
+    return this.S.u.rect.value;
+  }
+
+  private weatherView(): GPUTextureView {
+    return this.renderer.resources.bindTexture(this.weather)!.view;
+  }
+
+  private resize(w: number, h: number): void {
+    const dev = this.renderer.device;
+    this.current.setSize(w, h);
+    this.history.setSize(w, h);
+    this.current.ensure(dev);
+    this.history.ensure(dev);
+    this.bgMarch = this.kMarch.bindGroup([
+      { binding: 0, resource: { buffer: this.C.buffer } },
+      { binding: 1, resource: { buffer: this.M.buffer } },
+      { binding: 2, resource: this.weatherView() },
+      { binding: 3, resource: linearSampler(this.renderer, true, true) },
+      { binding: 4, resource: this.renderer.resources.bindTexture(this.noise)!.view },
+      { binding: 5, resource: linearSampler(this.renderer, true, false) },
+      { binding: 6, resource: sampleView(this.history, dev) },
+      { binding: 7, resource: linearSampler(this.renderer, false, false) },
+      { binding: 8, resource: sampleView(this.sky, dev) },
+      { binding: 9, resource: storageView(this.current, dev) },
+    ]);
+    this.dirty = true;
+  }
+
+  /** Record the cloud march (+ shadow map) for the camera. */
+  render(enc: GPUCommandEncoder, camera: PerspectiveCamera, drawW: number, drawH: number, time: number, haze: Vector4, hazeTint: Vector4): void {
+    const dev = this.renderer.device;
+    let w = Math.max(16, Math.round(drawW * this.cfg.scale));
+    let h = Math.max(16, Math.round(drawH * this.cfg.scale));
+    if (w > this.cfg.maxWidth) {
+      h = Math.max(16, Math.round((h * this.cfg.maxWidth) / w));
+      w = this.cfg.maxWidth;
     }
-    // projection changes, rotations larger than a fraction of a buffer texel (the handheld camera sway is
-    // far below that) and time jumps (captures fast-forwarding the battle, resumed tabs) invalidate the
-    // whole buffer; otherwise only one interleaved band is refreshed per frame
+    if (this.current.width !== w || this.current.height !== h || !this.bgMarch) this.resize(w, h);
     _rot.extractRotation(camera.matrixWorld);
-    const texelAngle = (2 * Math.atan(1 / Math.max(camera.projectionMatrix.elements[5], 1e-6))) / h;
-    const maxAngle = 0.35 * texelAngle;
-    if (!_eq(this.lastProj, camera.projectionMatrix) || _angle(this.lastRot, _rot) > maxAngle || Math.abs(time - this.lastTime) > 0.25) {
-      this.lastProj.copy(camera.projectionMatrix);
-      this.lastRot.copy(_rot);
-      this.dirty = true;
-    }
+    const P = camera.projectionMatrix.elements;
+    const texelAngle = (2 * Math.atan(1 / Math.max(P[5], 1e-6))) / h;
+    const projChanged = !eqM(this.lastProj, camera.projectionMatrix);
+    const jump = Math.abs(time - this.lastTime) > 0.5;
+    const turned = angleM(this.lastRot, _rot) > texelAngle * 40;
+    const valid = !this.dirty && !projChanged && !jump && !turned;
+    // previous rotation-only view-projection (history lookup)
+    _inv.copy(this.lastRot).invert();
+    _prevVP.multiplyMatrices(this.lastProj, _inv);
+    this.lastProj.copy(camera.projectionMatrix);
+    this.lastRot.copy(_rot);
     this.lastTime = time;
-    const u = this.material.uniforms;
-    u.uProjInv.value.copy(camera.projectionMatrixInverse);
-    u.uCamWorld.value.copy(_rot);
-    u.uTimeC.value = time;
-    u.uBufSize.value.set(w, h);
-    const prev = renderer.getRenderTarget();
-    renderer.setRenderTarget(this.target);
-    if (this.dirty || full || this.bands <= 1) {
-      this.quad.render(renderer);
-      this.dirty = false;
-      this.band = 0;
-    } else {
-      // refresh one horizontal band per frame
-      const bh = Math.ceil(h / this.bands);
-      const y0 = this.band * bh;
-      this.target.scissorTest = true;
-      this.target.scissor.set(0, y0, w, Math.min(bh, h - y0));
-      renderer.setRenderTarget(this.target);
-      this.quad.render(renderer);
-      this.target.scissorTest = false;
-      this.band = (this.band + 1) % this.bands;
+    this.dirty = false;
+    this.frameNo++;
+    const m = this.M.u;
+    m.projInv.value.copy(camera.projectionMatrixInverse);
+    m.camRot.value.copy(_rot);
+    m.prevVP.value.copy(_prevVP);
+    m.info.value.set(w, h, this.frameNo, this.cfg.steps);
+    m.info2.value.set(this.cfg.quarter ? 0 : 1, valid ? 1 : 0, this.cfg.quarter ? 0.5 : 0.75, 0);
+    m.haze.value.set(hazeTint.x, hazeTint.y, hazeTint.z, haze.z);
+    this.C.upload();
+    this.M.upload();
+    // history ← current (previous frame), then march into current
+    enc.copyTextureToTexture({ texture: this.current.gpuColor[0] }, { texture: this.history.gpuColor[0] }, { width: w, height: h });
+    this.kMarch.dispatch(enc, [this.bgMarch!], [Math.ceil(w / 8), Math.ceil(h / 8)]);
+    // cloud shadows (every other frame; they drift slowly)
+    if (this.frameNo % 2 === 1 || !valid) {
+      this.S.upload();
+      if (!this.bgShadow) {
+        this.bgShadow = this.kShadow.bindGroup([
+          { binding: 0, resource: { buffer: this.C.buffer } },
+          { binding: 1, resource: { buffer: this.S.buffer } },
+          { binding: 2, resource: this.weatherView() },
+          { binding: 3, resource: linearSampler(this.renderer, true, true) },
+          { binding: 4, resource: this.renderer.resources.bindTexture(this.noise)!.view },
+          { binding: 5, resource: linearSampler(this.renderer, true, false) },
+          { binding: 6, resource: storageView(this.shadow, dev) },
+        ]);
+      }
+      this.kShadow.dispatch(enc, [this.bgShadow], [256 / 8, 256 / 8]);
     }
-    renderer.setRenderTarget(prev);
   }
 
   dispose(): void {
-    this.target.dispose();
-    this.material.dispose();
-    this.quad.dispose();
+    this.current.dispose();
+    this.history.dispose();
+    this.shadow.dispose();
+    this.C.destroy();
+    this.M.destroy();
+    this.S.destroy();
   }
 }
 
-const _v2 = new THREE.Vector2();
-const _rot = new THREE.Matrix4();
-/** Largest angle (rad) between the corresponding basis vectors of two rotation matrices. */
-function _angle(a: THREE.Matrix4, b: THREE.Matrix4): number {
+/** Layer 1 of the sky LUT array: clear sky × horizon tint with the 2D cloud deck (IBL source). */
+export class SkyEnvPass {
+  private readonly pass: FullscreenPass;
+  private readonly layer0: ExternalTexture;
+  readonly uniforms: Record<string, { value: unknown }>;
+
+  constructor(
+    private readonly renderer: Renderer,
+    cloud: CloudUniforms,
+    weather: Texture,
+    private readonly sky: RenderTarget,
+  ) {
+    sky.ensure(renderer.device);
+    const tex = sky.gpuColor[0];
+    this.layer0 = new ExternalTexture({
+      texture: tex,
+      view: tex.createView({ dimension: '2d', baseArrayLayer: 0, arrayLayerCount: 1 }),
+      viewDimension: '2d',
+      format: 'rgba16float',
+    });
+    this.uniforms = {
+      ...cloud,
+      haze: { value: new Vector4(1, 1, 1, 0) },
+      tWeather: { value: weather },
+      tSky0: { value: this.layer0 },
+    };
+    this.pass = new FullscreenPass(renderer.device, renderer.resources, {
+      name: 'env.skyEnv',
+      uniforms: this.uniforms as never,
+      fragment: /* wgsl */ `
+${cloudWGSL('u')}
+@fragment fn fs(in: FSIn) -> @location(0) vec4f {
+  let az = (in.uv.x - 0.5) * 2.0 * 3.14159265;
+  let v = in.uv.y;
+  let el = v * v * 0.5 * 3.14159265;
+  let dir = vec3f(sin(az) * cos(el), sin(el), -cos(az) * cos(el));
+  let sky = textureSampleLevel(tSky0, tSky0_s, in.uv, 0.0).rgb;
+  let k = u.haze.w * exp(-max(dir.y, 0.0) * 9.0);
+  let s = sky * mix(vec3f(1.0), u.haze.rgb, k);
+  let cl = cloud2D(dir, 0.015);
+  return vec4f(s * cl.a + cl.rgb, 1.0);
+}`,
+    });
+  }
+
+  render(enc: GPUCommandEncoder, haze: Vector4, hazeTint: Vector4): void {
+    (this.uniforms.haze.value as Vector4).set(hazeTint.x, hazeTint.y, hazeTint.z, haze.z);
+    this.pass.render(this.sky, { encoder: enc, layer: 1 });
+  }
+
+  dispose(): void {
+    this.pass.dispose();
+  }
+}
+
+function angleM(a: Matrix4, b: Matrix4): number {
   const x = a.elements;
   const y = b.elements;
   let c = 1;
@@ -507,7 +549,7 @@ function _angle(a: THREE.Matrix4, b: THREE.Matrix4): number {
   }
   return Math.acos(Math.min(1, Math.max(-1, c)));
 }
-function _eq(a: THREE.Matrix4, b: THREE.Matrix4): boolean {
+function eqM(a: Matrix4, b: Matrix4): boolean {
   const x = a.elements;
   const y = b.elements;
   for (let i = 0; i < 16; i++) if (Math.abs(x[i] - y[i]) > 1e-6) return false;

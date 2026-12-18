@@ -10,10 +10,10 @@ export default {
     '애저 함대를 지휘해 전함, 잠수함, 항공기로 살아 숨 쉬는 바다를 건너 엠버 아르마다의 성채를 무너뜨리세요. 브라우저에서 무료, 다운로드 필요 없음.',
   'meta.ogImageAlt': 'STEELWAKE에서 포토리얼 3D 해협을 무대로 전함, 항공기, 잠수함이 격돌하는 장면.',
   'meta.keywords':
-    '해전 게임, 전략 게임, 브라우저 게임, 3D 게임, 실시간 전략, 타워 디펜스, 전함, 잠수함, 무료 게임, WebGL',
+    '해전 게임, 전략 게임, 브라우저 게임, 3D 게임, 실시간 전략, 타워 디펜스, 전함, 잠수함, 무료 게임, WebGPU',
   'meta.alternateName': '스틸웨이크',
   'meta.appDescription':
-    '포토리얼 3D로 즐기는 무료 실시간 해상 공성 전략 게임. WebGL 2를 지원하는 최신 브라우저에서 실행되며, 앱으로 설치해 오프라인에서도 플레이할 수 있습니다.',
+    '포토리얼 3D로 즐기는 무료 실시간 해상 공성 전략 게임. WebGPU를 지원하는 브라우저에서 실행되며, 앱으로 설치해 오프라인에서도 플레이할 수 있습니다.',
   'meta.howtoName': 'STEELWAKE 플레이 방법',
   'manifest.description':
     '포토리얼 3D로 즐기는 무료 실시간 해전 공성 전략 게임. 전함, 잠수함, 항공기를 건조해 살아 숨 쉬는 바다를 건너 적의 성채를 무너뜨리세요. 오프라인에서도 플레이할 수 있습니다.',
@@ -180,7 +180,7 @@ export default {
     '네. 처음 방문한 뒤에는 게임이 기기에 저장되어 인터넷 연결 없이도 실행하고 플레이할 수 있습니다. 업데이트는 다음에 온라인 상태가 되면 자동으로 다운로드됩니다.',
   'faq.q.devices': '어떤 기기와 브라우저를 지원하나요?',
   'faq.a.devices':
-    'WebGL 2를 지원하는 최신 브라우저(Chrome, Edge, Safari, Firefox)라면 Windows, macOS, Linux, Android, iPhone, iPad에서 플레이할 수 있습니다. 그래픽 품질은 기기에 맞게 자동으로 조정됩니다.',
+    'WebGPU를 지원하는 브라우저에서 플레이할 수 있습니다: 최신 Chrome 또는 Edge(Windows, macOS, ChromeOS, Android), Safari 26 이상(Mac, iPhone, iPad), Firefox 141 이상(Windows). WebGPU를 지원하지 않는 브라우저에서는 게임 대신 안내가 표시됩니다. 그래픽 품질은 기기에 맞게 자동으로 조정됩니다.',
   'faq.q.languages': '어떤 언어를 지원하나요?',
   'faq.a.languages':
     '영어, 일본어, 중국어 간체, 한국어, 베트남어를 지원합니다. 브라우저 언어에 자동으로 맞춰지며, 언어 메뉴에서 언제든 바꿀 수 있습니다.',
@@ -204,7 +204,7 @@ export default {
   'footer.tagline': '오픈 웹을 위해 만든, 포토리얼 3D 오리지널 해상 공성 전략 게임.',
   'footer.explore': '둘러보기',
   'footer.languages': '언어',
-  'footer.credits': 'three.js로 제작',
+  'footer.credits': '자체 WebGPU 엔진 · Rust/WebAssembly',
   'footer.licenses': '라이선스',
   'footer.privacy': '쿠키 없음, 추적 없음',
   'footer.version': '버전',

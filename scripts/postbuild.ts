@@ -161,6 +161,12 @@ function findGameChunks(entryRel: string): string[] {
     list = [...seen].map((f) => `assets/${f}`).concat(readdirSync(assets).filter((f) => f.endsWith('.css')).map((f) => `assets/${f}`));
   }
   if (!list.includes(`assets/${game}`)) list.unshift(`assets/${game}`);
+  // WebAssembly modules the game chunks load (src/wasm: `new URL('./x.wasm', import.meta.url)` becomes a
+  // hashed asset name in the chunk): prefetch them with the JS (the service worker precaches every asset).
+  for (const f of [...list]) {
+    if (!f.endsWith('.js')) continue;
+    for (const m of readFileSync(join(DIST, f), 'utf8').matchAll(/["'`/]([\w.-]+\.wasm)["'`]/g)) list.push(`assets/${m[1]}`);
+  }
   // The diagnostics chunk (src/app/telemetry.ts) is a dependency of the game, but the landing page loads it
   // only when something goes wrong: keep it out of the idle prefetch so a normal visit fetches nothing new.
   return [...new Set(list)].filter((f) => f !== entryRel && !/\/telemetry-[\w-]+\.js$/.test(f) && existsSync(join(DIST, f)));
@@ -338,7 +344,7 @@ function jsonLd(code: Lang, doc: HTMLElement, facts: GameFacts): unknown {
         operatingSystem: 'Windows, macOS, Linux, ChromeOS, Android, iOS, iPadOS',
         applicationCategory: 'GameApplication',
         applicationSubCategory: 'Strategy game',
-        browserRequirements: 'Requires JavaScript and WebGL 2',
+        browserRequirements: 'Requires JavaScript and WebGPU',
         playMode: 'SinglePlayer',
         numberOfPlayers: { '@type': 'QuantitativeValue', minValue: 1, maxValue: 1 },
         inLanguage: allLangs,
@@ -557,7 +563,7 @@ function llmsTxt(facts: GameFacts): string {
 STEELWAKE is an original game: its name, the fictional factions (${FACTIONS[0].name} and ${FACTIONS[1].name}), units, stages and art are its own designs. ${FLAGS_FACT} Key facts:
 
 - Price: free — no ads, no in-app purchases, no account.
-- Runs in: any modern browser with WebGL 2 on desktop, tablet and phone; installable as an app (PWA), full-screen landscape, works offline.
+- Runs in: modern browsers with WebGPU (recent Chrome/Edge, Safari 26+, Firefox 141+) on desktop, tablet and phone; installable as an app (PWA), full-screen landscape, works offline.
 - Genre: real-time naval lane strategy / siege, single player; ${STAGES.length} campaign stages plus skirmish.
 - Online ranking: every finished battle (victory or defeat) is registered automatically on a world ranking for its campaign stage or skirmish difficulty, under a commander name the player picks.
 - Languages: English, Japanese, Simplified Chinese, Korean, Vietnamese (follows the browser language).
@@ -607,8 +613,8 @@ STEELWAKE is an original real-time naval siege strategy game in photoreal 3D. Th
 - Languages: ${LANGS.map((l) => `${l.native} (${SITE_URL}${l.path})`).join(', ')}
 - Version: ${VERSION}
 - Price: free — no ads, no in-app purchases, no account
-- Platforms: Windows, macOS, Linux, ChromeOS, Android, iPhone and iPad in any recent browser with WebGL 2; installable web app (full-screen, landscape) that works offline
-- Built with: three.js (WebGL 2), TypeScript, Vite; hosted on GitHub Pages
+- Platforms: Windows, macOS, Linux, ChromeOS, Android, iPhone and iPad in browsers with WebGPU; installable web app (full-screen, landscape) that works offline
+- Built with: its own WebGPU engine (WGSL shaders), Rust compiled to WebAssembly for terrain generation, TypeScript, Vite; hosted on GitHub Pages
 
 ## Overview
 

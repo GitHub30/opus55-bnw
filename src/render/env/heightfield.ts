@@ -1,42 +1,28 @@
 /**
- * Water height field around the visible lane, recomputed on the GPU every frame with exactly the
- * Gerstner inversion the CPU uses. Patched materials and fogShader sample it to decide which
- * fragments are submerged and where the view ray enters the cutaway front plane.
+ * Water height field around the visible lane, recomputed by a compute pass every frame with exactly the
+ * Gerstner inversion the CPU uses (waves.ts: WaveSet.height ⇔ wvAt). The environment chunk samples it
+ * (envWaterHeight) to decide which fragments are submerged and where the view ray enters the cutaway
+ * front plane. Texels: r = height, g/b = normal x/z, a = Jacobian.
  */
-import * as THREE from 'three';
-import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
-import { GERSTNER_GLSL, type WaveSet } from './waves';
-import type { SharedUniforms } from './shared';
-
-const VERT = /* glsl */ `
-varying vec2 vUv;
-void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }
-`;
-const FRAG = /* glsl */ `
-precision highp float;
-varying vec2 vUv;
-uniform vec4 uRect; // x0, z0, width, depth
-${GERSTNER_GLSL}
-void main() {
-  vec2 p = uRect.xy + vUv * uRect.zw;
-  vec3 n;
-  float jac;
-  float h = envWaveHeightAt(p, n, jac);
-  gl_FragColor = vec4(h, n.x, n.z, jac);
-}
-`;
+import { Vector4, type Renderer, type RenderTarget, type ComputeKernel } from '../../gpu';
+import { gerstnerWGSL, type WaveSet } from './waves';
+import { Params, kernel, storageTarget, storageView } from './gpu';
 
 export class HeightField {
-  readonly target: THREE.WebGLRenderTarget;
-  private readonly quad: FullScreenQuad;
-  private readonly material: THREE.ShaderMaterial;
+  readonly target: RenderTarget;
   private readonly texel: number;
   readonly width: number;
   readonly depth: number;
+  private readonly W: Params<WaveSet['uniforms']>;
+  private readonly H: Params<{ rect: { value: Vector4 } }>;
+  private readonly k: ComputeKernel;
+  private bg: GPUBindGroup | null = null;
+  /** World rectangle of the last render: x0, z0, 1/width, 1/depth (texel centres map back to the same points). */
+  readonly rect = new Vector4();
 
   constructor(
-    private readonly waves: WaveSet,
-    private readonly shared: SharedUniforms,
+    private readonly renderer: Renderer,
+    waves: WaveSet,
     lowSpec: boolean,
   ) {
     const nx = lowSpec ? 512 : 1024;
@@ -44,49 +30,62 @@ export class HeightField {
     this.texel = lowSpec ? 1 : 0.5;
     this.width = nx * this.texel;
     this.depth = nz * this.texel;
-    this.target = new THREE.WebGLRenderTarget(nx, nz, {
-      type: THREE.HalfFloatType,
-      depthBuffer: false,
-      stencilBuffer: false,
-      generateMipmaps: false,
-      minFilter: THREE.LinearFilter,
-      magFilter: THREE.LinearFilter,
-    });
-    this.target.texture.name = 'env.heightField';
-    this.material = new THREE.ShaderMaterial({
-      name: 'env.heightField',
-      vertexShader: VERT,
-      fragmentShader: FRAG,
-      uniforms: { ...(waves.uniforms as unknown as Record<string, THREE.IUniform>), uRect: { value: new THREE.Vector4() } },
-      depthTest: false,
-      depthWrite: false,
-    });
-    this.quad = new FullScreenQuad(this.material);
-    shared.uEnvHeightTex.value = this.target.texture;
+    this.target = storageTarget(nx, nz, 'rgba16float', { label: 'env.heightField' });
+    const dev = renderer.device;
+    this.W = new Params(dev, 'WaveU', waves.uniforms);
+    this.H = new Params(dev, 'HFU', { rect: { value: new Vector4() } });
+    this.k = kernel(
+      renderer,
+      /* wgsl */ `
+${this.W.decl(0, 0, 'W')}
+${this.H.decl(0, 1, 'HF')}
+@group(0) @binding(2) var dst: texture_storage_2d<rgba16float, write>;
+${gerstnerWGSL('W')}
+@compute @workgroup_size(16, 4)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let sz = textureDimensions(dst);
+  if (id.x >= sz.x || id.y >= sz.y) { return; }
+  let uv = (vec2f(id.xy) + 0.5) / vec2f(sz);
+  let p = HF.rect.xy + uv * HF.rect.zw;
+  let e = wvAt(p);
+  let n = wvNormal(e);
+  textureStore(dst, id.xy, vec4f(e.D.y, n.x, n.z, wvJacobian(e)));
+}`,
+      'main',
+      'env.heightField',
+    );
   }
 
-  render(renderer: THREE.WebGLRenderer, camX: number, zFront: number): void {
-    // texel centres snapped to the grid; one texel row exactly on the front plane
+  /** Position the field for the view centred at camX (call before the frame's env uniforms are uploaded). */
+  place(camX: number, zFront: number): void {
     const tx = this.texel;
     const x0 = Math.round(camX / tx) * tx - this.width / 2;
-    const zTop = zFront + 4 * tx; // a few rows in front of the cut
+    const zTop = zFront + 4 * tx;
     const z0 = zTop - this.depth;
     // rows are sampled at texel centres: shift so that z = zFront falls on a centre
-    const zShift = ((zFront - (z0 + tx * 0.5)) % tx + tx) % tx;
+    const zShift = (((zFront - (z0 + tx * 0.5)) % tx) + tx) % tx;
     const zz0 = z0 + zShift;
-    const xShift = 0;
-    this.material.uniforms.uRect.value.set(x0 + xShift, zz0, this.width, this.depth);
-    // uv = (xz - rect.xy) / rect.zw maps texel centres back to the same world points
-    this.shared.uEnvHeightRect.value.set(x0 + xShift, zz0, 1 / this.width, 1 / this.depth);
-    const prev = renderer.getRenderTarget();
-    renderer.setRenderTarget(this.target);
-    this.quad.render(renderer);
-    renderer.setRenderTarget(prev);
+    this.H.u.rect.value.set(x0, zz0, this.width, this.depth);
+    this.rect.set(x0, zz0, 1 / this.width, 1 / this.depth);
+  }
+
+  /** Record the height-field compute (at the rectangle set by place()). */
+  render(enc: GPUCommandEncoder): void {
+    this.W.upload();
+    this.H.upload();
+    if (!this.bg) {
+      this.bg = this.k.bindGroup([
+        { binding: 0, resource: { buffer: this.W.buffer } },
+        { binding: 1, resource: { buffer: this.H.buffer } },
+        { binding: 2, resource: storageView(this.target, this.renderer.device) },
+      ]);
+    }
+    this.k.dispatch(enc, [this.bg], [Math.ceil(this.target.width / 16), Math.ceil(this.target.height / 4)]);
   }
 
   dispose(): void {
     this.target.dispose();
-    this.material.dispose();
-    this.quad.dispose();
+    this.W.destroy();
+    this.H.destroy();
   }
 }

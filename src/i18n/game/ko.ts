@@ -268,7 +268,7 @@ export default {
   'menu.loadingShaders': '셰이더를 컴파일하는 중…',
   'menu.loadingStage': '함대 출격 준비 중…',
   'menu.ready': '준비 완료',
-  'menu.noWebgl': '이 기기 또는 브라우저는 WebGL 2를 지원하지 않습니다.',
+  'menu.noWebgpu': '이 기기 또는 브라우저는 WebGPU를 지원하지 않습니다. 최신 Chrome 또는 Edge, Safari 26 이상, Firefox 141 이상을 사용해 주세요.',
   'menu.versus': '애저 함대 vs 엠버 아르마다',
 
   // ── 플레이 방법

@@ -1,138 +1,173 @@
 /**
- * Uniforms and GLSL shared by every environment shader AND injected into patched built-in materials.
- * One set of uniform objects exists per Environment; every material references the same objects, so a
- * value written once per frame reaches all programs (no per-material bookkeeping, no recompiles).
+ * The environment's WGSL chunk — compiled by the renderer into EVERY shader (materials, custom ShaderMaterials,
+ * the IBL capture), installed once with renderer.setEnvironment(). It implements the engine's environment
+ * interface (src/gpu/shaders/frame.ts):
+ *
+ *   envSkyRadiance(dir)                 sky (+ 2D cloud deck) for the IBL capture; sea colour below the horizon
+ *   envSunVisibility(worldPos)          cloud shadows on the direct sun
+ *   envModulateLighting(P, N, &terms)   cutaway water body: depth-attenuated sun with caustics, blue-green ambient
+ *   envFog(color, worldPos)             under-water absorption + in-scatter, then sky-coloured height haze
+ *   envUnderwater(worldPos)             1 below the live water surface inside the cutaway
+ *
+ * plus helpers custom shaders may call: envFogTransmit (attenuation only, for additive glows), envWaterHeight,
+ * envSkyColor, envHazeAir, envWaterInscatter, envCaustics.
+ *
+ * Everything is evaluated with explicit-LOD sampling (no derivatives), so the same functions work in vertex,
+ * fragment and compute stages. The planar reflection pass is recognised by its clip plane (frame.clipPlane.y > 0):
+ * there every point counts as above water.
  */
-import * as THREE from 'three';
+import { Vector4 } from '../../gpu';
+import type { Texture, TextureBindingType } from '../../gpu';
 
-export function createSharedUniforms() {
+export function createEnvUniforms() {
   return {
-    uEnvTime: { value: 0 },
-    uEnvSunDir: { value: new THREE.Vector3(0, 1, 0) },
-    /** Sky-view LUT (radiance, our units). */
-    uEnvSkyLUT: { value: null as THREE.Texture | null },
-    /** x: haze density at sea level, y: 1/scale height, z: tint mix, w: reference horizon luminance */
-    uEnvHaze: { value: new THREE.Vector4(0.001, 1 / 50, 0, 0) },
-    uEnvHazeTint: { value: new THREE.Vector3(1, 1, 1) },
-    uEnvZFront: { value: 12 },
-    /** Water height field around the lane (R = height). */
-    uEnvHeightTex: { value: null as THREE.Texture | null },
-    /** x0, z0, 1/width, 1/depth of the height-field rectangle */
-    uEnvHeightRect: { value: new THREE.Vector4(-256, -50, 1 / 512, 1 / 64) },
-    uEnvWaterAbsorb: { value: new THREE.Vector3(0.055, 0.02, 0.014) },
-    uEnvWaterKd: { value: new THREE.Vector3(0.045, 0.016, 0.011) },
-    /** scatter colour × absorb (in-scatter per unit length at the surface, isotropic phase = 1) */
-    uEnvWaterScatter: { value: new THREE.Vector3(0.001, 0.002, 0.002) },
-    uEnvWaterDeep: { value: new THREE.Vector3(0.003, 0.005, 0.018) },
-    /** Tint applied to sky (IBL) light on submerged surfaces. */
-    uEnvWaterAmbient: { value: new THREE.Vector3(0.3, 0.7, 0.9) },
-    /** xyz: direction toward the sun as seen from under water (refracted), w: phase anisotropy g */
-    uEnvRefract: { value: new THREE.Vector4(0, 1, 0, 0.7) },
-    uEnvCaustics: { value: null as THREE.Texture | null },
-    /** x: strength, y: world→uv scale, z: (unused), w: depth fade per unit */
-    uEnvCausticParams: { value: new THREE.Vector4(1, 1 / 9, 0, 0.05) },
-    /** 1 while rendering the planar reflection (everything is treated as above water). */
-    uEnvReflPass: { value: 0 },
-    /** Lightning flash 0..1 */
-    uEnvFlash: { value: 0 },
-    /** Distant terrain detail (see terrain.ts): x = max relief octaves, y = relief strength, z = snowline, w = enable */
-    uEnvTerrain: { value: new THREE.Vector4(7, 1, 285, 1) },
+    /** xyz: direction toward the sun / moon, w: time (s). */
+    sunDir: { value: new Vector4(0, 1, 0, 0) },
+    /** x: haze density at sea level, y: 1/scale height, z: tint mix, w: reference horizon luminance. */
+    haze: { value: new Vector4(0.001, 1 / 50, 0, 1) },
+    /** rgb: haze tint, w: lightning flash 0..1. */
+    hazeTint: { value: new Vector4(1, 1, 1, 0) },
+    /** Water height field rectangle: x0, z0, 1/width, 1/depth. */
+    heightRect: { value: new Vector4(-256, -50, 1 / 512, 1 / 64) },
+    /** rgb: beam attenuation per unit, w: cutaway front plane z. */
+    waterAbsorb: { value: new Vector4(0.055, 0.02, 0.014, 12) },
+    /** rgb: diffuse downwelling attenuation per unit depth, w: caustics world → uv scale. */
+    waterKd: { value: new Vector4(0.045, 0.016, 0.011, 1 / 9) },
+    /** rgb: in-scatter per unit length at the surface, w: caustics strength. */
+    waterScatter: { value: new Vector4(0.001, 0.002, 0.002, 1) },
+    /** rgb: faint ambient surviving at depth, w: caustics depth fade per unit. */
+    waterDeep: { value: new Vector4(0.003, 0.005, 0.018, 0.05) },
+    /** rgb: tint of the sky light on submerged surfaces, w: cloud-shadow strength. */
+    waterAmbient: { value: new Vector4(0.3, 0.7, 0.9, 0) },
+    /** xyz: sun direction seen from under water (refracted), w: phase anisotropy g. */
+    refract: { value: new Vector4(0, 1, 0, 0.7) },
+    /** rgb: sea colour below the horizon (IBL), w: unused. */
+    seaColor: { value: new Vector4(0.02, 0.05, 0.08, 0) },
+    /** Cloud-shadow map rectangle: x0, z0, 1/width, 1/depth. */
+    cloudRect: { value: new Vector4(-1200, -1700, 1 / 2400, 1 / 2400) },
   };
 }
-export type SharedUniforms = ReturnType<typeof createSharedUniforms>;
+export type EnvUniforms = ReturnType<typeof createEnvUniforms>;
 
-/** Uniform declarations + helper functions. Safe to include in any fragment shader once. */
-export const ENV_COMMON_GLSL = /* glsl */ `
-#ifndef ENV_COMMON
-#define ENV_COMMON
-uniform float uEnvTime;
-uniform vec3 uEnvSunDir;
-uniform sampler2D uEnvSkyLUT;
-uniform vec4 uEnvHaze;
-uniform vec3 uEnvHazeTint;
-uniform float uEnvZFront;
-uniform sampler2D uEnvHeightTex;
-uniform vec4 uEnvHeightRect;
-uniform vec3 uEnvWaterAbsorb;
-uniform vec3 uEnvWaterKd;
-uniform vec3 uEnvWaterScatter;
-uniform vec3 uEnvWaterDeep;
-uniform vec3 uEnvWaterAmbient;
-uniform vec4 uEnvRefract;
-uniform sampler2D uEnvCaustics;
-uniform vec4 uEnvCausticParams;
-uniform float uEnvReflPass;
-uniform float uEnvFlash;
-uniform vec4 uEnvTerrain;
-
-#define ENV_PI 3.14159265359
-
-vec2 envSkyUV(vec3 dir) {
-  float az = atan(dir.x, -dir.z);
-  float el = asin(clamp(dir.y, 0.0, 1.0));
-  return vec2(az * (0.5 / ENV_PI) + 0.5, sqrt(el * (2.0 / ENV_PI)));
-}
-vec3 envSkyColor(vec3 dir) {
-  return texture2D(uEnvSkyLUT, envSkyUV(dir)).rgb;
-}
-/** Haze / mist grading applied near the horizon (identical for sky, clouds, reflections and fog). */
-vec3 envHorizonTint(vec3 dir) {
-  float k = uEnvHaze.z * exp(-max(dir.y, 0.0) * 9.0);
-  return mix(vec3(1.0), uEnvHazeTint, k);
+export function createEnvTextureSlots(): Record<string, { value: Texture | null; type: TextureBindingType }> {
+  return {
+    /**
+     * Sky-view LUT array (u = azimuth from -Z toward +X, v = sqrt(elevation)), radiance. Layer 0: clear sky;
+     * layer 1: sky × horizon tint with the 2D cloud deck composited (IBL source).
+     */
+    tEnvSky: { value: null, type: 'texture_2d_array' },
+    /** Swell height field around the lane: r = height, g/b = normal xz, a = Jacobian. */
+    tEnvHeight: { value: null, type: 'texture_2d' },
+    /** Tiling caustics pattern (mean ≈ 1 after the shader's normalisation), mip-mapped. */
+    tEnvCaustics: { value: null, type: 'texture_2d' },
+    /** Cloud transmittance toward the sun for ground points (r), over env.cloudRect. */
+    tEnvCloudShadow: { value: null, type: 'texture_2d' },
+  };
 }
 
-/** Water surface height at world XZ (height field around the lane, mean level elsewhere). */
-float envWaterHeight(vec2 xz) {
-  vec2 uv = (xz - uEnvHeightRect.xy) * uEnvHeightRect.zw;
-  vec2 e = min(uv, 1.0 - uv);
-  float w = clamp(min(e.x, e.y) * 40.0, 0.0, 1.0);
-  if (w <= 0.0) return 0.0;
-  return texture2D(uEnvHeightTex, uv).r * w;
+export const ENV_WGSL = /* wgsl */ `
+const ENV_PI: f32 = 3.14159265359;
+
+/** True while rendering the planar reflection (its clip plane keeps y >= 0): nothing is under water there. */
+fn envReflPass() -> bool { return frame.clipPlane.y > 0.5; }
+fn envTime() -> f32 { return env.sunDir.w; }
+
+fn envSkyUV(dir: vec3f) -> vec2f {
+  let az = atan2(dir.x, -dir.z);
+  let el = asin(clamp(dir.y, 0.0, 1.0));
+  let h = f32(textureDimensions(tEnvSky).y);
+  return vec2f(az * (0.5 / ENV_PI) + 0.5, clamp(sqrt(el * (2.0 / ENV_PI)), 0.5 / h, 1.0 - 0.5 / h));
+}
+/** Clear-sky radiance (atmosphere LUT) toward dir (directions below the horizon read the horizon). */
+fn envSkyColor(dir: vec3f) -> vec3f {
+  return textureSampleLevel(tEnvSky, linearRepeat, envSkyUV(dir), 0, 0.0).rgb;
+}
+/** Haze / mist grading near the horizon (identical for sky, clouds, reflections and fog). */
+fn envHorizonTint(dir: vec3f) -> vec3f {
+  let k = env.haze.z * exp(-max(dir.y, 0.0) * 9.0);
+  return mix(vec3f(1.0), env.hazeTint.rgb, k);
+}
+
+fn envSkyRadiance(dir: vec3f) -> vec3f {
+  if (dir.y >= 0.0) {
+    return textureSampleLevel(tEnvSky, linearRepeat, envSkyUV(dir), 1, 0.0).rgb;
+  }
+  // the sea below the horizon: dim reflection of the horizon blending into the water body colour
+  let k = clamp(-dir.y * 3.0, 0.0, 1.0);
+  let hd = normalize(vec3f(dir.x, 0.0, dir.z - 1e-5));
+  let hz = envSkyColor(hd) * envHorizonTint(hd);
+  return mix(hz * 0.55, env.seaColor.rgb, k);
+}
+
+/** Water surface height at world XZ (swell height field around the lane, mean level elsewhere). */
+fn envWaterHeight(xz: vec2f) -> f32 {
+  let uv = (xz - env.heightRect.xy) * env.heightRect.zw;
+  let e = min(uv, vec2f(1.0) - uv);
+  let w = clamp(min(e.x, e.y) * 40.0, 0.0, 1.0);
+  if (w <= 0.0) { return 0.0; }
+  return textureSampleLevel(tEnvHeight, linearClamp, uv, 0.0).r * w;
 }
 
 /** 1 below the local water surface inside the cutaway water body, else 0. */
-float envUnderwater(vec3 p) {
-  if (uEnvReflPass > 0.5 || p.z >= uEnvZFront) return 0.0;
-  return p.y < envWaterHeight(p.xz) ? 1.0 : 0.0;
+fn envUnderwater(p: vec3f) -> f32 {
+  if (envReflPass() || p.z >= env.waterAbsorb.w) { return 0.0; }
+  return select(0.0, 1.0, p.y < envWaterHeight(p.xz));
 }
 
-/** Air transmittance + in-scatter between C and P (height fog, sky-coloured, sun-aware via the LUT). */
-float envAirTransmittance(vec3 P, vec3 C, out vec3 fogCol) {
-  vec3 v = P - C;
-  vec3 dir = normalize(v + vec3(0.0, 0.0, -1e-5));
+/** Direct-sun visibility through the cloud deck (cloud shadows). */
+fn envSunVisibility(p: vec3f) -> vec3f {
+  let k = env.waterAmbient.w;
+  if (k <= 0.0) { return vec3f(1.0); }
+  // shadow map holds ground (y = 0) points: slide along the sun ray to the point's height
+  let s = env.sunDir.xyz;
+  let q = p.xz + s.xz / max(s.y, 0.08) * max(p.y, 0.0);
+  let uv = (q - env.cloudRect.xy) * env.cloudRect.zw;
+  let e = min(uv, vec2f(1.0) - uv);
+  let w = clamp(min(e.x, e.y) * 12.0, 0.0, 1.0);
+  let T = textureSampleLevel(tEnvCloudShadow, linearClamp, uv, 0.0).r;
+  return vec3f(mix(1.0, T, k * w));
+}
+
+struct EnvAir { col: vec3f, T: f32 }
+
+/** Air transmittance + in-scatter between C and P (height haze, sky-coloured, sun-aware through the LUT). */
+fn envAir(P: vec3f, C: vec3f) -> EnvAir {
+  let v = P - C;
+  let dir = normalize(v + vec3f(0.0, 0.0, -1e-5));
   // lateral offsets count less, so iso-haze lines stay straight across the wide side-on frame
-  float d = length(vec3(v.x * 0.35, v.y, v.z));
-  float k = uEnvHaze.y;
-  float y0 = max(C.y, 0.0) * k;
-  float y1 = max(P.y, 0.0) * k;
-  float h0 = exp(-y0);
-  float dy = y1 - y0;
-  float prof = abs(dy) > 1e-3 ? (h0 - exp(-y1)) / dy : h0;
-  // haze builds up beyond a clear near field (soft knee at 260 units): the battle lane and the
-  // cutaway stay crisp, the far sea, scenery and horizon fade into the sky
-  float kx = 6.0 * (d - 260.0) / 260.0;
-  float dd = (260.0 / 6.0) * (kx > 20.0 ? kx : log(1.0 + exp(kx)));
-  float T = exp(-uEnvHaze.x * dd * prof);
-  vec3 hd = normalize(vec3(dir.x, max(dir.y, 0.0), dir.z));
-  fogCol = envSkyColor(hd) * envHorizonTint(hd);
-  // an optically thin layer of haze cannot glow like the optically thick horizon: limit the
-  // forward-scattering peak (toward a low sun) for short paths; long paths converge to the sky exactly
-  float lumF = dot(fogCol, vec3(0.2126, 0.7152, 0.0722));
-  float cap = uEnvHaze.w * mix(1.5, 400.0, pow(1.0 - T, 8.0));
-  fogCol *= min(1.0, cap / max(lumF, 1e-6));
-  fogCol += uEnvFlash * vec3(0.55, 0.6, 0.75) * 0.6;
-  return T;
+  let d = length(vec3f(v.x * 0.35, v.y, v.z));
+  let k = env.haze.y;
+  let y0 = max(C.y, 0.0) * k;
+  let y1 = max(P.y, 0.0) * k;
+  let h0 = exp(-y0);
+  let dy = y1 - y0;
+  let prof = select(h0, (h0 - exp(-y1)) / dy, abs(dy) > 1e-3);
+  // haze builds up beyond a clear near field (soft knee at 260 units): the battle lane and the cutaway stay
+  // crisp, the far sea, scenery and horizon fade into the sky
+  let kx = 6.0 * (d - 260.0) / 260.0;
+  let dd = (260.0 / 6.0) * select(log(1.0 + exp(kx)), kx, kx > 20.0);
+  var a: EnvAir;
+  a.T = exp(-env.haze.x * dd * prof);
+  let hd = normalize(vec3f(dir.x, max(dir.y, 0.0), dir.z));
+  var fc = envSkyColor(hd) * envHorizonTint(hd);
+  // an optically thin layer of haze cannot glow like the optically thick horizon: limit the forward-scattering
+  // peak (toward a low sun) for short paths; long paths converge to the sky exactly
+  let lumF = dot(fc, vec3f(0.2126, 0.7152, 0.0722));
+  let cap = env.haze.w * mix(1.5, 400.0, pow(1.0 - a.T, 8.0));
+  fc *= min(1.0, cap / max(lumF, 1e-6));
+  fc += env.hazeTint.w * vec3f(0.55, 0.6, 0.75) * 0.6;
+  a.col = fc;
+  return a;
 }
-vec3 envHazeAir(vec3 color, vec3 P, vec3 C) {
-  vec3 fc;
-  float T = envAirTransmittance(P, C, fc);
-  return color * T + fc * (1.0 - T);
+fn envHazeAir(color: vec3f, P: vec3f, C: vec3f) -> vec3f {
+  let a = envAir(P, C);
+  return color * a.T + a.col * (1.0 - a.T);
 }
 
-float envPhase(float mu) {
-  float g = uEnvRefract.w;
-  float g2 = g * g;
-  float hg = (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * mu, 1e-3), 1.5);
+fn envPhase(mu: f32) -> f32 {
+  let g = env.refract.w;
+  let g2 = g * g;
+  let hg = (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * mu, 1e-3), 1.5);
   return 0.55 + 0.45 * hg;
 }
 
@@ -140,78 +175,109 @@ float envPhase(float mu) {
  * Light scattered by the water body along a path of length L whose depth goes linearly from dE to dP
  * (single scattering with depth-attenuated downwelling light; analytic integral).
  */
-vec3 envWaterInscatter(float L, float dE, float dP, vec3 rd) {
-  float m = (dP - dE) / max(L, 1e-3);
-  vec3 a = uEnvWaterAbsorb + uEnvWaterKd * m;
-  a = mix(vec3(1e-4), a, step(vec3(1e-4), abs(a)));
-  vec3 f = (1.0 - exp(-a * L)) / a;
-  vec3 light = uEnvWaterScatter * exp(-uEnvWaterKd * max(dE, 0.0)) * envPhase(dot(rd, uEnvRefract.xyz));
-  return light * f + uEnvWaterDeep * (1.0 - exp(-uEnvWaterAbsorb * L));
+fn envWaterInscatter(L: f32, dE: f32, dP: f32, rd: vec3f) -> vec3f {
+  let m = (dP - dE) / max(L, 1e-3);
+  var a = env.waterAbsorb.rgb + env.waterKd.rgb * m;
+  a = select(vec3f(1e-4), a, abs(a) >= vec3f(1e-4));
+  let f = (vec3f(1.0) - exp(-a * L)) / a;
+  let light = env.waterScatter.rgb * exp(-env.waterKd.rgb * max(dE, 0.0)) * envPhase(dot(rd, env.refract.xyz));
+  return light * f + env.waterDeep.rgb * (vec3f(1.0) - exp(-env.waterAbsorb.rgb * L));
 }
 
+struct EnvEntry { E: vec3f, dE: f32 }
+
 /**
- * Entry point of the view ray C→P into the cutaway water body (front plane z = zFront below the
- * local surface, otherwise the top surface). Returns the entry point; dE = depth below the surface at entry.
+ * Entry point of the view ray C→P into the cutaway water body (front plane z = zFront below the local surface,
+ * otherwise the top surface); dE = depth below the surface at the entry.
  */
-vec3 envWaterEntry(vec3 P, vec3 C, float etaP, out float dE) {
-  vec3 rd = P - C;
-  dE = 0.0;
-  if (C.z > uEnvZFront && rd.z < -1e-4) {
-    float t = (uEnvZFront - C.z) / rd.z;
+fn envWaterEntry(P: vec3f, C: vec3f, etaP: f32) -> EnvEntry {
+  let rd = P - C;
+  let zf = env.waterAbsorb.w;
+  var r: EnvEntry;
+  r.dE = 0.0;
+  if (C.z > zf && rd.z < -1e-4) {
+    let t = (zf - C.z) / rd.z;
     if (t > 0.0 && t < 1.0) {
-      vec3 E = C + rd * t;
-      float etaE = envWaterHeight(vec2(E.x, uEnvZFront));
+      let E = C + rd * t;
+      let etaE = envWaterHeight(vec2f(E.x, zf));
       if (E.y < etaE) {
-        dE = etaE - E.y;
-        return E;
+        r.E = E;
+        r.dE = etaE - E.y;
+        return r;
       }
     }
   }
-  float ts = clamp((C.y - etaP) / max(C.y - P.y, 1e-4), 0.0, 1.0);
-  return C + rd * ts;
+  let ts = clamp((C.y - etaP) / max(C.y - P.y, 1e-4), 0.0, 1.0);
+  r.E = C + rd * ts;
+  return r;
 }
 
 /** Full fog for an opaque surface point P seen from C: under-water optics + haze along the air part. */
-vec3 envFogFrom(vec3 color, vec3 P, vec3 C) {
-  if (uEnvReflPass > 0.5) return envHazeAir(color, P, C);
-  float etaP = envWaterHeight(P.xz);
-  if (P.z >= uEnvZFront || P.y >= etaP) return envHazeAir(color, P, C);
-  float dE;
-  vec3 E = envWaterEntry(P, C, etaP, dE);
-  float L = length(P - E);
-  vec3 rd = (P - C) / max(length(P - C), 1e-4);
-  vec3 T = exp(-uEnvWaterAbsorb * L);
-  color = color * T + envWaterInscatter(L, dE, etaP - P.y, rd);
-  return envHazeAir(color, E, C);
+fn envFogFrom(color: vec3f, P: vec3f, C: vec3f) -> vec3f {
+  if (envReflPass() || P.z >= env.waterAbsorb.w) { return envHazeAir(color, P, C); }
+  let etaP = envWaterHeight(P.xz);
+  if (P.y >= etaP) { return envHazeAir(color, P, C); }
+  let en = envWaterEntry(P, C, etaP);
+  let L = length(P - en.E);
+  let rd = (P - C) / max(length(P - C), 1e-4);
+  let T = exp(-env.waterAbsorb.rgb * L);
+  let c = color * T + envWaterInscatter(L, en.dE, etaP - P.y, rd);
+  return envHazeAir(c, en.E, C);
 }
-vec3 envFog(vec3 color, vec3 worldPos) { return envFogFrom(color, worldPos, cameraPosition); }
+fn envFog(color: vec3f, worldPos: vec3f) -> vec3f { return envFogFrom(color, worldPos, frame.cameraPos.xyz); }
 
-/** Attenuation only (for additive glows / emissive particles): no in-scatter is added. */
-vec3 envFogTransmit(vec3 color, vec3 P) {
-  vec3 C = cameraPosition;
-  vec3 fc;
-  if (uEnvReflPass > 0.5) return color * envAirTransmittance(P, C, fc);
-  float etaP = envWaterHeight(P.xz);
-  if (P.z >= uEnvZFront || P.y >= etaP) return color * envAirTransmittance(P, C, fc);
-  float dE;
-  vec3 E = envWaterEntry(P, C, etaP, dE);
-  return color * exp(-uEnvWaterAbsorb * length(P - E)) * envAirTransmittance(E, C, fc);
+/** Attenuation only (additive glows, emissive particles, rain): no in-scatter is added. */
+fn envFogTransmit(color: vec3f, P: vec3f) -> vec3f {
+  let C = frame.cameraPos.xyz;
+  if (envReflPass() || P.z >= env.waterAbsorb.w) { return color * envAir(P, C).T; }
+  let etaP = envWaterHeight(P.xz);
+  if (P.y >= etaP) { return color * envAir(P, C).T; }
+  let en = envWaterEntry(P, C, etaP);
+  return color * exp(-env.waterAbsorb.rgb * length(P - en.E)) * envAir(en.E, C).T;
 }
 
-/** Caustic light factor (mean ≈ 1) on a submerged surface at depth d with world normal n. */
-float envCaustics(vec3 P, vec3 n, float d) {
-  if (uEnvCausticParams.x <= 0.0) return 1.0;
-  vec3 r = uEnvRefract.xyz;
-  vec2 q = P.xz + r.xz / max(r.y, 0.25) * d;
-  float s = uEnvCausticParams.y;
-  float t = uEnvTime;
-  float blur = clamp(d * 0.12, 0.0, 3.5);
-  float c1 = texture2D(uEnvCaustics, q * s + vec2(0.021, 0.013) * t, blur).r;
-  float c2 = texture2D(uEnvCaustics, q * s * 1.31 + vec2(-0.017, 0.019) * t + 0.37, blur).r;
-  float c = min(c1, c2) * 1.9;
-  float facing = smoothstep(-0.15, 0.7, dot(n, r));
-  float fade = exp(-d * uEnvCausticParams.w) * smoothstep(0.0, 0.8, d);
-  return 1.0 + (c - 1.0) * uEnvCausticParams.x * facing * fade;
+fn envCausticTap(uv1: vec2f, uv2: vec2f, lod: f32) -> f32 {
+  let c1 = textureSampleLevel(tEnvCaustics, linearRepeat, uv1, lod).r;
+  let c2 = textureSampleLevel(tEnvCaustics, linearRepeat, uv2, lod).r;
+  return min(c1, c2);
 }
-#endif
+
+/** Caustic light factor (mean ≈ 1, slightly dispersed per channel) on a submerged surface at depth d, normal n. */
+fn envCaustics(P: vec3f, n: vec3f, d: f32) -> vec3f {
+  let strength = env.waterScatter.w;
+  if (strength <= 0.0) { return vec3f(1.0); }
+  let r = env.refract.xyz;
+  let q = P.xz + r.xz / max(r.y, 0.25) * d;
+  let s = env.waterKd.w;
+  let t = env.sunDir.w;
+  // pixel footprint → mip level (no derivatives, so this works in any stage), plus blur growing with depth
+  let dist = distance(P, frame.cameraPos.xyz);
+  let px = dist * 2.0 / max(frame.proj[1][1] * frame.viewport.y, 1e-4);
+  let texN = f32(textureDimensions(tEnvCaustics).x);
+  let lod = log2(max(px * s * texN, 1.0)) + clamp(d * 0.12, 0.0, 3.5);
+  let uv1 = q * s + vec2f(0.021, 0.013) * t;
+  let uv2 = q * s * 1.31 + vec2f(-0.017, 0.019) * t + vec2f(0.37);
+  // dispersion: red and blue focus at slightly different depths
+  let o = r.xz * (0.0025 + d * 0.00012);
+  let c = vec3f(envCausticTap(uv1 - o, uv2 - o * 1.31, lod), envCausticTap(uv1, uv2, lod), envCausticTap(uv1 + o, uv2 + o * 1.31, lod)) * 1.9;
+  let facing = smoothstep(-0.15, 0.7, dot(n, r));
+  let fade = exp(-d * env.waterDeep.w) * smoothstep(0.0, 0.8, d);
+  return vec3f(1.0) + (c - vec3f(1.0)) * (strength * facing * fade);
+}
+
+/** Cutaway water body: depth-attenuated sun (with caustics) and blue-green sky light on submerged surfaces. */
+fn envModulateLighting(P: vec3f, N: vec3f, t: ptr<function, LightingTerms>) {
+  if (envReflPass() || P.z >= env.waterAbsorb.w) { return; }
+  let depth = envWaterHeight(P.xz) - P.y;
+  if (depth <= -0.05) { return; }
+  let w = smoothstep(-0.05, 0.5, depth);
+  let d = max(depth, 0.0);
+  let kd = exp(-env.waterKd.rgb * d);
+  let c = envCaustics(P, N, d);
+  let one = vec3f(1.0);
+  (*t).directDiffuse *= mix(one, kd * c, w);
+  (*t).directSpecular *= mix(one, kd * 0.35, w);
+  (*t).indirectDiffuse *= mix(one, kd * env.waterAmbient.rgb, w);
+  (*t).indirectSpecular *= mix(one, kd * env.waterAmbient.rgb * 0.3, w);
+}
 `;

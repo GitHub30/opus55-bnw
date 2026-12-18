@@ -4,19 +4,19 @@
  *
  * Robustness:
  *  - Browser/OS Back is routed here by src/app/main.ts (BackGuard → handleBack()).
- *  - WebGL context loss stops the frame loop, pauses the battle and shows a localized notice; on restore
- *    every GPU-backed part of the world is rebuilt (baked render targets do not survive a loss) while the
- *    CPU-only simulation — the battle in progress — is kept.
- *  - dispose() releases everything (menus, HUD, listeners, GPU resources, the GL context).
+ *  - WebGPU device loss stops the frame loop, pauses the battle and shows a localized notice; the engine
+ *    then requests a new device and every GPU-backed part of the world is rebuilt (baked render targets do
+ *    not survive a loss) while the CPU-only simulation — the battle in progress — is kept.
+ *  - dispose() releases everything (menus, HUD, listeners, GPU resources, the WebGPU device).
  */
-import * as THREE from 'three';
-import { createEngine, type Engine } from '../render/engine';
+import type { PerspectiveCamera, Renderer } from '../gpu';
+import { createEngine, webgpuSupported, type Engine } from '../render/engine';
 import { QUALITY_PRESETS, type Environment, type FortressVisual, type FxSystem, type ModelLibrary, type QualityLevel, type QualitySettings, type SceneryVisual, type UnitRenderer } from '../render/contracts';
-import { createEnvironment } from '../render/env';
+import { createEnvironment, type EnvironmentExtras } from '../render/env';
 import { createModelLibrary } from '../render/models';
 import { createUnitRenderer, type UnitRendererExt } from '../render/models/unitRenderer';
-import { createFortress, createScenery } from '../render/fortress';
-import { createFx } from '../render/fx';
+import { createFortress, createScenery, prepareFortressAssets, type FortressVisualExt, type SceneryVisualExt } from '../render/fortress';
+import { createFx, type FxSystemExt } from '../render/fx';
 import { autopilotProfile, createAI, createSimulation, makeSkirmish, SPECIAL_DEFS, specialMaxX, STAGE_DEFS, type AIController } from '../game';
 import { STAGES, TARGETED_SPECIALS, UNIT_IDS, type EnvPresetId, type SpecialId, type Team, type UnitTypeId, type UpgradeId } from '../game/ids';
 import type { SimEvent, Simulation, StageDef } from '../game/types';
@@ -51,19 +51,7 @@ const ATTRACT_UNITS = UNIT_IDS.filter((u) => u !== 'missileSub' && u !== 'carrie
 const yieldFrame = () => new Promise<void>((r) => requestAnimationFrame(() => r()));
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** WebGL 2 probe; the probe's own context is released right away (browsers cap live contexts). */
-function webgl2Available(): boolean {
-  try {
-    const gl = document.createElement('canvas').getContext('webgl2');
-    if (!gl) return false;
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function resolveQuality(level: Settings['quality'], renderer: THREE.WebGLRenderer): QualitySettings {
+function resolveQuality(level: Settings['quality'], renderer: Renderer): QualitySettings {
   const lv: QualityLevel = level === 'auto' ? autoQuality(renderer) : level;
   return { ...QUALITY_PRESETS[lv] };
 }
@@ -98,12 +86,12 @@ export class GameApp {
   private menuLayer!: HTMLElement;
   private fpsEl!: HTMLElement;
   private engine!: Engine;
-  private env!: Environment;
+  private env!: Environment & EnvironmentExtras;
   private lib!: ModelLibrary;
   private units!: UnitRendererExt;
-  private fx!: FxSystem;
-  private forts!: [FortressVisual, FortressVisual];
-  private scenery!: SceneryVisual;
+  private fx!: FxSystemExt;
+  private forts!: [FortressVisualExt, FortressVisualExt];
+  private scenery!: SceneryVisualExt;
   private rig!: CameraRig;
   private world!: WorldView;
   private input!: InputController;
@@ -137,7 +125,7 @@ export class GameApp {
   private offEnvHook: (() => void) | null = null;
   /** init() has built the world and started the frame loop. */
   private ready = false;
-  /** WebGL context loss: lost flag, generation (bumped on every loss / dispose to abort a rebuild in flight). */
+  /** GPU device loss: lost flag, generation (bumped on every loss / dispose to abort a rebuild in flight). */
   private gpuLost = false;
   private gpuGen = 0;
   /** The context came back while a load (init / stage) was running: rebuild when it finishes. */
@@ -187,12 +175,27 @@ export class GameApp {
     this.menus.showLoading(0.02, t('menu.loading'));
 
     // renderer
-    if (!webgl2Available()) {
-      this.menus.showLoading(1, t('menu.noWebgl'));
-      throw new Error('WebGL2 not available');
+    if (!webgpuSupported()) {
+      this.menus.showLoading(1, t('menu.noWebgpu'));
+      throw new Error('WebGPU not available');
     }
-    this.engine = createEngine(this.canvas, { quality: QUALITY_PRESETS.medium, adaptive: !this.opts.capture });
-    this.bindContextLoss();
+    try {
+      this.engine = await createEngine(this.canvas, {
+        quality: QUALITY_PRESETS.medium,
+        adaptive: !this.opts.capture,
+        onDeviceLost: (info) => this.onDeviceLost(info),
+        onGPUError: (message, kind) => telemetry.gpuError(message, { kind, state: this.state }),
+      });
+    } catch (err) {
+      // no adapter / device (blocklisted GPU, disabled WebGPU): the fatal dialog explains WebGPU support
+      this.menus.showLoading(1, t('menu.noWebgpu'));
+      throw new Error(`WebGPU device unavailable: ${String((err as Error)?.message ?? err)}`);
+    }
+    if (this.disposed) {
+      this.engine.dispose();
+      return;
+    }
+    telemetry.setContext({ renderer: 'webgpu', adapter: { ...this.engine.gpu.info } });
     const quality = this.opts.capture
       ? { ...QUALITY_PRESETS[this.opts.capture.quality] }
       : resolveQuality(settings.get().quality, this.engine.renderer);
@@ -264,7 +267,7 @@ export class GameApp {
 
   /**
    * Create every GPU-backed part of the 3D world (environment, models, fortresses, scenery, FX) and the
-   * WorldView that maps the simulation onto it. Used by init() and after a WebGL context loss.
+   * WorldView that maps the simulation onto it. Used by init() and after a GPU device loss.
    * Returns false when the app was disposed (or the context lost again) meanwhile.
    */
   private async buildWorld(preset: EnvPresetId, report: boolean): Promise<boolean> {
@@ -291,16 +294,19 @@ export class GameApp {
     if (!alive()) return false;
 
     step(0.45, 'menu.loadingFortress');
+    // Rust/WebAssembly terrain generator (never rejects: falls back to the TypeScript generator)
+    await prepareFortressAssets();
+    if (!alive()) return false;
     this.forts = [createFortress(deps(), 0), createFortress(deps(), 1)];
     for (const f of this.forts) {
+      f.useEnvironment(this.env);
       this.engine.scene.add(f.group);
-      for (const m of f.materials()) this.env.patchMaterial(m);
     }
     await yieldFrame();
     if (!alive()) return false;
     this.scenery = createScenery(deps());
+    this.scenery.useEnvironment(this.env);
     this.engine.scene.add(this.scenery.group);
-    for (const m of this.scenery.materials()) this.env.patchMaterial(m);
 
     step(0.6, 'menu.loadingFx');
     this.fx = createFx(deps(), this.env);
@@ -352,9 +358,8 @@ export class GameApp {
   }
 
   /**
-   * Compile the scene's shader programs ahead of the first frame (an optimisation only). Never waits
-   * forever: compileAsync polls program status, which a lost context never reports — give up on a context
-   * loss, on dispose, or after 20 s and let the first frames compile the rest.
+   * Compile the scene's pipelines ahead of the first frame (an optimisation only). Never waits forever:
+   * give up on a device loss, on dispose, or after 20 s and let the first frames compile the rest.
    */
   private async warmShaders(): Promise<void> {
     const gen = this.gpuGen;
@@ -367,17 +372,20 @@ export class GameApp {
       };
       timer = window.setTimeout(poll, 200);
     });
+    // empty particle pools / unit batches get warm-up instances so their pipelines compile too
+    this.fx?.warmup();
+    this.units?.warm(true);
     try {
-      await Promise.race([this.engine.renderer.compileAsync(this.engine.scene, this.engine.camera).then(() => undefined), giveUp]);
+      await Promise.race([this.engine.renderer.compile(this.engine.scene, this.engine.camera, this.engine.hdr), giveUp]);
     } catch {
       /* optional */
     } finally {
       clearTimeout(timer);
+      this.units?.warm(false);
     }
   }
 
   private applyEnvLook(): void {
-    this.engine.scene.environment = this.env.envMap;
     this.engine.setExposure(this.env.exposure);
     this.engine.setBloom(this.env.bloomStrength);
   }
@@ -395,8 +403,6 @@ export class GameApp {
       await yieldFrame();
       if (this.disposed) return;
     }
-    // make sure every material (incl. lazily created ones) is patched
-    for (const m of this.lib.allMaterials()) this.env.patchMaterial(m);
   }
 
   private bindPlatform(): void {
@@ -826,8 +832,10 @@ export class GameApp {
 
   // ───────────────────────────────────────────────────────────── frame
 
-  private frame(f: { time: number; dt: number; camera: THREE.PerspectiveCamera }): void {
+  private frame(f: { time: number; dt: number; camera: PerspectiveCamera }): void {
     if (this.disposed) return;
+    // drawing-buffer size (adaptive resolution changes it) for the env's screen-sized passes
+    this.env?.setViewSize(this.engine.canvas.width, this.engine.canvas.height);
     const sim = this.sim;
     const dt = f.dt;
     let events: SimEvent[] = [];
@@ -1009,7 +1017,7 @@ export class GameApp {
     // let emitters, foam and camera settle at a normal frame rate before the still
     for (let i = 0; i < 60; i++) this.engine.renderFrame(1 / 60, false);
     try {
-      await this.engine.renderer.compileAsync(this.engine.scene, this.engine.camera);
+      await this.engine.renderer.compile(this.engine.scene, this.engine.camera, this.engine.hdr);
     } catch {
       /* optional */
     }
@@ -1017,27 +1025,45 @@ export class GameApp {
     this.engine.renderFrame(1 / 60, true);
   }
 
-  // ───────────────────────────────────────────────────────────── WebGL context loss
+  // ───────────────────────────────────────────────────────────── WebGPU device loss
 
-  private bindContextLoss(): void {
-    const canvas = this.canvas;
-    const lost = (e: Event): void => {
-      e.preventDefault(); // ask the browser to restore the context
-      this.onContextLost();
-    };
-    const restored = (): void => void this.onContextRestored();
-    canvas.addEventListener('webglcontextlost', lost);
-    canvas.addEventListener('webglcontextrestored', restored);
-    this.cleanups.push(() => {
-      canvas.removeEventListener('webglcontextlost', lost);
-      canvas.removeEventListener('webglcontextrestored', restored);
-    });
+  /**
+   * The device is gone (driver reset, GPU process crash, memory reclaimed on mobile): freeze, then ask the
+   * engine for a new device (WebGPU never restores a lost one) and rebuild the world on it.
+   */
+  private onDeviceLost(info: { reason: string; message: string }): void {
+    if (this.disposed) return;
+    telemetry.gpuLost(info, { state: this.state, ready: this.ready });
+    this.onContextLost();
+    void this.restoreDevice();
+  }
+
+  private async restoreDevice(): Promise<void> {
+    const gen = this.gpuGen;
+    await sleep(400);
+    for (let attempt = 0; ; attempt++) {
+      if (this.disposed || gen !== this.gpuGen) return;
+      try {
+        await this.engine.recover();
+        break;
+      } catch (err) {
+        // leave the notice (and its Reload button) up after a few tries
+        if (attempt >= 3) {
+          console.error('[steelwake] could not get a new GPU device', err);
+          telemetry.error(err, { phase: 'gpu_recover' }, 'gpu_lost');
+          return;
+        }
+        await sleep(1500 * (attempt + 1));
+      }
+    }
+    if (this.disposed || gen !== this.gpuGen) return;
+    telemetry.setContext({ renderer: 'webgpu', adapter: { ...this.engine.gpu.info } });
+    await this.onContextRestored();
   }
 
   /** GPU reset / reclaimed memory: freeze everything (the sim only steps inside the frame loop). */
   private onContextLost(): void {
     if (this.disposed) return;
-    telemetry.report('webgl_lost', 'WebGL context lost', { state: this.state, ready: this.ready });
     this.gpuGen++; // aborts a rebuild in flight
     this.gpuLost = true;
     this.rebuildPending = false;
@@ -1048,7 +1074,6 @@ export class GameApp {
     if (this.ready && this.state !== 'loading' && this.env) {
       this.gpuPreset = this.env.preset;
       this.teardownWorld();
-      this.engine.setQuality(this.engine.quality);
     }
     if (this.state === 'playing' && !this.paused) {
       this.paused = true;
@@ -1076,8 +1101,8 @@ export class GameApp {
   }
 
   /**
-   * Re-create everything that lived on the lost context — the environment bakes (PMREM, atmosphere LUT,
-   * clouds, textures), models, fortresses, scenery and the FX atlas — and keep the battle: the simulation
+   * Re-create everything that lived on the lost device — the environment bakes (atmosphere LUTs, clouds,
+   * ocean spectra, textures), models, fortresses, scenery and the FX atlas — and keep the battle: the simulation
    * is CPU-only, the WorldView re-creates unit visuals from it. A battle comes back paused.
    */
   private async recoverGraphics(): Promise<void> {

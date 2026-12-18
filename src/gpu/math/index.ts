@@ -1,0 +1,20 @@
+/** Engine math layer (three.js-compatible subset; see each class for deviations). */
+export * from './MathUtils';
+export { Vector2 } from './Vector2';
+export { Vector3 } from './Vector3';
+export { Vector4 } from './Vector4';
+export { Quaternion } from './Quaternion';
+export { Euler, type EulerOrder } from './Euler';
+export { Matrix3 } from './Matrix3';
+export { Matrix4 } from './Matrix4';
+export { Color, type ColorRepresentation, type HSL, type RGB } from './Color';
+export { ColorManagement, SRGBToLinear, LinearToSRGB } from './ColorManagement';
+export { Box3, type BoundableObject } from './Box3';
+export { Sphere } from './Sphere';
+export { Plane } from './Plane';
+export { Frustum, type CullableObject } from './Frustum';
+export { Ray } from './Ray';
+export { DataUtils, toHalfFloat, fromHalfFloat } from './DataUtils';
+export { ShapeUtils } from './ShapeUtils';
+export { earcut } from './Earcut';
+export type { AttributeLike, ProjectionCameraLike, NumberArray } from './types';

@@ -269,7 +269,7 @@ export default {
   'menu.loadingShaders': 'Đang biên dịch shader…',
   'menu.loadingStage': 'Đang triển khai hạm đội…',
   'menu.ready': 'Sẵn sàng',
-  'menu.noWebgl': 'Thiết bị hoặc trình duyệt này không hỗ trợ WebGL 2.',
+  'menu.noWebgpu': 'Thiết bị hoặc trình duyệt này không hỗ trợ WebGPU. Hãy dùng Chrome hoặc Edge mới nhất, Safari 26 trở lên, hoặc Firefox 141 trở lên.',
   'menu.versus': 'Hạm đội Azure đối đầu Hạm đội Ember',
 
   // ── cách chơi

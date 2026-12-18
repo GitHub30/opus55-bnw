@@ -1,65 +1,105 @@
 /**
- * Planar reflection of the scene in the sea (y = 0): a mirrored camera with an oblique near plane
- * (clips everything below the water without changing any material program), rendered at reduced
- * resolution into an HDR target with alpha = coverage. The ocean samples it with projective texture
- * coordinates distorted by the surface normal, and falls back to its own sky reflection where alpha = 0.
+ * Planar reflection of the scene in the sea (y = 0): a camera at the mirrored eye point (a proper rotation, so
+ * no winding flip) renders the scene with the engine's clip plane (y >= bias) at reduced resolution into an HDR
+ * target with a sampleable depth buffer. A resolve pass then writes a 2-layer array texture:
+ *   layer 0: rgb = reflected radiance, a = coverage (mip-mapped: the sea samples it with a roughness footprint)
+ *   layer 1: r = 1 / (distance from the mirror point on the sea plane to the reflected object), 0 for empty sky
+ * so the ocean gets colour, coverage and parallax depth from one binding. The ocean maps world positions with
+ * `textureMatrix` (bias · P · V of the mirror camera).
  */
-import * as THREE from 'three';
+import {
+  FullscreenPass,
+  Matrix4,
+  PerspectiveCamera,
+  Plane,
+  RenderTarget,
+  Vector3,
+  Vector4,
+  Color,
+  type Object3D,
+  type Renderer,
+  type Scene,
+} from '../../gpu';
+import { storageTarget } from './gpu';
 
-const _pos = new THREE.Vector3();
-const _target = new THREE.Vector3();
-const _lookAt = new THREE.Vector3();
-const _rot = new THREE.Matrix4();
-const _normal = new THREE.Vector3(0, 1, 0);
-const _plane = new THREE.Plane();
-const _clip = new THREE.Vector4();
-const _q = new THREE.Vector4();
-const _v2 = new THREE.Vector2();
-const _clear = new THREE.Color();
+const _pos = new Vector3();
+const _target = new Vector3();
+const _lookAt = new Vector3();
+const _rot = new Matrix4();
+const _normal = new Vector3(0, 1, 0);
+const _black = new Color(0, 0, 0);
 
 export class PlanarReflection {
-  readonly target: THREE.WebGLRenderTarget;
-  readonly camera = new THREE.PerspectiveCamera();
-  /** Maps world positions to reflection texture coordinates. */
-  readonly textureMatrix = new THREE.Matrix4();
-  /** Inverse of the mirror camera's (oblique) view-projection: NDC (from uv / depth) → world. */
-  readonly inverseMatrix = new THREE.Matrix4();
+  private readonly raw: RenderTarget;
+  /** 2-layer array: radiance + coverage (mips), inverse reflected distance. */
+  readonly target: RenderTarget;
+  readonly camera = new PerspectiveCamera();
+  /** Maps world positions to reflection texture coordinates (WebGPU uv, row 0 at the top). */
+  readonly textureMatrix = new Matrix4();
   scale = 0.5;
   clipBias = 0.04;
+  private readonly plane = new Plane(new Vector3(0, 1, 0), 0);
+  private readonly resolveColor: FullscreenPass;
+  private readonly resolveDepth: FullscreenPass;
+  private readonly invVP = { value: new Matrix4() };
+  private readonly camPos = { value: new Vector4() };
+  valid = false;
 
-  constructor() {
-    // mip-mapped: the sea samples it with a roughness-dependent footprint (vertical-streak filtering);
-    // the depth texture gives the distance of the reflected object (parallax of perturbed lookups)
-    this.target = new THREE.WebGLRenderTarget(4, 4, {
-      type: THREE.HalfFloatType,
-      depthBuffer: true,
-      stencilBuffer: false,
-      generateMipmaps: true,
-      minFilter: THREE.LinearMipmapLinearFilter,
-      magFilter: THREE.LinearFilter,
+  constructor(private readonly renderer: Renderer) {
+    this.raw = new RenderTarget(16, 16, { formats: ['rgba16float'], depth: 'depth32float', depthTexture: true, label: 'env.reflectionRaw' });
+    this.target = storageTarget(16, 16, 'rgba16float', { mips: true, label: 'env.reflection', layers: 2 });
+    const dev = renderer.device;
+    const uniforms = {
+      tColor: { value: this.raw.texture },
+      tDepth: { value: this.raw.depthTexture, type: 'texture_depth_2d' as const },
+      invVP: this.invVP,
+      camPos: this.camPos,
+    };
+    const common = /* wgsl */ `
+fn texel(in: FSIn) -> vec2i { return vec2i(in.uv * vec2f(textureDimensions(tColor))); }`;
+    this.resolveColor = new FullscreenPass(dev, renderer.resources, {
+      name: 'env.reflResolveColor',
+      uniforms: { tColor: uniforms.tColor },
+      fragment: /* wgsl */ `${common}
+@fragment fn fs(in: FSIn) -> @location(0) vec4f {
+  let c = textureLoad(tColor, texel(in), 0);
+  return vec4f(c.rgb, clamp(c.a, 0.0, 1.0));
+}`,
     });
-    this.target.texture.name = 'env.reflection';
-    const depth = new THREE.DepthTexture(4, 4);
-    depth.type = THREE.UnsignedIntType;
-    depth.minFilter = THREE.NearestFilter;
-    depth.magFilter = THREE.NearestFilter;
-    depth.name = 'env.reflectionDepth';
-    this.target.depthTexture = depth;
-    this.camera.matrixAutoUpdate = true;
+    this.resolveDepth = new FullscreenPass(dev, renderer.resources, {
+      name: 'env.reflResolveDepth',
+      uniforms: uniforms as never,
+      fragment: /* wgsl */ `${common}
+@fragment fn fs(in: FSIn) -> @location(0) vec4f {
+  let z = textureLoad(tDepth, texel(in), 0);
+  if (z <= 0.0) { return vec4f(0.0); }
+  let w = u.invVP * vec4f(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0, z, 1.0);
+  let X = w.xyz / w.w;
+  let C = u.camPos.xyz;
+  // the mirror point: where the eye ray from the mirrored camera crosses the sea plane
+  let t = clamp(-C.y / max(X.y - C.y, 1e-4), 0.0, 1.0);
+  let Pf = C + (X - C) * t;
+  return vec4f(1.0 / max(length(X - Pf), 1.0), 0.0, 0.0, 1.0);
+}`,
+    });
   }
 
-  render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera, hidden: THREE.Object3D[], onBefore: () => void, onAfter: () => void): void {
-    const size = renderer.getDrawingBufferSize(_v2);
-    const w = Math.max(16, Math.round(size.x * this.scale));
-    const h = Math.max(16, Math.round(size.y * this.scale));
-    if (this.target.width !== w || this.target.height !== h) this.target.setSize(w, h);
-
+  render(scene: Scene, camera: PerspectiveCamera, drawW: number, drawH: number, filter: (o: Object3D) => boolean): void {
+    const r = this.renderer;
+    const w = Math.max(16, Math.round(drawW * this.scale));
+    const h = Math.max(16, Math.round(drawH * this.scale));
+    if (this.raw.width !== w || this.raw.height !== h) {
+      this.raw.setSize(w, h);
+      this.target.setSize(w, h);
+    }
     camera.updateMatrixWorld();
     _pos.setFromMatrixPosition(camera.matrixWorld);
-    if (_pos.y <= 0.05) return;
+    if (_pos.y <= 0.05) {
+      this.valid = false;
+      return;
+    }
     _rot.extractRotation(camera.matrixWorld);
     _lookAt.set(0, 0, -1).applyMatrix4(_rot).add(_pos);
-    // mirror position, look target and up vector about the plane y = 0
     const cam = this.camera;
     cam.position.set(_pos.x, -_pos.y, _pos.z);
     _target.set(_lookAt.x, -_lookAt.y, _lookAt.z);
@@ -71,60 +111,25 @@ export class PlanarReflection {
     cam.projectionMatrix.copy(camera.projectionMatrix);
     // the mirrored frame flips its x axis: mirror the horizontal lens shift so the frusta coincide
     cam.projectionMatrix.elements[8] = -cam.projectionMatrix.elements[8];
-
-    // texture matrix: bias · P · V
-    this.textureMatrix.set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1);
+    cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
+    this.textureMatrix.set(0.5, 0, 0, 0.5, 0, -0.5, 0, 0.5, 0, 0, 1, 0, 0, 0, 0, 1);
     this.textureMatrix.multiply(cam.projectionMatrix);
     this.textureMatrix.multiply(cam.matrixWorldInverse);
-
-    // oblique near plane = water plane (Lengyel)
-    _plane.setFromNormalAndCoplanarPoint(_normal, _target.set(0, this.clipBias, 0));
-    _plane.applyMatrix4(cam.matrixWorldInverse);
-    _clip.set(_plane.normal.x, _plane.normal.y, _plane.normal.z, _plane.constant);
-    const p = cam.projectionMatrix.elements;
-    _q.x = (Math.sign(_clip.x) + p[8]) / p[0];
-    _q.y = (Math.sign(_clip.y) + p[9]) / p[5];
-    _q.z = -1.0;
-    _q.w = (1.0 + p[10]) / p[14];
-    _clip.multiplyScalar(2.0 / _clip.dot(_q));
-    p[2] = _clip.x;
-    p[6] = _clip.y;
-    p[10] = _clip.z + 1.0;
-    p[14] = _clip.w;
-    cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
-    this.inverseMatrix.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse).invert();
-
-    // render
-    const vis: boolean[] = [];
-    for (const o of hidden) {
-      vis.push(o.visible);
-      o.visible = false;
-    }
-    const prevTarget = renderer.getRenderTarget();
-    const prevAuto = renderer.shadowMap.autoUpdate;
-    const prevBg = scene.background;
-    const prevClearAlpha = renderer.getClearAlpha();
-    renderer.getClearColor(_clear);
-    const prevXr = renderer.xr.enabled;
-    renderer.xr.enabled = false;
-    renderer.shadowMap.autoUpdate = false;
-    scene.background = null;
-    onBefore();
-    renderer.setRenderTarget(this.target);
-    renderer.setClearColor(0x000000, 0);
-    renderer.clear(true, true, false);
-    renderer.render(scene, cam);
-    onAfter();
-    renderer.setClearColor(_clear, prevClearAlpha);
-    renderer.setRenderTarget(prevTarget);
-    renderer.shadowMap.autoUpdate = prevAuto;
-    renderer.xr.enabled = prevXr;
-    scene.background = prevBg;
-    for (let i = 0; i < hidden.length; i++) hidden[i].visible = vis[i];
+    this.invVP.value.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse).invert();
+    this.camPos.value.set(cam.position.x, cam.position.y, cam.position.z, 0);
+    this.plane.constant = -this.clipBias;
+    r.render(scene, cam, { target: this.raw, clipPlane: this.plane, filter, clearColor: _black, clearAlpha: 0, opaqueCopy: false });
+    const enc = r.encoder;
+    this.resolveColor.render(this.target, { encoder: enc, layer: 0 });
+    this.resolveDepth.render(this.target, { encoder: enc, layer: 1 });
+    r.generateMipmaps(this.target);
+    this.valid = true;
   }
 
   dispose(): void {
-    this.target.depthTexture?.dispose();
+    this.raw.dispose();
     this.target.dispose();
+    this.resolveColor.dispose();
+    this.resolveDepth.dispose();
   }
 }

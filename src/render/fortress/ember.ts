@@ -5,7 +5,7 @@
  * helideck, a burning flare boom and a sea-gate / sub-pen bastion caisson at the front (−X side).
  * Silhouette: flat deck + tall superstructure, towers and booms (no stepped pyramid).
  */
-import * as THREE from 'three';
+import { Euler, Group, MathUtils, Matrix4, Quaternion, Vector3, Vector4 } from '../../gpu';
 import { alongY, bbox, boulder, ccyl, lathe, mat, sphere, tetrapod, torus, unitStrut, V3 } from './geom';
 import type { MaterialSet } from './matset';
 import {
@@ -32,7 +32,7 @@ import type { SiteResult } from './azure';
 export interface EmberCtx {
   lod: 0 | 1 | 2;
   mats: MaterialSet;
-  group: THREE.Group;
+  group: Group;
   kit: Kit;
 }
 
@@ -42,7 +42,7 @@ const ORANGE: [number, number, number] = [1.0, 0.36, 0.06];
 const HP = Math.PI / 2;
 
 /** Env seabed height near the citadel (approximation of the shared seabed profile). */
-const seabed = (x: number) => -14 + 8.5 * THREE.MathUtils.smoothstep(x, 300, 352);
+const seabed = (x: number) => -14 + 8.5 * MathUtils.smoothstep(x, 300, 352);
 
 export function buildEmber(ctx: EmberCtx): SiteResult {
   const { kit } = ctx;
@@ -54,7 +54,7 @@ export function buildEmber(ctx: EmberCtx): SiteResult {
   const A = kit.b('accent');
   const W = kit.b('plain');
   const breakBones: [number, number][] = [];
-  const tube = (B: typeof S, a: THREE.Vector3, b: THREE.Vector3, r: number, show?: [number, number]) =>
+  const tube = (B: typeof S, a: Vector3, b: Vector3, r: number, show?: [number, number]) =>
     B.add(unitStrut(q.lod === 0 ? 12 : 8), alongY(a, b, r, r), { show });
 
   // ───────────────────────────────────────── bastion caisson: sea gate, sub pen, torpedo door (front = −X)
@@ -378,7 +378,7 @@ export function buildEmber(ctx: EmberCtx): SiteResult {
   }
 
   // ───────────────────────────────────────── pedestal cranes
-  const crane = (x: number, z: number, tip: THREE.Vector3, show: [number, number]) => {
+  const crane = (x: number, z: number, tip: Vector3, show: [number, number]) => {
     const y = MY;
     P.add(ccyl(1.2, 4.5, q.seg(24), 0.08), mat(x, y + 2.25, z), { show });
     P.add(ccyl(1.6, 0.5, q.seg(24), 0.06), mat(x, y + 4.7, z), { show });
@@ -392,16 +392,16 @@ export function buildEmber(ctx: EmberCtx): SiteResult {
     const ax = tip.clone().sub(heel);
     const len = ax.length();
     ax.normalize();
-    const side = new THREE.Vector3(0, 1, 0).cross(ax).normalize();
+    const side = new Vector3(0, 1, 0).cross(ax).normalize();
     const up = ax.clone().cross(side).normalize();
-    const pts: THREE.Vector3[][] = [];
+    const pts: Vector3[][] = [];
     for (const [s1, s2] of [
       [-1, -1],
       [1, -1],
       [1, 1],
       [-1, 1],
     ]) {
-      const chord: THREE.Vector3[] = [];
+      const chord: Vector3[] = [];
       for (let i = 0; i <= 8; i++) {
         const t = i / 8;
         const w = 0.55 * (1 - t * 0.55);
@@ -446,13 +446,13 @@ export function buildEmber(ctx: EmberCtx): SiteResult {
     ax.normalize();
     const side = V3(0, 0, 1);
     const up = ax.clone().cross(side).normalize();
-    const chords: THREE.Vector3[][] = [];
+    const chords: Vector3[][] = [];
     for (const [s1, s2] of [
       [-1, -1],
       [1, -1],
       [0, 1],
     ]) {
-      const c: THREE.Vector3[] = [];
+      const c: Vector3[] = [];
       for (let i = 0; i <= 10; i++) {
         const t = i / 10;
         const w = 1.3 * (1 - t * 0.6);
@@ -500,14 +500,14 @@ export function buildEmber(ctx: EmberCtx): SiteResult {
 
   // ───────────────────────────────────────── foundations: rubble mound + concrete armour units (tetrapods)
   const RB = kit.b('rock');
-  const sm = THREE.MathUtils.smoothstep;
-  const wetShade = (p: THREE.Vector3) => (p.y > 1.6 ? 1 : 0.52 + 0.48 * sm(p.y, -2.4, 1.6));
+  const sm = MathUtils.smoothstep;
+  const wetShade = (p: Vector3) => (p.y > 1.6 ? 1 : 0.52 + 0.48 * sm(p.y, -2.4, 1.6));
   const TP = tetrapod(q.lod === 0 ? 12 : q.lod === 1 ? 8 : 6); // LOD1/2: simplified leg profile
-  const tq = new THREE.Quaternion();
-  const te = new THREE.Euler();
-  const tm = new THREE.Matrix4();
-  const tsc = new THREE.Vector3();
-  const tpos = new THREE.Vector3();
+  const tq = new Quaternion();
+  const te = new Euler();
+  const tm = new Matrix4();
+  const tsc = new Vector3();
+  const tpos = new Vector3();
   let armourUnits = 0;
   const armour = (x: number, y: number, z: number, s: number) => {
     te.set(kit.rnd() * 6.283, kit.rnd() * 6.283, kit.rnd() * 6.283);
@@ -699,7 +699,7 @@ export function buildEmber(ctx: EmberCtx): SiteResult {
   const scorchR = [5, 4.5, 3.5, 4, 5, 4.5, 4.5, 5.5, 6, 6, 6, 6.5, 5, 5];
   for (let i = 0; i < 14; i++) {
     const a = kit.damage[i];
-    kit.scorch.push(new THREE.Vector4(a.x, a.y, a.z, scorchR[i]));
+    kit.scorch.push(new Vector4(a.x, a.y, a.z, scorchR[i]));
   }
 
   return {

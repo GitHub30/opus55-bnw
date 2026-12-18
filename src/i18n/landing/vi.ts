@@ -10,10 +10,10 @@ export default {
     'Chỉ huy Hạm đội Azure: đóng chiến hạm, tàu ngầm và máy bay, tiến qua đại dương sống động và hạ gục thành trì của Hạm đội Ember. Miễn phí trên trình duyệt, không cần tải về.',
   'meta.ogImageAlt': 'Chiến hạm, máy bay và tàu ngầm giao tranh trên eo biển 3D chân thực trong STEELWAKE.',
   'meta.keywords':
-    'game chiến thuật hải chiến, game trình duyệt, game chiến thuật 3D, chiến thuật thời gian thực, thủ thành, chiến hạm, tàu ngầm, game online miễn phí, game WebGL',
+    'game chiến thuật hải chiến, game trình duyệt, game chiến thuật 3D, chiến thuật thời gian thực, thủ thành, chiến hạm, tàu ngầm, game online miễn phí, game WebGPU',
   'meta.alternateName': 'STEELWAKE: Công thành hải chiến 3D',
   'meta.appDescription':
-    'Game chiến thuật công thành hải chiến thời gian thực, đồ họa 3D chân thực, hoàn toàn miễn phí. Chạy trên mọi trình duyệt hiện đại hỗ trợ WebGL 2, cài đặt được như ứng dụng và chơi được khi ngoại tuyến.',
+    'Game chiến thuật công thành hải chiến thời gian thực, đồ họa 3D chân thực, hoàn toàn miễn phí. Chạy trên các trình duyệt hiện đại hỗ trợ WebGPU, cài đặt được như ứng dụng và chơi được khi ngoại tuyến.',
   'meta.howtoName': 'Cách chơi STEELWAKE',
   'manifest.description':
     'Trò chơi chiến thuật công thành hải chiến thời gian thực miễn phí với đồ họa 3D chân thực. Đóng chiến hạm, tàu ngầm và máy bay, tiến qua đại dương sống động và phá tan thành trì địch. Chơi được ngoại tuyến.',
@@ -187,7 +187,7 @@ export default {
     'Có. Sau lần truy cập đầu tiên, trò chơi được lưu trên thiết bị nên có thể khởi động và chơi mà không cần kết nối mạng. Bản cập nhật sẽ tự động tải về vào lần tiếp theo bạn trực tuyến.',
   'faq.q.devices': 'Trò chơi hỗ trợ những thiết bị và trình duyệt nào?',
   'faq.a.devices':
-    'Mọi trình duyệt gần đây có hỗ trợ WebGL 2 — Chrome, Edge, Safari hoặc Firefox — trên Windows, macOS, Linux, Android, iPhone và iPad. Chất lượng đồ họa tự động điều chỉnh theo thiết bị của bạn.',
+    'Các trình duyệt hỗ trợ WebGPU: Chrome hoặc Edge mới nhất (Windows, macOS, ChromeOS, Android), Safari 26 trở lên (Mac, iPhone, iPad) và Firefox 141 trở lên (Windows). Trình duyệt không hỗ trợ WebGPU sẽ hiển thị thông báo thay cho trò chơi. Chất lượng đồ họa tự động điều chỉnh theo thiết bị của bạn.',
   'faq.q.languages': 'Trò chơi có những ngôn ngữ nào?',
   'faq.a.languages':
     'Tiếng Anh, tiếng Nhật, tiếng Trung giản thể, tiếng Hàn và tiếng Việt. STEELWAKE tự động theo ngôn ngữ của trình duyệt và bạn có thể đổi bất cứ lúc nào từ menu ngôn ngữ.',
@@ -211,7 +211,7 @@ export default {
   'footer.tagline': 'Game chiến thuật công thành hải chiến nguyên bản với đồ họa 3D chân thực, được tạo ra cho web mở.',
   'footer.explore': 'Khám phá',
   'footer.languages': 'Ngôn ngữ',
-  'footer.credits': 'Xây dựng bằng three.js',
+  'footer.credits': 'Engine WebGPU tự viết · Rust/WebAssembly',
   'footer.licenses': 'Giấy phép',
   'footer.privacy': 'Không cookie, không theo dõi',
   'footer.version': 'Phiên bản',

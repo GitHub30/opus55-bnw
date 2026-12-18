@@ -13,10 +13,10 @@ export default {
     'Command the Azure Fleet: build warships, submarines and aircraft, push across a living ocean and bring down the Ember Armada’s citadel. Free in your browser, no download.',
   'meta.ogImageAlt': 'Warships, aircraft and a submarine clash across a photoreal 3D strait in STEELWAKE.',
   'meta.keywords':
-    'naval strategy game, browser game, 3D strategy game, real-time strategy, tower defense, warships, submarines, free online game, WebGL game',
+    'naval strategy game, browser game, 3D strategy game, real-time strategy, tower defense, warships, submarines, free online game, WebGPU game',
   'meta.alternateName': 'STEELWAKE: Naval Siege 3D',
   'meta.appDescription':
-    'Free real-time naval siege strategy game in photoreal 3D. Runs in any modern web browser with WebGL 2, installs as an app and works offline.',
+    'Free real-time naval siege strategy game in photoreal 3D. Runs in modern web browsers with WebGPU, installs as an app and works offline.',
   'meta.howtoName': 'How to play STEELWAKE',
   'manifest.description':
     'Free real-time naval siege strategy game in photoreal 3D. Build warships, submarines and aircraft, push across a living ocean and break the enemy fortress. Works offline.',
@@ -197,7 +197,7 @@ export default {
     'Yes. After your first visit the game is stored on your device, so it starts and plays without a connection. Updates download automatically the next time you are online.',
   'faq.q.devices': 'Which devices and browsers are supported?',
   'faq.a.devices':
-    'Any recent browser with WebGL 2 — Chrome, Edge, Safari or Firefox — on Windows, macOS, Linux, Android, iPhone and iPad. Graphics quality adapts to your device automatically.',
+    'Browsers with WebGPU: recent Chrome or Edge (Windows, macOS, ChromeOS, Android), Safari 26 or later (Mac, iPhone, iPad) and Firefox 141 or later (Windows). Graphics quality adapts to your device automatically; browsers without WebGPU show a notice instead of the game.',
   'faq.q.languages': 'Which languages are available?',
   'faq.a.languages':
     'English, Japanese, Simplified Chinese, Korean and Vietnamese. STEELWAKE follows your browser language, and you can switch at any time from the language menu.',
@@ -223,7 +223,7 @@ export default {
   'footer.tagline': 'An original naval siege strategy game in photoreal 3D, made for the open web.',
   'footer.explore': 'Explore',
   'footer.languages': 'Languages',
-  'footer.credits': 'Built with three.js',
+  'footer.credits': 'Own WebGPU engine · Rust/WebAssembly',
   'footer.licenses': 'Licenses',
   'footer.privacy': 'No cookies, no tracking',
   'footer.version': 'Version',

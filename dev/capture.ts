@@ -39,11 +39,10 @@ function blobToDataUrl(b: Blob): Promise<string> {
 async function thumbs(): Promise<void> {
   const canvas = document.getElementById('c') as HTMLCanvasElement;
   const quality = { ...QUALITY_PRESETS.ultra, modelLod: 0 as const };
-  const engine = createEngine(canvas, { quality, adaptive: false });
+  const engine = await createEngine(canvas, { quality, adaptive: false });
   engine.resize(innerWidth, innerHeight);
   const deps = { renderer: engine.renderer, scene: engine.scene, camera: engine.camera, quality };
   const env = createEnvironment(deps, (q.get('preset') as EnvPresetId) || 'noon');
-  engine.scene.environment = env.envMap;
   const lib = createModelLibrary(deps);
   const units = createUnitRenderer(deps, lib, env);
   engine.scene.add(units.group);

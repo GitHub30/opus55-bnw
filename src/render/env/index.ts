@@ -1,152 +1,213 @@
 /**
- * STEELWAKE environment — sky, clouds, ocean, cutaway water body, seabed, weather and lighting.
- * Everything is procedural (no external assets).
+ * STEELWAKE environment — sky, atmosphere, clouds, ocean, cutaway water body, seabed, weather and lighting on the
+ * game's WebGPU engine (src/gpu). Everything is procedural (no external assets).
  *
  *   export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Environment
  *
- * Frame flow (driven by the integration / engine):
- *   update(frame)          — time base for the waves (CPU twin == GPU), grid / shadow fitting, weather.
+ * createEnvironment installs the environment WGSL chunk (shared.ts: envSkyRadiance, envSunVisibility,
+ * envModulateLighting, envFog, envUnderwater + helpers) with renderer.setEnvironment(): every lit material gets
+ * aerial perspective, cloud shadows, under-water absorption / in-scatter and caustics without patching.
+ *
+ * Frame flow (driven by the engine: onFrame → beginFrame → shadows → onBeforeRender → main view):
+ *   update(frame)          — time base for the waves (CPU twin == GPU), grid / shadow / map placement, weather,
+ *                            everything the env uniform block needs (uploaded once per frame at beginFrame).
  *   waterHeight / Normal   — valid for the frame passed to the last update().
- *   beforeRender(r, s, c)  — height field, foam map, volumetric cloud buffer, planar reflection.
- *                            Wire it with engine.onBeforeRender. If the host never calls it, a scene.onBeforeRender
- *                            safety net runs it before the first main-camera render after each update().
- *   main render            — sky dome (far plane), ocean, meniscus, seabed, shafts, particles, rain.
+ *   beforeRender(r, s, c)  — GPU work recorded into renderer.encoder: swell height field, FFT detail spectrum,
+ *                            foam map, volumetric clouds (+ cloud shadow map), planar reflection.
+ *   main render            — sky (far plane), ocean, meniscus, seabed, shafts, marine snow, rain.
+ *
+ * Preset switches re-bake the atmosphere LUTs (compute) and ask the renderer to re-capture its IBL.
  */
-import * as THREE from 'three';
+import {
+  DirectionalLight,
+  Group,
+  HemisphereLight,
+  Vector3,
+  Vector4,
+  type EnvironmentShader,
+  type Object3D,
+  type PerspectiveCamera,
+  type Renderer,
+  type Scene,
+} from '../../gpu';
 import type { Environment, FrameInfo, QualitySettings, RenderDeps } from '../contracts';
 import type { EnvPresetId } from '../../game/ids';
 import { WORLD } from '../../game/world';
 import { PRESETS, deg, lightDirection, type EnvPresetParams } from './presets';
-import { createSharedUniforms } from './shared';
+import { ENV_WGSL, createEnvTextureSlots, createEnvUniforms } from './shared';
 import { WaveSet } from './waves';
 import { Atmosphere, coeffsFor, skyRadianceCPU, transmittance } from './atmosphere';
 import { createEnvTextures } from './textures';
-import { CloudPass, CLOUD_GLSL, createCloudUniforms, createNoise3D } from './clouds';
-import { ENV_COMMON_GLSL } from './shared';
+import { CloudPass, SkyEnvPass, createCloudUniforms, type CloudConfig } from './clouds';
 import { SkyDome } from './sky';
 import { HeightField } from './heightfield';
-import { Ocean, gridSpecFor } from './ocean';
-import { createPatcher, FOG_SHADER_GLSL } from './patch';
+import { OceanFFT } from './fft';
+import { Ocean, SKYLINE_BINS, gridSpecFor } from './ocean';
 import { Seabed, seabedHeightAt } from './seabed';
 import { FoamMap } from './foam';
 import { PlanarReflection } from './reflection';
 import { Underwater } from './underwater';
 import { Weather } from './weather';
-import { TerrainSystem } from './terrain';
+import { TERRAIN_PARAMS, TerrainSystem } from './terrain';
 
 export { PRESETS } from './presets';
+export { terrainExtension } from './terrain';
 
-const lum = (v: THREE.Vector3) => 0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z;
-const _v = new THREE.Vector3();
-const _v2 = new THREE.Vector3();
-const _size = new THREE.Vector2();
-const _corner = new THREE.Vector3();
-const _xL = new THREE.Vector3();
-const _yL = new THREE.Vector3();
-const _zL = new THREE.Vector3();
-const UP = new THREE.Vector3(0, 1, 0);
+const lum = (v: Vector3) => 0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z;
+const _v = new Vector3();
+const _v2 = new Vector3();
+const UP = new Vector3(0, 1, 0);
 
 /** Lane coordinate used for seabedHeight(x) (middle of the battle lane). */
 const LANE_Z = (WORLD.laneMinZ + WORLD.laneMaxZ) / 2;
+/** Cloud-shadow map footprint (world units): wide enough for the lane, the cutaway and the near sea. */
+const CLOUD_SHADOW_SIZE = 2400;
 
 function waveCountFor(q: QualitySettings): number {
   return q.level === 'low' ? 6 : q.level === 'medium' ? 9 : 12;
 }
 
-function cloudConfigFor(q: QualitySettings): { scale: number; steps: number; bands: number } {
+function cloudConfigFor(q: QualitySettings): CloudConfig {
   switch (q.level) {
     case 'ultra':
-      return { scale: 0.5, steps: 56, bands: 2 };
+      return { scale: 0.5, steps: 64, quarter: true, maxWidth: 1280 };
     case 'high':
-      return { scale: 0.5, steps: 44, bands: 3 };
+      return { scale: 0.5, steps: 44, quarter: true, maxWidth: 960 };
     default:
-      return { scale: 0.35, steps: 24, bands: 4 };
+      return { scale: 0.35, steps: 26, quarter: true, maxWidth: 640 };
   }
 }
 
-export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Environment {
+/** GPU FFT detail spectrum per quality (low: none — tiling normal maps only). */
+function fftConfigFor(q: QualitySettings): { cascades: number; size: number } | null {
+  switch (q.level) {
+    case 'ultra':
+      return { cascades: 3, size: 256 };
+    case 'high':
+      return { cascades: 2, size: 256 };
+    case 'medium':
+      return { cascades: 1, size: 128 };
+    default:
+      return null;
+  }
+}
+
+/** Optional extra over the Environment contract: the drawing-buffer size of the main view (clouds, reflection). */
+/** Brightness of the underwater body relative to the physical estimate (matches the original look). */
+const UNDERWATER_GAIN = 2.2;
+
+export interface EnvironmentExtras {
+  /** Tell the environment the main view's drawing-buffer size in pixels (else estimated from the window). */
+  setViewSize(width: number, height: number): void;
+  /** Internal parts (sandbox tests). */
+  readonly internals: {
+    readonly heightField: HeightField;
+    readonly waves: WaveSet;
+  };
+}
+
+export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Environment & EnvironmentExtras {
   const renderer = deps.renderer;
   const scene = deps.scene;
   let quality: QualitySettings = { ...deps.quality };
   const lowSpec = quality.level === 'low';
 
-  // ───────────────────────────────────────────── shared state
-  const shared = createSharedUniforms();
-  shared.uEnvZFront.value = WORLD.zFront;
-  const sharedRec = shared as unknown as Record<string, THREE.IUniform>;
+  // ───────────────────────────────────────────── shared state + environment chunk
+  const env = createEnvUniforms();
+  env.waterAbsorb.value.w = WORLD.zFront;
+  const slots = createEnvTextureSlots();
   const cloud = createCloudUniforms();
-  const textures = createEnvTextures(renderer, lowSpec);
-  cloud.uWeather.value = textures.weather;
-  shared.uEnvCaustics.value = textures.caustics;
-  const atmosphere = new Atmosphere();
-  shared.uEnvSkyLUT.value = atmosphere.texture;
+  const atmosphere = new Atmosphere(renderer);
   const waves = new WaveSet();
+  const heightField = new HeightField(renderer, waves, lowSpec);
+  slots.tEnvSky.value = atmosphere.sky.texture;
+  slots.tEnvHeight.value = heightField.target.texture;
+  const shader: EnvironmentShader = { functions: ENV_WGSL, uniforms: env, textures: slots };
+  // install the chunk before any GPU work is recorded (setEnvironment replaces the env uniform buffer)
+  renderer.flush();
+  renderer.setEnvironment(shader);
+  const textures = createEnvTextures(renderer, lowSpec);
+  slots.tEnvCaustics.value = textures.caustics;
+  const skyEnv = new SkyEnvPass(renderer, cloud, textures.weather, atmosphere.sky);
 
   // ───────────────────────────────────────────── scene objects
-  const group = new THREE.Group();
+  const group = new Group();
   group.name = 'environment';
-  const sky = new SkyDome(shared, cloud);
-  const ocean = new Ocean(shared, cloud, waves, gridSpecFor(quality.oceanDetail));
-  const ou = ocean.material.uniforms;
-  ou.uNormalTex.value = textures.waterNormal;
-  ou.uFoamTex.value = textures.foam;
-  const heightField = new HeightField(waves, shared, false);
-  const foam = new FoamMap(waves, lowSpec);
-  ou.uFoamMap.value = foam.target.texture;
-  (ou.uFoamRect.value as THREE.Vector4).copy(foam.rect);
+  const sky = new SkyDome(cloud, textures.weather);
+  const ocean = new Ocean(cloud, waves, gridSpecFor(quality.oceanDetail));
+  const ou = ocean.u;
+  ou.tDetail.value = textures.detail;
+  ou.tWeather.value = textures.weather;
+  const foam = new FoamMap(renderer, waves, lowSpec);
+  ou.tFoamMap.value = foam.target.texture;
+  ou.foamRect.value.copy(foam.rect);
   // far landmasses: geometry refined per quality, skyline baked for the sea's non-planar reflections
-  const terrain = new TerrainSystem(0, LANE_Z);
-  ou.uSkyline.value = terrain.skyline;
-  ou.uSkylineC.value = terrain.skylineInfo;
-  const patch = createPatcher(shared, (o) => terrain.note(o));
+  ou.skylineC.value.set(0, LANE_Z, 0, 0);
+  const terrain = new TerrainSystem(SKYLINE_BINS, ou.skyline.value, ou.skylineC.value);
   const seabed = new Seabed({ lowSpec, sand: textures.sand, sandNormal: textures.sandNormal });
-  for (const m of seabed.materials) patch(m);
-  const underwater = new Underwater(shared, lowSpec ? 700 : 2000);
-  const weather = new Weather(shared, 3200);
+  const underwater = new Underwater(lowSpec ? 700 : 2000);
+  const weather = new Weather(env, 3200);
 
-  const sun = new THREE.DirectionalLight(0xffffff, 3);
+  const sun = new DirectionalLight(0xffffff, 3);
   sun.name = 'env.sun';
-  sun.shadow.camera.near = 0.5;
-  sun.shadow.camera.far = 600;
-  const hemi = new THREE.HemisphereLight(0xffffff, 0x223344, 0.3);
+  const hemi = new HemisphereLight(0xffffff, 0x223344, 0.3);
   hemi.name = 'env.hemi';
   group.add(sky.mesh, ocean.mesh, ocean.edge, seabed.group, underwater.group, weather.group, sun, sun.target, hemi);
   scene.add(group);
   scene.background = null;
 
-  // environment-map scene (sky only, sea colour below the horizon)
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  const envScene = new THREE.Scene();
-  const envSky = new THREE.Mesh(sky.mesh.geometry, sky.material);
-  envSky.frustumCulled = false;
-  envScene.add(envSky);
-  let envTarget: THREE.WebGLRenderTarget | null = null;
+  // objects the planar reflection never draws (the sea reflects the sky / clouds itself)
+  const notReflected = new Set<Object3D>([sky.mesh, ocean.mesh, ocean.edge, seabed.group, underwater.group, weather.group]);
+  const reflFilter = (o: Object3D): boolean => !notReflected.has(o);
 
-  // optional subsystems (created lazily)
-  let noise3D: THREE.WebGL3DRenderTarget | null = null;
+  // optional subsystems (created lazily per quality)
   let cloudPass: CloudPass | null = null;
+  let cloudShadowReady = false;
   let reflection: PlanarReflection | null = null;
+  let fft: OceanFFT | null = null;
+  let fftKey = '';
 
   // ───────────────────────────────────────────── preset-derived state
   let current: EnvPresetParams = PRESETS[preset] ?? PRESETS.golden;
-  const sunDir = new THREE.Vector3(0, 1, 0);
-  const lightIrr = new THREE.Vector3(3, 3, 3);
+  const sunDir = new Vector3(0, 1, 0);
+  const lightIrr = new Vector3(3, 3, 3);
+  const avgSky = new Vector3();
+  const Tsea = new Vector3();
+  const Tcl = new Vector3();
+  const sunE = new Vector3();
+  const glow = new Vector3();
+  const ovCol = new Vector3();
+  const tmp = new Vector3();
   let baseSun = 3;
   let baseHemi = 0.3;
-  const avgSky = new THREE.Vector3();
+  let overcast = 0;
   let time = 0;
   let camX = 0;
   let camZ = 150;
   let halfTan = 0.6;
+  let viewW = 0;
+  let viewH = 0;
   let disposed = false;
-  // beforeRender bookkeeping for the scene-hook safety net (installed at the end)
-  let frameNo = 0;
-  let preparedFrame = -1;
-  let preparing = false;
-  let autoPrepare = true;
 
-  function setVec(u: { value: THREE.Vector3 }, rgb: readonly number[], k = 1): void {
-    u.value.set(rgb[0] * k, rgb[1] * k, rgb[2] * k);
+  function setVec(u: { value: Vector4 }, rgb: readonly number[], k = 1): void {
+    u.value.set(rgb[0] * k, rgb[1] * k, rgb[2] * k, u.value.w);
+  }
+  function setVec3(u: { value: Vector4 }, v: Vector3, k = 1): void {
+    u.value.set(v.x * k, v.y * k, v.z * k, u.value.w);
+  }
+
+  const _size: [number, number] = [0, 0];
+  function drawSize(camera: PerspectiveCamera): [number, number] {
+    if (viewW > 0 && viewH > 0) {
+      _size[0] = viewW;
+      _size[1] = viewH;
+      return _size;
+    }
+    const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, quality.maxPixelRatio) : 1;
+    const h = Math.max(64, Math.round((typeof window !== 'undefined' ? window.innerHeight : 540) * dpr));
+    _size[0] = Math.round(h * (camera.aspect || 16 / 9));
+    _size[1] = h;
+    return _size;
   }
 
   function rainDrops(): number {
@@ -154,70 +215,76 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
     return Math.round(Math.min(3200, quality.particleBudget * 0.35) * current.rain);
   }
 
-  function applyQualityToggles(): void {
-    const q = quality;
-    // shadows
-    sun.castShadow = q.shadows;
-    if (sun.shadow.mapSize.x !== q.shadowMapSize) {
-      sun.shadow.mapSize.set(q.shadowMapSize, q.shadowMapSize);
-      sun.shadow.map?.dispose();
-      sun.shadow.map = null;
-    }
-    // clouds
-    if (q.clouds && !cloudPass) {
-      noise3D = createNoise3D(renderer, q.level === 'medium' ? 64 : 128);
-      cloud.uNoise3D.value = noise3D.texture as unknown as THREE.Data3DTexture;
-      cloudPass = new CloudPass(sharedRec, cloud, ENV_COMMON_GLSL, CLOUD_GLSL);
-    }
-    if (cloudPass) {
-      const c = cloudConfigFor(q);
-      cloudPass.configure(c.scale, c.steps, c.bands);
-    }
-    if (!q.clouds) {
-      sky.material.uniforms.uCloudMode.value = 0;
-      ou.uCloudMode.value = 0;
-    }
-    // reflections
-    if (q.reflections && !reflection) reflection = new PlanarReflection();
-    if (!q.reflections) ou.uReflStrength.value = 0;
-    // distant terrain relief octaves (pixel-footprint faded; fewer on small GPUs)
-    shared.uEnvTerrain.value.x = q.level === 'low' ? 4 : q.level === 'medium' ? 5 : q.level === 'high' ? 7 : 8;
-    // distant terrain mesh refinement: target edge length (world units) of the subdivided landmasses
-    terrain.setDetail(q.level === 'low' ? Infinity : q.level === 'medium' ? 20 : q.level === 'high' ? 10 : 7);
-    // rough-sea reflection taps along elevation (vertical-streak filtering)
-    (ou.uOcean4.value as THREE.Vector4).y = q.level === 'low' ? 2 : q.level === 'medium' ? 3 : q.level === 'high' ? 4 : 5;
-    // underwater effects
-    underwater.group.visible = q.underwaterFx;
-    shared.uEnvCausticParams.value.x = q.underwaterFx ? current.water.caustics : 0;
-    underwater.setSnowCount(Math.round(Math.min(2000, q.particleBudget * 0.18)));
-    // ocean density / waves
-    ocean.setSpec(gridSpecFor(q.oceanDetail));
-    weather.setDrops(rainDrops());
+  function causticStrength(): number {
+    return quality.underwaterFx ? current.water.caustics : 0;
   }
 
-  function bakeEnvMap(): void {
-    const su = sky.material.uniforms;
-    su.uEnvPass.value = 1;
-    const flash = shared.uEnvFlash.value;
-    shared.uEnvFlash.value = 0;
-    const prevTarget = renderer.getRenderTarget();
-    const rt = pmrem.fromScene(envScene, 0, 0.1, 100, { size: 256 });
-    renderer.setRenderTarget(prevTarget);
-    su.uEnvPass.value = 0;
-    shared.uEnvFlash.value = flash;
-    envTarget?.dispose();
-    envTarget = rt;
-    scene.environment = rt.texture;
+  function applyFFT(): void {
+    const cfg = fftConfigFor(quality);
+    const key = cfg ? `${cfg.cascades}x${cfg.size}` : '';
+    if (key !== fftKey) {
+      fftKey = key;
+      fft?.dispose();
+      fft = cfg ? new OceanFFT(renderer, cfg) : null;
+      ou.tFFT.value = fft ? fft.target.texture : null;
+      if (fft) fft.setSea(current.sea);
+    }
+    const n = fft ? fft.cascades : 0;
+    if (fft) {
+      ou.fftScale.value.set(fft.scales.x, fft.scales.y, fft.scales.z, fft.size);
+      ou.fftVar.value.copy(fft.variance);
+    } else ou.fftVar.value.set(0, 0, 0, 0);
+    ou.ocean3.value.z = n;
+    // tiling normal-map layers stand in for the bands no cascade covers
+    if (n === 0) ou.detW.value.set(1, 1, 1, 0);
+    else if (n === 1) ou.detW.value.set(0, 0, 1, 0);
+    else ou.detW.value.set(0, 0, 0, 0);
+  }
+
+  function applyQualityToggles(): void {
+    const q = quality;
+    sun.castShadow = q.shadows;
+    // clouds
+    if (q.clouds && !cloudPass) {
+      const noise = textures.ensureNoise3D(q.level === 'medium' ? 64 : 128);
+      cloudPass = new CloudPass(renderer, cloud, textures.weather, noise, atmosphere.sky);
+      cloudShadowReady = false;
+    }
+    if (cloudPass) cloudPass.configure(cloudConfigFor(q));
+    if (!q.clouds) {
+      sky.skyInfo.value.y = 0;
+      ou.ocean4.value.w = 0;
+      env.waterAmbient.value.w = 0;
+      slots.tEnvCloudShadow.value = null;
+    }
+    // reflections
+    if (q.reflections && !reflection) reflection = new PlanarReflection(renderer);
+    if (!q.reflections) ou.ocean3.value.w = 0;
+    // distant terrain relief octaves (pixel-footprint faded; fewer on small GPUs) and mesh refinement
+    TERRAIN_PARAMS.value.x = q.level === 'low' ? 4 : q.level === 'medium' ? 5 : q.level === 'high' ? 7 : 8;
+    terrain.setDetail(q.level === 'low' ? Infinity : q.level === 'medium' ? 20 : q.level === 'high' ? 10 : 7);
+    // rough-sea reflection taps along elevation (vertical-streak filtering)
+    ou.ocean4.value.y = q.level === 'low' ? 2 : q.level === 'medium' ? 3 : q.level === 'high' ? 4 : 5;
+    // underwater effects
+    underwater.group.visible = q.underwaterFx;
+    underwater.shaftInfo.value.x = q.level === 'ultra' ? 24 : q.level === 'high' ? 16 : 8;
+    env.waterScatter.value.w = causticStrength();
+    underwater.setSnowCount(Math.round(Math.min(2000, q.particleBudget * 0.18)));
+    // ocean density / detail spectrum
+    ocean.setSpec(gridSpecFor(q.oceanDetail));
+    applyFFT();
+    weather.setDrops(rainDrops());
   }
 
   function applyPreset(p: EnvPresetParams): void {
     current = p;
     lightDirection(p, sunDir);
-    shared.uEnvSunDir.value.copy(sunDir);
+    env.sunDir.value.set(sunDir.x, sunDir.y, sunDir.z, time);
+    cloud.cloudSunDir.value.set(sunDir.x, sunDir.y, sunDir.z, 0);
     const coeffs = coeffsFor(p);
 
     // direct light: atmospheric transmittance, normalised so low suns stay usable
-    const Tsea = transmittance(coeffs, sunDir, 120, new THREE.Vector3());
+    transmittance(coeffs, sunDir, 120, Tsea);
     const lumT = Math.max(lum(Tsea), 0.02);
     const boost = Math.pow(lumT, -0.6);
     lightIrr.copy(Tsea).multiplyScalar(p.light * boost);
@@ -225,20 +292,19 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
     lightIrr.y *= p.lightTint[1];
     lightIrr.z *= p.lightTint[2];
     // closed cloud decks: little direct beam survives (soft shadows); the light arrives diffusely instead
-    const overcast = Math.min(1, Math.max(0, (p.clouds.cover - 0.85) / 0.13));
+    overcast = Math.min(1, Math.max(0, (p.clouds.cover - 0.85) / 0.13));
     const direct = 1 - 0.85 * overcast;
     const lightClear = lum(lightIrr);
     lightIrr.multiplyScalar(direct);
     baseSun = Math.max(lum(lightIrr), 1e-4);
-    sun.color.setRGB(lightIrr.x / baseSun, lightIrr.y / baseSun, lightIrr.z / baseSun, THREE.LinearSRGBColorSpace);
+    sun.color.setRGB(lightIrr.x / baseSun, lightIrr.y / baseSun, lightIrr.z / baseSun);
     sun.intensity = baseSun;
 
     // sky radiance scale (CPU twin of the LUT) and the average clear-sky radiance → ambient terms
-    const sunE = new THREE.Vector3(p.skyTint[0], p.skyTint[1], p.skyTint[2]).multiplyScalar(p.light * p.sky * Math.pow(lumT, -0.3));
-    const glow = new THREE.Vector3(p.glow[0], p.glow[1], p.glow[2]);
+    sunE.set(p.skyTint[0], p.skyTint[1], p.skyTint[2]).multiplyScalar(p.light * p.sky * Math.pow(lumT, -0.3));
+    glow.set(p.glow[0], p.glow[1], p.glow[2]);
     avgSky.set(0, 0, 0);
     let n = 0;
-    const tmp = new THREE.Vector3();
     for (const el of [6, 22, 48]) {
       for (let a = 0; a < 8; a++) {
         const az = (a / 8) * Math.PI * 2;
@@ -270,13 +336,13 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
     hzL = hzL / Math.max(hn, 1) + lum(glow);
     // closed cloud decks: the sky (and so haze, reflections, IBL) takes the diffuse overcast distribution
     // L(el) = Lz·(0.72 + 0.28·sin el); Lz from the clear-sky irradiance diffusely transmitted by the deck
-    // (∫ L cosθ dΩ = 2.85·Lz; ×2 matches the base radiance the volumetric deck actually renders)
     const eClear = lightClear * Math.max(sunDir.y, 0.05) + Math.PI * lum(avgSky);
     const tDiff = 0.72 - 0.5 * p.clouds.darkness;
     const ovL = ((eClear * tDiff) / 1.45) * (p.night ? 0.6 : 1);
-    const ovCol = new THREE.Vector3(p.hazeTint[0], p.hazeTint[1], p.hazeTint[2]).lerp(_v2.set(1, 1, 1), 0.55);
+    ovCol.set(p.hazeTint[0], p.hazeTint[1], p.hazeTint[2]).lerp(_v2.set(1, 1, 1), 0.55);
     ovCol.multiplyScalar(ovL / Math.max(lum(ovCol), 1e-4));
-    atmosphere.bake(renderer, coeffs, sunDir, sunE, p.multi, glow, overcast, ovCol, p.night ? 0.8 : 0);
+    const enc = renderer.encoder;
+    atmosphere.bake(enc, coeffs, sunDir, sunE, p.multi, glow, overcast, ovCol, p.night ? 0.8 : 0);
     if (overcast > 0) {
       // hemisphere mean / low-horizon value of the LUT's overcast distribution (0.72 + 0.28·sin el)
       avgSky.lerp(_v.copy(ovCol).multiplyScalar(0.86), overcast);
@@ -288,242 +354,127 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
     avgSky.lerp(_v.set(avgL, avgL, avgL), greyK);
 
     // haze
-    shared.uEnvHaze.value.set(p.haze, 1 / p.hazeHeight, p.hazeTintMix, Math.max(hzL, 1e-3));
-    setVec(shared.uEnvHazeTint, p.hazeTint);
+    env.haze.value.set(p.haze, 1 / p.hazeHeight, p.hazeTintMix, Math.max(hzL, 1e-3));
+    setVec(env.hazeTint, p.hazeTint);
 
     // water optics: in-scatter scales with the light reaching the sea
     const eDown = lum(lightIrr) * Math.max(sunDir.y, 0) + Math.PI * lum(avgSky);
-    const waterLight = Math.max(eDown / 3.0, p.night ? 0.18 : 0.35);
+    // UNDERWATER_GAIN: art-directed lift of the water body's in-scatter (the cutaway reads as murky navy otherwise)
+    const gain = p.night ? 1 : UNDERWATER_GAIN;
+    const waterLight = Math.max(eDown / 3.0, p.night ? 0.18 : 0.35) * gain;
     const w = p.water;
-    setVec(shared.uEnvWaterAbsorb, w.absorb);
-    setVec(shared.uEnvWaterKd, w.kd);
-    shared.uEnvWaterScatter.value.set(w.scatter[0] * w.absorb[0], w.scatter[1] * w.absorb[1], w.scatter[2] * w.absorb[2]).multiplyScalar(waterLight);
-    setVec(shared.uEnvWaterDeep, w.deep, Math.max(waterLight, 0.35));
+    setVec(env.waterAbsorb, w.absorb);
+    setVec(env.waterKd, w.kd);
+    env.waterKd.value.w = 1 / 9;
+    env.waterScatter.value.set(w.scatter[0] * w.absorb[0] * waterLight, w.scatter[1] * w.absorb[1] * waterLight, w.scatter[2] * w.absorb[2] * waterLight, causticStrength());
+    setVec(env.waterDeep, w.deep, Math.max(waterLight, 0.35 * gain));
+    env.waterDeep.value.w = 0.05;
     const smax = Math.max(w.scatter[0], w.scatter[1], w.scatter[2], 1e-4);
-    shared.uEnvWaterAmbient.value.set(w.scatter[0] / smax, w.scatter[1] / smax, w.scatter[2] / smax).lerp(_v.set(1, 1, 1), 0.3);
+    _v.set(w.scatter[0] / smax, w.scatter[1] / smax, w.scatter[2] / smax).lerp(_v2.set(1, 1, 1), 0.3);
+    setVec3(env.waterAmbient, _v);
     // refracted sun / moon direction (Snell): cos(e_t) = cos(e) / n
     const ce = Math.cos(deg(p.elevation)) / 1.333;
     const st = Math.sqrt(Math.max(0, 1 - ce * ce));
     const hl = Math.hypot(sunDir.x, sunDir.z) || 1;
-    shared.uEnvRefract.value.set((sunDir.x / hl) * ce, st, (sunDir.z / hl) * ce, 0.72);
-    shared.uEnvCausticParams.value.set(quality.underwaterFx ? w.caustics : 0, 1 / 9, 0, 0.05);
+    env.refract.value.set((sunDir.x / hl) * ce, st, (sunDir.z / hl) * ce, 0.72);
 
     // clouds
     const c = p.clouds;
-    cloud.uCloudA.value.set(c.cover, c.density, c.base, c.thickness);
-    cloud.uCloudB.value.set(c.layer, c.scale, c.ambient, c.darkness);
-    cloud.uCloudC.value.z = c.cirrus;
-    cloud.uCloudFade.value = 45000 * Math.pow(0.00075 / Math.max(p.haze, 1e-5), 0.35);
-    cloud.uCloudC.value.w = c.seed;
-    const Tcl = transmittance(coeffs, sunDir, c.base + c.thickness * 0.5, new THREE.Vector3());
-    cloud.uCloudSun.value.set(Tcl.x * c.tint[0], Tcl.y * c.tint[1], Tcl.z * c.tint[2]).multiplyScalar(p.light * boost * (1 - 0.75 * overcast) * (p.night ? 0.25 : 1));
-    cloud.uCloudSun.value.x *= p.lightTint[0];
-    cloud.uCloudSun.value.y *= p.lightTint[1];
-    cloud.uCloudSun.value.z *= p.lightTint[2];
+    cloud.cloudA.value.set(c.cover, c.density, c.base, c.thickness);
+    cloud.cloudB.value.set(c.layer, c.scale, c.ambient, c.darkness);
+    cloud.cloudC.value.z = c.cirrus;
+    cloud.cloudC.value.w = c.seed;
+    transmittance(coeffs, sunDir, c.base + c.thickness * 0.5, Tcl);
+    const kSun = p.light * boost * (1 - 0.75 * overcast) * (p.night ? 0.25 : 1);
+    cloud.cloudSun.value.set(
+      Tcl.x * c.tint[0] * kSun * p.lightTint[0],
+      Tcl.y * c.tint[1] * kSun * p.lightTint[1],
+      Tcl.z * c.tint[2] * kSun * p.lightTint[2],
+      45000 * Math.pow(0.00075 / Math.max(p.haze, 1e-5), 0.35),
+    );
     // deck tops see the bright sky + diffused sun; bases see the dark sea
-    cloud.uCloudAmb.value.copy(avgSky).multiplyScalar(1.15 + 0.35 * overcast);
-    cloud.uCloudAmbLow.value.copy(avgSky).multiplyScalar(0.42);
+    setVec3(cloud.cloudAmb, avgSky, 1.15 + 0.35 * overcast);
+    setVec3(cloud.cloudAmbLow, avgSky, 0.42);
 
     // sky dome
-    const su = sky.material.uniforms;
-    (su.uSunDisc.value as THREE.Vector4).set(deg(p.discSize), p.disc > 0 ? 1 : 0, p.night ? 1 : 0, 0);
-    if (p.night) {
-      (su.uSunDiscColor.value as THREE.Vector3).copy(lightIrr).multiplyScalar(8 * p.disc);
-    } else {
-      (su.uSunDiscColor.value as THREE.Vector3).copy(Tsea).multiplyScalar(30 * p.disc * Math.pow(lumT, -0.55));
-    }
-    su.uStars.value = p.stars;
-    (su.uSeaColor.value as THREE.Vector3)
-      .set(w.scatter[0], w.scatter[1], w.scatter[2])
-      .multiplyScalar(waterLight * 0.8)
-      .addScaledVector(avgSky, 0.06);
+    sky.sunDisc.value.set(deg(p.discSize), p.disc > 0 ? 1 : 0, p.night ? 1 : 0, 0);
+    if (p.night) setVec3(sky.sunDiscColor, lightIrr, 8 * p.disc);
+    else setVec3(sky.sunDiscColor, Tsea, 30 * p.disc * Math.pow(lumT, -0.55));
+    sky.skyInfo.value.x = p.stars;
+    env.seaColor.value.set(
+      w.scatter[0] * waterLight * 0.8 + avgSky.x * 0.06,
+      w.scatter[1] * waterLight * 0.8 + avgSky.y * 0.06,
+      w.scatter[2] * waterLight * 0.8 + avgSky.z * 0.06,
+      0,
+    );
 
     // ocean
-    (ou.uOcean.value as THREE.Vector4).set(p.sea.detail, p.sea.whitecaps, 0, deg(p.discSize));
-    (ou.uOcean2.value as THREE.Vector4).set(305, p.night ? 0.5 : 1, p.glint, p.rain * 0.6);
+    ou.ocean.value.set(p.sea.detail, p.sea.whitecaps, 0, deg(p.discSize));
+    ou.ocean2.value.set(305, p.night ? 0.5 : 1, p.glint, p.rain * 0.6);
     const wdir = deg(p.sea.windDir);
-    (ou.uOcean3.value as THREE.Vector4).set(Math.cos(wdir) * (1.2 / 61), Math.sin(wdir) * (1.2 / 61), 0, 0);
+    ou.ocean3.value.x = Math.cos(wdir) * (1.2 / 61);
+    ou.ocean3.value.y = Math.sin(wdir) * (1.2 / 61);
     // slope variance of the capillary / short gravity waves no pixel resolves (Cox–Munk-like, grows with wind)
-    (ou.uOcean4.value as THREE.Vector4).x = 0.0008 + 0.002 * p.sea.detail * p.sea.detail + 0.004 * p.sea.whitecaps;
-    setVec(ou.uShallow, w.shallow);
-    (ou.uSunLight.value as THREE.Vector3).copy(lightIrr);
-    (ou.uSunRadiance.value as THREE.Vector3).copy(lightIrr);
-    (ou.uSkyIrr.value as THREE.Vector3).copy(avgSky).multiplyScalar(Math.PI);
-    (ocean.edgeMaterial.uniforms.uEdgeColor.value as THREE.Vector3).copy(avgSky).multiplyScalar(1.25).addScaledVector(lightIrr, 0.035);
+    ou.ocean4.value.x = 0.0008 + 0.002 * p.sea.detail * p.sea.detail + 0.004 * p.sea.whitecaps;
+    setVec(ou.shallow, w.shallow);
+    setVec3(ou.sunLight, lightIrr);
+    setVec3(ou.skyIrr, avgSky, Math.PI);
+    ou.edgeColor.value.set(avgSky.x * 1.25 + lightIrr.x * 0.035, avgSky.y * 1.25 + lightIrr.y * 0.035, avgSky.z * 1.25 + lightIrr.z * 0.035, 0);
 
     // hemisphere fill
-    hemi.color.setRGB(p.hemiSky[0], p.hemiSky[1], p.hemiSky[2], THREE.LinearSRGBColorSpace);
-    hemi.groundColor.setRGB(p.hemiGround[0], p.hemiGround[1], p.hemiGround[2], THREE.LinearSRGBColorSpace);
+    hemi.color.setRGB(p.hemiSky[0], p.hemiSky[1], p.hemiSky[2]);
+    hemi.groundColor.setRGB(p.hemiGround[0], p.hemiGround[1], p.hemiGround[2]);
     baseHemi = p.hemi;
     hemi.intensity = baseHemi;
 
     // underwater
-    const su2 = underwater.shaftMaterial.uniforms;
-    const shaftLight = lum(lightIrr) * Math.max(sunDir.y, 0.05);
-    (su2.uShaftColor.value as THREE.Vector3)
-      .set(w.scatter[0] / smax, w.scatter[1] / smax, w.scatter[2] / smax)
-      .lerp(_v.set(1, 1, 1), 0.25)
-      .multiplyScalar(0.06 * shaftLight + 0.004);
-    const rx = shared.uEnvRefract.value;
-    (su2.uSlant.value as THREE.Vector2).set(rx.x / Math.max(rx.y, 0.2), w.shafts);
-    (underwater.snowMaterial.uniforms.uSnowColor.value as THREE.Vector3)
-      .set(w.scatter[0], w.scatter[1], w.scatter[2])
-      .multiplyScalar(waterLight * 2.4)
-      .addScaledVector(_v2.set(1, 1, 1), 0.01 * waterLight);
+    // beams: the sun-lit in-scatter coefficient (direct share of the downwelling light), focused by the waves
+    const directShare = (lum(lightIrr) * Math.max(sunDir.y, 0.05)) / Math.max(eDown, 1e-4);
+    setVec3(underwater.shaftColor, _v.set(env.waterScatter.value.x, env.waterScatter.value.y, env.waterScatter.value.z), 10.0 * directShare);
+    underwater.shaftInfo.value.y = w.shafts;
+    underwater.snowColor.value.set(
+      w.scatter[0] * waterLight * 2.4 + 0.01 * waterLight,
+      w.scatter[1] * waterLight * 2.4 + 0.01 * waterLight,
+      w.scatter[2] * waterLight * 2.4 + 0.01 * waterLight,
+      0,
+    );
 
-    // waves / foam / weather
+    // waves / detail spectrum / foam / weather
     waves.build(p.sea, waveCountFor(quality));
-    (ou.uOcean.value as THREE.Vector4).z = waves.maxAmp;
+    waves.setTime(time);
+    ou.ocean.value.z = waves.maxAmp;
+    if (fft) {
+      fft.setSea(p.sea);
+      ou.fftVar.value.copy(fft.variance);
+    }
     foam.whitecaps = p.sea.whitecaps;
     weather.lightning = p.lightning;
     weather.rain.visible = p.rain > 0;
     weather.setDrops(rainDrops());
-    (weather.rainMaterial.uniforms.uRainColor.value as THREE.Vector3).copy(avgSky).multiplyScalar(0.32 * p.rain);
+    weather.rainColor.value.set(avgSky.x * 0.32 * p.rain, avgSky.y * 0.32 * p.rain, avgSky.z * 0.32 * p.rain, 1);
     if (!p.lightning) {
       weather.flash = 0;
-      shared.uEnvFlash.value = 0;
+      env.hazeTint.value.w = 0;
+      cloud.cloudFlash.value.w = 0;
     }
 
+    // IBL source (sky × tint + 2D cloud deck) from the fresh LUT, then the renderer re-captures its IBL
+    skyEnv.render(enc, env.haze.value, env.hazeTint.value);
     cloudPass?.invalidate();
-    bakeEnvMap();
-  }
-
-  // ───────────────────────────────────────────── shadow fitting
-  function fitShadow(camera: THREE.PerspectiveCamera): void {
-    if (!sun.castShadow) return;
-    _zL.copy(sunDir).normalize();
-    _xL.crossVectors(UP, _zL);
-    if (_xL.lengthSq() < 1e-6) _xL.set(1, 0, 0);
-    _xL.normalize();
-    _yL.crossVectors(_zL, _xL).normalize();
-    const zMin = -46;
-    const zMax = WORLD.zFront + 3;
-    const yMin = -26;
-    const yMax = 70;
-    const P = camera.projectionMatrix.elements;
-    const tanX = (1 + Math.abs(P[8])) / P[0];
-    const cz = camera.matrixWorld.elements[14];
-    const cx = camera.matrixWorld.elements[12];
-    const w = tanX * Math.max(cz - zMin, 20) + 14;
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    let minZ = Infinity;
-    let maxZ = -Infinity;
-    for (let i = 0; i < 8; i++) {
-      _corner.set(i & 1 ? cx + w : cx - w, i & 2 ? yMax : yMin, i & 4 ? zMax : zMin);
-      const a = _corner.dot(_xL);
-      const b = _corner.dot(_yL);
-      const c = _corner.dot(_zL);
-      minX = Math.min(minX, a);
-      maxX = Math.max(maxX, a);
-      minY = Math.min(minY, b);
-      maxY = Math.max(maxY, b);
-      minZ = Math.min(minZ, c);
-      maxZ = Math.max(maxZ, c);
-    }
-    // quantised extents (stable texel size while panning), texel-snapped centre
-    const q = 16;
-    const hw = Math.ceil((maxX - minX) / 2 / q) * q;
-    const hh = Math.ceil((maxY - minY) / 2 / q) * q;
-    const size = sun.shadow.mapSize.x;
-    const tx = (2 * hw) / size;
-    const ty = (2 * hh) / size;
-    const ccx = Math.round((minX + maxX) / 2 / tx) * tx;
-    const ccy = Math.round((minY + maxY) / 2 / ty) * ty;
-    const lift = 40;
-    const range = maxZ - minZ + lift + 10;
-    _v.copy(_xL).multiplyScalar(ccx).addScaledVector(_yL, ccy).addScaledVector(_zL, maxZ + lift);
-    sun.position.copy(_v);
-    sun.target.position.copy(_v).sub(_zL);
-    sun.updateMatrixWorld();
-    sun.target.updateMatrixWorld();
-    const sc = sun.shadow.camera;
-    if (sc.left !== -hw || sc.top !== hh || sc.far !== range) {
-      sc.left = -hw;
-      sc.right = hw;
-      sc.top = hh;
-      sc.bottom = -hh;
-      sc.near = 1;
-      sc.far = range;
-      sc.updateProjectionMatrix();
-    }
-    const texel = Math.max(tx, ty);
-    sun.shadow.normalBias = texel * 0.75;
-    sun.shadow.bias = -(texel * 0.35) / range;
+    cloudShadowReady = false;
+    renderer.updateEnvironmentLighting();
+    renderer.flush();
   }
 
   // ───────────────────────────────────────────── init
   applyQualityToggles();
   applyPreset(current);
 
-  /** Per-frame render-target work: height field, foam map, volumetric cloud buffer, planar reflection. */
-  function prepare(r: THREE.WebGLRenderer, s: THREE.Scene, camera: THREE.PerspectiveCamera): void {
-    if (disposed || preparing) return;
-    preparedFrame = frameNo;
-    preparing = true;
-    try {
-      terrain.update();
-      camera.updateMatrixWorld();
-      const cx = camera.matrixWorld.elements[12];
-      heightField.render(r, cx, WORLD.zFront);
-      foam.render(r);
-      r.getDrawingBufferSize(_size);
-      const su = sky.material.uniforms;
-      if (quality.clouds && cloudPass) {
-        cloudPass.render(r, camera, time);
-        su.uCloudTex.value = cloudPass.target.texture;
-        su.uCloudMode.value = 1;
-        (su.uDrawSize.value as THREE.Vector2).set(_size.x, _size.y);
-        ou.uCloudTex.value = cloudPass.target.texture;
-        ou.uCloudMode.value = 1;
-      } else {
-        su.uCloudMode.value = 0;
-        ou.uCloudMode.value = 0;
-      }
-      if (quality.reflections && reflection) {
-        const hidden: THREE.Object3D[] = [sky.mesh, ocean.mesh, ocean.edge, seabed.group, underwater.group, weather.group];
-        reflection.render(
-          r,
-          s,
-          camera,
-          hidden,
-          () => {
-            shared.uEnvReflPass.value = 1;
-          },
-          () => {
-            shared.uEnvReflPass.value = 0;
-          },
-        );
-        ou.uReflTex.value = reflection.target.texture;
-        ou.uReflDepth.value = reflection.target.depthTexture;
-        (ou.uReflMatrix.value as THREE.Matrix4).copy(reflection.textureMatrix);
-        (ou.uReflInv.value as THREE.Matrix4).copy(reflection.inverseMatrix);
-        ou.uReflStrength.value = 1;
-      } else {
-        ou.uReflStrength.value = 0;
-      }
-    } finally {
-      preparing = false;
-    }
-  }
-
-  // Safety net for hosts that never call env.beforeRender (the contract asks for it once per frame, before the
-  // main render): WebGLRenderer.render invokes scene.onBeforeRender before it pushes any render state, which is
-  // equivalent to calling beforeRender right before the render. It fires for the first render of the main camera
-  // after each update(); the reflection pass's own scene render is skipped by the re-entrancy guard, and the first
-  // explicit beforeRender call retires it for good, so a correctly wired host pays nothing.
-  const prevSceneHook = scene.onBeforeRender;
-  const sceneHook: THREE.Scene['onBeforeRender'] = (r, s, c, g, m, grp) => {
-    prevSceneHook.call(scene, r, s, c, g, m, grp);
-    if (autoPrepare && !disposed && !preparing && c === deps.camera && preparedFrame !== frameNo) prepare(r, scene, deps.camera);
-  };
-
-  const env: Environment = {
+  const environment: Environment & EnvironmentExtras = {
     group,
     sun,
     sunDirection: sunDir,
+    shader,
     get preset() {
       return current.id;
     },
@@ -533,10 +484,12 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
     get bloomStrength() {
       return current.bloom;
     },
-    get envMap() {
-      return envTarget ? envTarget.texture : null;
+    internals: { heightField, waves },
+
+    setViewSize(width: number, height: number) {
+      viewW = Math.max(0, Math.round(width));
+      viewH = Math.max(0, Math.round(height));
     },
-    fogShader: { uniforms: sharedRec, glsl: FOG_SHADER_GLSL },
 
     setPreset(id: EnvPresetId) {
       const p = PRESETS[id];
@@ -545,22 +498,24 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
     },
 
     setQuality(q: QualitySettings) {
+      if (disposed) return;
       const waveChange = waveCountFor(q) !== waveCountFor(quality);
       quality = { ...q };
       applyQualityToggles();
       if (waveChange) {
         waves.build(current.sea, waveCountFor(quality));
-        (ou.uOcean.value as THREE.Vector4).z = waves.maxAmp;
+        ou.ocean.value.z = waves.maxAmp;
         waves.setTime(time);
       }
-      shared.uEnvCausticParams.value.x = q.underwaterFx ? current.water.caustics : 0;
+      renderer.flush();
     },
 
     update(frame: FrameInfo) {
+      if (disposed) return;
       const cam = frame.camera;
-      frameNo++;
       time = frame.time;
-      shared.uEnvTime.value = time;
+      env.sunDir.value.w = time;
+      cloud.cloudAmb.value.w = time;
       waves.setTime(time);
       cam.updateMatrixWorld();
       const P = cam.projectionMatrix.elements;
@@ -570,41 +525,79 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
       const dNear = Math.max(camZ - WORLD.zFront, 8);
       const dFar = Math.max(dNear * 2, Math.min(cam.far * 0.92, 22000));
       const marginX = 4 + 2 * waves.maxAmp;
-      const rows = ocean.spec.rows;
-      const invDStep = (1 / dNear - 1 / dFar) / rows;
+      const invDStep = (1 / dNear - 1 / dFar) / ocean.spec.rows;
       waves.setGrid(camX, camZ, invDStep, ocean.spec.cols, halfTan, marginX);
-      ocean.gridUniform.value.set(1 / dNear, 1 / dFar, halfTan, marginX);
+      ou.grid.value.set(1 / dNear, 1 / dFar, halfTan, marginX);
+
+      // maps placed now so the env uniform block (uploaded at beginFrame) matches this frame's GPU passes
+      heightField.place(camX, WORLD.zFront);
+      env.heightRect.value.copy(heightField.rect);
+      if (cloudPass) {
+        const texel = CLOUD_SHADOW_SIZE / 256;
+        const x0 = Math.round((camX - CLOUD_SHADOW_SIZE / 2) / texel) * texel;
+        const z0 = -1700;
+        cloudPass.shadowRect.set(x0, z0, CLOUD_SHADOW_SIZE, CLOUD_SHADOW_SIZE);
+        env.cloudRect.value.set(x0, z0, 1 / CLOUD_SHADOW_SIZE, 1 / CLOUD_SHADOW_SIZE);
+        env.waterAmbient.value.w = quality.clouds && cloudShadowReady ? 0.92 * (1 - 0.8 * overcast) : 0;
+      }
 
       // drifting clouds (deterministic in time)
       const c = current.clouds;
       const hd = deg(c.heading);
-      cloud.uCloudC.value.x = -Math.sin(hd) * c.speed * time;
-      cloud.uCloudC.value.y = Math.cos(hd) * c.speed * time;
+      cloud.cloudC.value.x = -Math.sin(hd) * c.speed * time;
+      cloud.cloudC.value.y = Math.cos(hd) * c.speed * time;
 
-      fitShadow(cam);
+      // sun: the engine fits the shadow cascades to the view; keep the light near the lane for stable precision
+      sun.target.position.set(camX, 0, LANE_Z);
+      sun.position.copy(sun.target.position).addScaledVector(sunDir, 200);
+      sun.updateMatrixWorld();
+      sun.target.updateMatrixWorld();
 
-      renderer.getDrawingBufferSize(_size);
-      underwater.cam.value.set(camX, camZ, halfTan);
-      underwater.px.value = (_size.y / 2) * P[5];
-      weather.res.value.set(_size.x, _size.y);
+      underwater.cam.value.set(camX, camZ, halfTan, (drawSize(cam)[1] / 2) * P[5]);
       weather.update(time, frame.dt, camX, camZ, halfTan);
       const f = weather.flash;
-      cloud.uCloudFlash.value.set(weather.flashDir.x, weather.flashDir.y, weather.flashDir.z, f);
+      cloud.cloudFlash.value.set(weather.flashDir.x, weather.flashDir.y, weather.flashDir.z, f);
       hemi.intensity = baseHemi * (1 + f * 7);
       sun.intensity = baseSun * (1 + f * 0.6);
 
       foam.advance(frame.dt);
+      terrain.update(scene);
     },
 
-    beforeRender(r: THREE.WebGLRenderer, s: THREE.Scene, camera: THREE.PerspectiveCamera) {
-      autoPrepare = false; // the host drives it: the scene-hook safety net retires
-      prepare(r, s, camera);
+    beforeRender(r: Renderer, s: Scene, camera: PerspectiveCamera) {
+      if (disposed) return;
+      const enc = r.encoder;
+      heightField.render(enc);
+      fft?.render(enc, time);
+      foam.render(enc);
+      const dw = drawSize(camera)[0];
+      const dh = _size[1];
+      if (quality.clouds && cloudPass) {
+        cloudPass.render(enc, camera, dw, dh, time, env.haze.value, env.hazeTint.value);
+        sky.clouds.value = cloudPass.current.texture;
+        sky.skyInfo.value.y = 1;
+        ou.tClouds.value = cloudPass.current.texture;
+        ou.ocean4.value.w = 1;
+        slots.tEnvCloudShadow.value = cloudPass.shadow.texture;
+        cloudShadowReady = true;
+      } else {
+        sky.skyInfo.value.y = 0;
+        ou.ocean4.value.w = 0;
+      }
+      if (quality.reflections && reflection) {
+        reflection.render(s, camera, dw, dh, reflFilter);
+        ou.tRefl.value = reflection.target.texture;
+        ou.reflMatrix.value.copy(reflection.textureMatrix);
+        ou.ocean3.value.w = reflection.valid ? 1 : 0;
+      } else {
+        ou.ocean3.value.w = 0;
+      }
     },
 
     waterHeight(x: number, z: number) {
       return waves.height(x, z);
     },
-    waterNormal(x: number, z: number, target: THREE.Vector3) {
+    waterNormal(x: number, z: number, target: Vector3) {
       return waves.normal(x, z, target);
     },
     seabedHeight(x: number) {
@@ -613,18 +606,12 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
     addFoam(x: number, z: number, radius: number, amount: number) {
       foam.add(x, z, radius, amount);
     },
-    patchMaterial<T extends THREE.Material>(m: T): T {
-      return patch(m);
-    },
 
     dispose() {
       if (disposed) return;
       disposed = true;
       group.removeFromParent();
-      if (scene.environment === envTarget?.texture) scene.environment = null;
-      envTarget?.dispose();
-      envTarget = null;
-      pmrem.dispose();
+      renderer.setEnvironment(null);
       sky.dispose();
       ocean.dispose();
       heightField.dispose();
@@ -632,19 +619,16 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
       seabed.dispose();
       underwater.dispose();
       weather.dispose();
+      skyEnv.dispose();
       atmosphere.dispose();
       textures.dispose();
       cloudPass?.dispose();
-      noise3D?.dispose();
       reflection?.dispose();
+      fft?.dispose();
       terrain.dispose();
-      sun.shadow.map?.dispose();
       sun.dispose();
       hemi.dispose();
-      // unhook the safety net (if something wrapped it since, it stays inert: `disposed` short-circuits it)
-      if (scene.onBeforeRender === sceneHook) scene.onBeforeRender = prevSceneHook;
     },
   };
-  scene.onBeforeRender = sceneHook;
-  return env;
+  return environment;
 }

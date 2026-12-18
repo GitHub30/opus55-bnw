@@ -15,7 +15,7 @@
  *    circumradius 3, one point straight up. Four small stars, circumradius 1, centres (10, 2), (12, 4),
  *    (12, 7), (10, 9), each with one point aimed at the large star's centre.
  */
-import * as THREE from 'three';
+import { CanvasTexture, ClampToEdgeWrapping, LinearFilter, LinearMipmapLinearFilter, SRGBColorSpace } from '../../gpu';
 import type { Team } from '../../game/ids';
 
 type G2D = CanvasRenderingContext2D;
@@ -104,7 +104,7 @@ export function flagTextureHeight(lod: 0 | 1 | 2): number {
 }
 
 /** sRGB, mipmapped, anisotropic canvas texture of the team's national flag (u = 0 at the hoist, v = 1 at the top). */
-export function nationalFlagTexture(team: Team, height: number): THREE.CanvasTexture {
+export function nationalFlagTexture(team: Team, height: number): CanvasTexture {
   const h = Math.round(height);
   const w = Math.round(h * FLAG_ASPECT);
   const c = document.createElement('canvas');
@@ -112,13 +112,13 @@ export function nationalFlagTexture(team: Team, height: number): THREE.CanvasTex
   c.height = h;
   const g = c.getContext('2d')!;
   drawNationalFlag(g, team, w, h);
-  const t = new THREE.CanvasTexture(c);
+  const t = new CanvasTexture(c);
   t.name = team === 0 ? 'fortress.flag.roc' : 'fortress.flag.prc';
-  t.colorSpace = THREE.SRGBColorSpace;
-  t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+  t.colorSpace = SRGBColorSpace;
+  t.wrapS = t.wrapT = ClampToEdgeWrapping;
   t.generateMipmaps = true;
-  t.minFilter = THREE.LinearMipmapLinearFilter;
-  t.magFilter = THREE.LinearFilter;
-  t.anisotropy = 16; // clamped to the device maximum by three
+  t.minFilter = LinearMipmapLinearFilter;
+  t.magFilter = LinearFilter;
+  t.anisotropy = 16; // WebGPU caps at 16
   return t;
 }

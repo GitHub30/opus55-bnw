@@ -7,7 +7,7 @@
  * along the segment moved this frame with sub-frame birth times (no gaps or clumps at any speed).
  * stop() ends spawning; the emitter reports alive until its last particle has faded.
  */
-import * as THREE from 'three';
+import { Vector3 } from '../../gpu';
 import type { Emitter, EmitterKind } from '../contracts';
 import { FRAME } from './atlas';
 import type { FxCtx } from './effects';
@@ -51,7 +51,7 @@ const RECIPES: Record<AnyEmitterKind, Recipe> = {
   sinkBubbles: { rate: 34, spacing: 0, maxLife: 6, under: true },
 };
 
-const _q = new THREE.Vector3();
+const _q = new Vector3();
 
 export class FxEmitter implements Emitter {
   kind: AnyEmitterKind = 'smoke';
@@ -113,19 +113,19 @@ export class FxEmitter implements Emitter {
     return this._alive;
   }
 
-  setPosition(p: THREE.Vector3): void {
+  setPosition(p: Vector3): void {
     this.x = p.x;
     this.y = p.y;
     this.z = p.z;
   }
-  setDirection(d: THREE.Vector3): void {
+  setDirection(d: Vector3): void {
     const l = Math.hypot(d.x, d.y, d.z);
     if (l < 1e-6) return;
     this.dx = d.x / l;
     this.dy = d.y / l;
     this.dz = d.z / l;
   }
-  setVelocity(v: THREE.Vector3): void {
+  setVelocity(v: Vector3): void {
     this.vx = v.x;
     this.vy = v.y;
     this.vz = v.z;

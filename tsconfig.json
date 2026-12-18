@@ -13,5 +13,6 @@
     "useDefineForClassFields": true,
     "types": ["vite/client"]
   },
-  "include": ["src", "dev"]
+  "include": ["src", "dev"],
+  "exclude": ["src/gpu/reference"]
 }

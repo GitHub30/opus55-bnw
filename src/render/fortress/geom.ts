@@ -6,18 +6,51 @@
  *    extrusions — everything smooth-shaded (no flat facets) and without UVs (triplanar shading),
  *    unless explicitly requested.
  */
-import * as THREE from 'three';
-import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+import {
+  BoxGeometry,
+  BufferAttribute,
+  BufferGeometry,
+  CatmullRomCurve3,
+  Color,
+  CylinderGeometry,
+  Euler,
+  ExtrudeGeometry,
+  Float32BufferAttribute,
+  IcosahedronGeometry,
+  LatheGeometry,
+  Matrix3,
+  Matrix4,
+  PlaneGeometry,
+  Quaternion,
+  RoundedBoxGeometry,
+  Shape,
+  SphereGeometry,
+  TorusGeometry,
+  TubeGeometry,
+  Uint16BufferAttribute,
+  Uint32BufferAttribute,
+  Vector2,
+  Vector3,
+  mergeGeometries,
+  mergeVertices,
+  type Renderer,
+} from '../../gpu';
 
-const _v = new THREE.Vector3();
-const _n = new THREE.Vector3();
-const _m3 = new THREE.Matrix3();
-const _q = new THREE.Quaternion();
-const _s = new THREE.Vector3();
-const _p = new THREE.Vector3();
-const _e = new THREE.Euler();
-const _up = new THREE.Vector3(0, 1, 0);
+/** Release the GPU buffers of a geometry now (instead of waiting for garbage collection). */
+export function releaseGeometry(renderer: Renderer, g: BufferGeometry): void {
+  for (const a of Object.values(g.attributes)) renderer.resources.releaseBuffer(a);
+  if (g.index) renderer.resources.releaseBuffer(g.index);
+  g.dispose();
+}
+
+const _v = new Vector3();
+const _n = new Vector3();
+const _m3 = new Matrix3();
+const _q = new Quaternion();
+const _s = new Vector3();
+const _p = new Vector3();
+const _e = new Euler();
+const _up = new Vector3(0, 1, 0);
 
 /**
  * Global primitive detail for the model being built (0 = full, 1 = medium, 2 = low). Curved primitives
@@ -50,7 +83,7 @@ export interface AddOpts {
   /** Extra per-vertex attribute values (same for every vertex of this piece), keyed by attribute name. */
   extra?: Record<string, number[]>;
   /** Per-vertex tint callback (world position, world normal) → multiplier. */
-  shade?: (p: THREE.Vector3, n: THREE.Vector3) => number;
+  shade?: (p: Vector3, n: Vector3) => number;
 }
 
 export interface ExtraAttr {
@@ -82,14 +115,14 @@ export class Batch {
     return this.idx.length / 3;
   }
 
-  add(geo: THREE.BufferGeometry, matrix?: THREE.Matrix4 | null, o: AddOpts = {}): void {
-    const pa = geo.getAttribute('position') as THREE.BufferAttribute;
-    let na = geo.getAttribute('normal') as THREE.BufferAttribute | undefined;
+  add(geo: BufferGeometry, matrix?: Matrix4 | null, o: AddOpts = {}): void {
+    const pa = geo.getAttribute('position') as BufferAttribute;
+    let na = geo.getAttribute('normal') as BufferAttribute | undefined;
     if (!na) {
       geo.computeVertexNormals();
-      na = geo.getAttribute('normal') as THREE.BufferAttribute;
+      na = geo.getAttribute('normal') as BufferAttribute;
     }
-    const ua = geo.getAttribute('uv') as THREE.BufferAttribute | undefined;
+    const ua = geo.getAttribute('uv') as BufferAttribute | undefined;
     const base = this.count;
     if (matrix) _m3.getNormalMatrix(matrix);
     const det = matrix ? matrix.determinant() : 1;
@@ -99,7 +132,7 @@ export class Batch {
     if (o.tint !== undefined) {
       if (typeof o.tint === 'number') {
         if (Number.isInteger(o.tint) && o.tint > 8) {
-          const c = new THREE.Color(o.tint);
+          const c = new Color(o.tint);
           tr = c.r;
           tg = c.g;
           tb = c.b;
@@ -178,16 +211,16 @@ export class Batch {
     this.count += n;
   }
 
-  build(): THREE.BufferGeometry | null {
+  build(): BufferGeometry | null {
     if (this.count === 0) return null;
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.Float32BufferAttribute(this.pos, 3));
-    g.setAttribute('normal', new THREE.Float32BufferAttribute(this.nor, 3));
-    g.setAttribute('color', new THREE.Float32BufferAttribute(this.col, 3));
-    g.setAttribute('aShow', new THREE.Float32BufferAttribute(this.show, 2));
-    if (this.uv) g.setAttribute('uv', new THREE.Float32BufferAttribute(this.uv, 2));
-    for (const [name, e] of this.extra) g.setAttribute(name, new THREE.Float32BufferAttribute(e.data, e.size));
-    g.setIndex(this.count > 65535 ? new THREE.Uint32BufferAttribute(this.idx, 1) : new THREE.Uint16BufferAttribute(this.idx, 1));
+    const g = new BufferGeometry();
+    g.setAttribute('position', new Float32BufferAttribute(this.pos, 3));
+    g.setAttribute('normal', new Float32BufferAttribute(this.nor, 3));
+    g.setAttribute('color', new Float32BufferAttribute(this.col, 3));
+    g.setAttribute('aShow', new Float32BufferAttribute(this.show, 2));
+    if (this.uv) g.setAttribute('uv', new Float32BufferAttribute(this.uv, 2));
+    for (const [name, e] of this.extra) g.setAttribute(name, new Float32BufferAttribute(e.data, e.size));
+    g.setIndex(this.count > 65535 ? new Uint32BufferAttribute(this.idx, 1) : new Uint16BufferAttribute(this.idx, 1));
     g.computeBoundingSphere();
     g.computeBoundingBox();
     return g;
@@ -197,28 +230,28 @@ export class Batch {
 // ─────────────────────────────────────────────────────────────── transforms
 
 /** Compose a matrix from position, Euler rotation (XYZ) and scale. */
-export function mat(x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 1): THREE.Matrix4 {
+export function mat(x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 1): Matrix4 {
   _e.set(rx, ry, rz, 'XYZ');
   _q.setFromEuler(_e);
   _s.set(sx, sy, sz);
   _p.set(x, y, z);
-  return new THREE.Matrix4().compose(_p, _q, _s);
+  return new Matrix4().compose(_p, _q, _s);
 }
 
 /** Matrix that maps local +Y onto the segment a→b (for struts / pipes), positioned at the midpoint. */
-export function alongY(a: THREE.Vector3, b: THREE.Vector3, sx = 1, sz = 1): THREE.Matrix4 {
+export function alongY(a: Vector3, b: Vector3, sx = 1, sz = 1): Matrix4 {
   const d = _v.subVectors(b, a);
   const len = d.length();
   _q.setFromUnitVectors(_up, d.normalize());
   _p.addVectors(a, b).multiplyScalar(0.5);
   _s.set(sx, len, sz);
-  return new THREE.Matrix4().compose(_p, _q, _s);
+  return new Matrix4().compose(_p, _q, _s);
 }
 
 // ─────────────────────────────────────────────────────────────── primitives
 
-const geoCache = new Map<string, THREE.BufferGeometry>();
-function cached(key: string, make: () => THREE.BufferGeometry): THREE.BufferGeometry {
+const geoCache = new Map<string, BufferGeometry>();
+function cached(key: string, make: () => BufferGeometry): BufferGeometry {
   let g = geoCache.get(key);
   if (!g) {
     g = make();
@@ -233,11 +266,11 @@ export function clearPrimitiveCache(): void {
 }
 
 /** Bevelled box centred at the origin. r = bevel radius (absolute units). */
-export function bbox(w: number, h: number, d: number, r = 0.08, seg = 1): THREE.BufferGeometry {
+export function bbox(w: number, h: number, d: number, r = 0.08, seg = 1): BufferGeometry {
   const minDim = Math.min(w, h, d);
   if ((gLod === 2 && minDim < 1.2) || (gLod === 1 && minDim < 0.2) || r <= 0) {
     return cached(`pb${w.toFixed(3)},${h.toFixed(3)},${d.toFixed(3)}`, () => {
-      const g = new THREE.BoxGeometry(w, h, d);
+      const g = new BoxGeometry(w, h, d);
       g.deleteAttribute('uv');
       return g;
     });
@@ -252,12 +285,12 @@ export function bbox(w: number, h: number, d: number, r = 0.08, seg = 1): THREE.
 }
 
 /** Lathe around +Y from (radius, y) profile points; seg = radial segments. */
-export function lathe(profile: [number, number][], seg = 24, phiStart = 0, phiLength = Math.PI * 2): THREE.BufferGeometry {
+export function lathe(profile: [number, number][], seg = 24, phiStart = 0, phiLength = Math.PI * 2): BufferGeometry {
   seg = sseg(seg, 8);
   const key = `la${seg},${phiStart.toFixed(3)},${phiLength.toFixed(3)}:` + profile.map((p) => `${p[0].toFixed(3)},${p[1].toFixed(3)}`).join(';');
   return cached(key, () => {
-    const pts = profile.map(([r, y]) => new THREE.Vector2(Math.max(r, 0), y));
-    const g = new THREE.LatheGeometry(pts, seg, phiStart, phiLength);
+    const pts = profile.map(([r, y]) => new Vector2(Math.max(r, 0), y));
+    const g = new LatheGeometry(pts, seg, phiStart, phiLength);
     g.deleteAttribute('uv');
     const m = mergeVertices(g, 1e-4);
     m.computeVertexNormals();
@@ -266,7 +299,7 @@ export function lathe(profile: [number, number][], seg = 24, phiStart = 0, phiLe
 }
 
 /** Cylinder along Y with small chamfers on both caps (smooth sides, crisp-but-soft rims). */
-export function ccyl(r: number, h: number, seg = 24, ch = 0.04, rTop = r): THREE.BufferGeometry {
+export function ccyl(r: number, h: number, seg = 24, ch = 0.04, rTop = r): BufferGeometry {
   const c = Math.min(ch, r * 0.3, rTop * 0.3, h * 0.25);
   const y0 = -h / 2;
   const y1 = h / 2;
@@ -284,59 +317,59 @@ export function ccyl(r: number, h: number, seg = 24, ch = 0.04, rTop = r): THREE
 }
 
 /** Open tube (no caps) along Y. */
-export function tubeY(r: number, h: number, seg = 12): THREE.BufferGeometry {
+export function tubeY(r: number, h: number, seg = 12): BufferGeometry {
   return cached(`ty${r},${h},${seg}`, () => {
-    const g = new THREE.CylinderGeometry(r, r, h, seg, 1, true);
+    const g = new CylinderGeometry(r, r, h, seg, 1, true);
     g.deleteAttribute('uv');
     return mergeVertices(g, 1e-5);
   });
 }
 
 /** Unit strut (radius 1, length 1 along Y, open ends) — scale with alongY(a, b, r, r). */
-export function unitStrut(seg = 8): THREE.BufferGeometry {
+export function unitStrut(seg = 8): BufferGeometry {
   seg = sseg(seg, 4);
   return cached(`us${seg}`, () => {
-    const g = new THREE.CylinderGeometry(1, 1, 1, seg, 1, true);
+    const g = new CylinderGeometry(1, 1, 1, seg, 1, true);
     g.deleteAttribute('uv');
     return mergeVertices(g, 1e-5);
   });
 }
 
-export function sphere(r: number, ws = 24, hs = 16, thetaLen = Math.PI): THREE.BufferGeometry {
+export function sphere(r: number, ws = 24, hs = 16, thetaLen = Math.PI): BufferGeometry {
   ws = sseg(ws, 6);
   hs = sseg(hs, 4);
   return cached(`sp${r},${ws},${hs},${thetaLen.toFixed(3)}`, () => {
-    const g = new THREE.SphereGeometry(r, ws, hs, 0, Math.PI * 2, 0, thetaLen);
+    const g = new SphereGeometry(r, ws, hs, 0, Math.PI * 2, 0, thetaLen);
     g.deleteAttribute('uv');
     return mergeVertices(g, 1e-5);
   });
 }
 
-export function torus(R: number, r: number, rs = 10, ts = 32, arc = Math.PI * 2): THREE.BufferGeometry {
+export function torus(R: number, r: number, rs = 10, ts = 32, arc = Math.PI * 2): BufferGeometry {
   rs = sseg(rs, 4);
   ts = sseg(ts, 8);
   return cached(`to${R},${r},${rs},${ts},${arc.toFixed(3)}`, () => {
-    const g = new THREE.TorusGeometry(R, r, rs, ts, arc);
+    const g = new TorusGeometry(R, r, rs, ts, arc);
     g.deleteAttribute('uv');
     return mergeVertices(g, 1e-5);
   });
 }
 
 /** Tube along a polyline/curve through points. */
-export function tubePath(points: THREE.Vector3[], r: number, radial = 8, segPerUnit = 2, closed = false): THREE.BufferGeometry {
-  const curve = new THREE.CatmullRomCurve3(points, closed, 'centripetal', 0.5);
+export function tubePath(points: Vector3[], r: number, radial = 8, segPerUnit = 2, closed = false): BufferGeometry {
+  const curve = new CatmullRomCurve3(points, closed, 'centripetal', 0.5);
   const len = curve.getLength();
-  const g = new THREE.TubeGeometry(curve, Math.max(2, Math.ceil(len * segPerUnit * (gLod === 0 ? 1 : gLod === 1 ? 0.75 : 0.5))), r, sseg(radial, 4), closed);
+  const g = new TubeGeometry(curve, Math.max(2, Math.ceil(len * segPerUnit * (gLod === 0 ? 1 : gLod === 1 ? 0.75 : 0.5))), r, sseg(radial, 4), closed);
   g.deleteAttribute('uv');
   return g;
 }
 
 /** Extrude a 2D outline (XY plane, CCW) along +Z by depth, with a rounded bevel. Centred in Z. */
-export function extrude(shape: [number, number][], depth: number, bevel = 0.06, bevelSeg = 2, curveSeg = 6): THREE.BufferGeometry {
+export function extrude(shape: [number, number][], depth: number, bevel = 0.06, bevelSeg = 2, curveSeg = 6): BufferGeometry {
   const key = `ex${depth},${bevel},${bevelSeg}:` + shape.map((p) => `${p[0].toFixed(3)},${p[1].toFixed(3)}`).join(';');
   return cached(key, () => {
-    const s = new THREE.Shape(shape.map(([x, y]) => new THREE.Vector2(x, y)));
-    const g = new THREE.ExtrudeGeometry(s, {
+    const s = new Shape(shape.map(([x, y]) => new Vector2(x, y)));
+    const g = new ExtrudeGeometry(s, {
       depth: Math.max(0.001, depth - bevel * 2),
       bevelEnabled: bevel > 0,
       bevelThickness: bevel,
@@ -354,19 +387,19 @@ export function extrude(shape: [number, number][], depth: number, bevel = 0.06, 
 }
 
 /** Recompute normals so that edges sharper than `angle` stay crisp while bevels shade smoothly. */
-export function toCreasedNormals(geo: THREE.BufferGeometry, angle: number): THREE.BufferGeometry {
+export function toCreasedNormals(geo: BufferGeometry, angle: number): BufferGeometry {
   const g = geo.index ? geo.toNonIndexed() : geo.clone();
-  const pos = g.getAttribute('position') as THREE.BufferAttribute;
+  const pos = g.getAttribute('position') as BufferAttribute;
   const n = pos.count;
-  const faceN: THREE.Vector3[] = [];
-  const a = new THREE.Vector3();
-  const b = new THREE.Vector3();
-  const c = new THREE.Vector3();
+  const faceN: Vector3[] = [];
+  const a = new Vector3();
+  const b = new Vector3();
+  const c = new Vector3();
   for (let i = 0; i < n; i += 3) {
     a.fromBufferAttribute(pos, i);
     b.fromBufferAttribute(pos, i + 1);
     c.fromBufferAttribute(pos, i + 2);
-    const fn = new THREE.Vector3().subVectors(c, b).cross(new THREE.Vector3().subVectors(a, b));
+    const fn = new Vector3().subVectors(c, b).cross(new Vector3().subVectors(a, b));
     const area = fn.length();
     faceN.push(area > 0 ? fn.divideScalar(area).multiplyScalar(Math.min(area, 1e3)) : fn);
   }
@@ -380,11 +413,11 @@ export function toCreasedNormals(geo: THREE.BufferGeometry, angle: number): THRE
   }
   const cosA = Math.cos(angle);
   const normals = new Float32Array(n * 3);
-  const unit: THREE.Vector3[] = faceN.map((f) => f.clone().normalize());
+  const unit: Vector3[] = faceN.map((f) => f.clone().normalize());
   for (let i = 0; i < n; i++) {
     const fi = Math.floor(i / 3);
     const own = unit[fi];
-    const acc = new THREE.Vector3();
+    const acc = new Vector3();
     for (const j of map.get(keyOf(i))!) {
       const fj = Math.floor(j / 3);
       if (unit[fj].dot(own) >= cosA) acc.add(faceN[fj]);
@@ -394,28 +427,28 @@ export function toCreasedNormals(geo: THREE.BufferGeometry, angle: number): THRE
     normals[i * 3 + 1] = acc.y;
     normals[i * 3 + 2] = acc.z;
   }
-  g.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  g.setAttribute('normal', new BufferAttribute(normals, 3));
   return mergeVertices(g, 1e-4);
 }
 
 /** Rectangular hollow frame (door / window surround) in the XY plane, depth along Z. */
-export function frame(w: number, h: number, t: number, depth: number, r = 0.03): THREE.BufferGeometry[] {
+export function frame(w: number, h: number, t: number, depth: number, r = 0.03): BufferGeometry[] {
   return [bbox(w, t, depth, r), bbox(w, t, depth, r), bbox(t, h - 2 * t, depth, r), bbox(t, h - 2 * t, depth, r)];
 }
 
 /** Planar quad facing +Z (for window panes / decals), optionally with UVs. */
-export function quad(w: number, h: number): THREE.BufferGeometry {
-  return cached(`q${w},${h}`, () => new THREE.PlaneGeometry(w, h));
+export function quad(w: number, h: number): BufferGeometry {
+  return cached(`q${w},${h}`, () => new PlaneGeometry(w, h));
 }
 
 /** Smooth ellipsoid-ish boulder from a displaced icosphere (deterministic per seed). */
-export function boulder(seed: number, detail: number, rough = 0.28): THREE.BufferGeometry {
+export function boulder(seed: number, detail: number, rough = 0.28): BufferGeometry {
   return cached(`bo${seed},${detail},${rough}`, () => {
-    let g: THREE.BufferGeometry = new THREE.IcosahedronGeometry(1, detail);
+    let g: BufferGeometry = new IcosahedronGeometry(1, detail);
     g.deleteAttribute('uv');
     g.deleteAttribute('normal');
     g = mergeVertices(g, 1e-5);
-    const p = g.getAttribute('position') as THREE.BufferAttribute;
+    const p = g.getAttribute('position') as BufferAttribute;
     const s1 = (seed * 12.9898) % 7;
     const s2 = (seed * 78.233) % 5;
     for (let i = 0; i < p.count; i++) {
@@ -439,7 +472,7 @@ export function boulder(seed: number, detail: number, rough = 0.28): THREE.Buffe
  * Concrete armour unit (tetrapod): a rounded core and four tapered legs on tetrahedral axes.
  * Leg length ≈ 1.05 (tip from the centre) — scale with the matrix (s ≈ 1.4–1.9 m for 10–25 t units).
  */
-export function tetrapod(seg = 10): THREE.BufferGeometry {
+export function tetrapod(seg = 10): BufferGeometry {
   return cached(`tp${seg},${gLod}`, () => {
     const prof: [number, number][] =
       seg > 8
@@ -460,13 +493,13 @@ export function tetrapod(seg = 10): THREE.BufferGeometry {
             [0.2, 1.04],
             [0, 1.06],
           ];
-    const parts: THREE.BufferGeometry[] = [];
+    const parts: BufferGeometry[] = [];
     const s89 = Math.sqrt(8 / 9);
     const dirs = [
-      new THREE.Vector3(0, 1, 0),
-      new THREE.Vector3(s89, -1 / 3, 0),
-      new THREE.Vector3(-s89 / 2, -1 / 3, (s89 * Math.sqrt(3)) / 2),
-      new THREE.Vector3(-s89 / 2, -1 / 3, (-s89 * Math.sqrt(3)) / 2),
+      new Vector3(0, 1, 0),
+      new Vector3(s89, -1 / 3, 0),
+      new Vector3(-s89 / 2, -1 / 3, (s89 * Math.sqrt(3)) / 2),
+      new Vector3(-s89 / 2, -1 / 3, (-s89 * Math.sqrt(3)) / 2),
     ];
     for (const d of dirs) {
       const leg = lathe(prof, seg).clone();
@@ -482,4 +515,4 @@ export function tetrapod(seg = 10): THREE.BufferGeometry {
   });
 }
 
-export const V3 = (x: number, y: number, z: number): THREE.Vector3 => new THREE.Vector3(x, y, z);
+export const V3 = (x: number, y: number, z: number): Vector3 => new Vector3(x, y, z);

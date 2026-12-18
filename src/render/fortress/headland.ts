@@ -7,10 +7,11 @@
  *           notch, sea caves; faded out on turret pads / building flats so the concrete sits cleanly.
  * Per-vertex attributes: color (strata tint, streaks), aRock (grass weight, baked SDF ambient occlusion).
  */
-import * as THREE from 'three';
+import { BufferAttribute, BufferGeometry } from '../../gpu';
 import { FORTRESS_TURRET_SLOTS } from '../../game/world';
 import { Noise3, clamp01, smax, smin, smoothstep } from './noise';
 import { computeNormals, surfaceNets, type SdfField } from './surfaceNets';
+import { wasmModule, type HeadlandData } from '../../wasm';
 
 export interface Flat {
   x: number;
@@ -71,7 +72,7 @@ export interface HeadlandOptions {
 }
 
 export interface HeadlandResult {
-  geometry: THREE.BufferGeometry;
+  geometry: BufferGeometry;
   /** Ground height of the smooth base surface (pads/flats exact). */
   heightAt(x: number, z: number): number;
   /** Signed distance (approx.) of the final field, for placement tests. */
@@ -556,13 +557,13 @@ export function buildHeadland(opts: HeadlandOptions): HeadlandResult {
     void nz;
   }
 
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
-  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  geo.setAttribute('aRock', new THREE.BufferAttribute(rock, 2));
-  geo.setAttribute('aShow', new THREE.BufferAttribute(new Float32Array(vCount * 2), 2));
-  geo.setIndex(new THREE.BufferAttribute(idx, 1));
+  const geo = new BufferGeometry();
+  geo.setAttribute('position', new BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new BufferAttribute(nor, 3));
+  geo.setAttribute('color', new BufferAttribute(col, 3));
+  geo.setAttribute('aRock', new BufferAttribute(rock, 2));
+  geo.setAttribute('aShow', new BufferAttribute(new Float32Array(vCount * 2), 2));
+  geo.setIndex(new BufferAttribute(idx, 1));
   geo.computeBoundingSphere();
   geo.computeBoundingBox();
 
@@ -581,6 +582,48 @@ export function buildHeadland(opts: HeadlandOptions): HeadlandResult {
       phases: { prep: tA - t0, fine: tB - tA, coarse: tC - tB, attrs: performance.now() - tC },
     },
   };
+}
+
+/** Wraps the WebAssembly generator's output (same arrays as buildHeadland's geometry) as a HeadlandResult. */
+export function headlandFromData(d: HeadlandData): HeadlandResult {
+  const geo = new BufferGeometry();
+  geo.setAttribute('position', new BufferAttribute(d.positions, 3));
+  geo.setAttribute('normal', new BufferAttribute(d.normals, 3));
+  geo.setAttribute('color', new BufferAttribute(d.colors, 3));
+  geo.setAttribute('aRock', new BufferAttribute(d.rock, 2));
+  geo.setAttribute('aShow', new BufferAttribute(new Float32Array(d.vertexCount * 2), 2));
+  geo.setIndex(new BufferAttribute(d.indices, 1));
+  geo.computeBoundingSphere();
+  geo.computeBoundingBox();
+  return {
+    geometry: geo,
+    heightAt: (x, z) => d.heightAt(x, z),
+    sdf: (x, y, z) => d.sdf(x, y, z),
+    stats: { ms: d.stats.ms, triangles: d.triangleCount, vertices: d.vertexCount, phases: { ...d.stats.phases, wasm: 1 } },
+  };
+}
+
+/** Which generator built the last headland ('wasm' | 'ts'), for stats / the report. */
+export let lastHeadlandBackend: 'wasm' | 'ts' = 'ts';
+
+/**
+ * The game's entry point: the Rust/WebAssembly generator (src/wasm) when it has been loaded
+ * (prepareFortressAssets / initWasm resolved), else the TypeScript reference buildHeadland() above.
+ * heightAt / sdf of a WASM result stay valid only until the next headland build.
+ */
+export function buildHeadlandAuto(opts: HeadlandOptions): HeadlandResult {
+  const w = wasmModule();
+  if (w) {
+    try {
+      const r = headlandFromData(w.buildHeadlandData(opts));
+      lastHeadlandBackend = 'wasm';
+      return r;
+    } catch (e) {
+      console.warn('[fortress] WASM headland failed, using the TypeScript generator', e);
+    }
+  }
+  lastHeadlandBackend = 'ts';
+  return buildHeadland(opts);
 }
 
 /** Flats for the turret pads of team 0 (radius per turret kind). */

@@ -5,18 +5,31 @@
  *   ?demo=NAME&t=SECONDS                           deterministic capture: trigger NAME at t=0, fast-forward to t, render once
  *        NAME: explosion (&size=small|medium|large|huge &medium=air|surface|underwater|ground), explosions,
  *              splash, muzzle, sparks, launch, underwater, emitters, trails, projectiles, bars, reticle, ship, showcase
- *   &env=real|stub (default real) &preset=noon|dawn|golden|dusk|overcast|storm|night  &q=low|medium|high|ultra
- *   &x=0 (camera x)  &zoom=1 (camera distance multiplier)  &hud=0  &atlas=1 (sprite atlas viewer, &mode=0..3)
- * window.__fx exposes the FxSystem for --eval scripting; window.__ready is set once the frame is ready.
+ *   &env=stub|real (default stub: the real environment is loaded on demand) &preset=noon|dawn|golden|dusk|overcast|storm|night
+ *   &q=low|medium|high|ultra  &x=0 (camera x)  &zoom=1 (camera distance multiplier)  &hud=0
+ *   &models=1 (real destroyer model from the model library; default: a simple placeholder hull)
+ *   &water=0 (stub env only: hide the sea surface to inspect underwater effects from above)
+ *   &atlas=1 (sprite atlas viewer, &mode=0..3 lit / normals / coverage / aux, &zoom, &ox, &oy)
+ * window.__fx exposes the FxSystem for scripting; window.__ready is set once the frame is ready,
+ * window.__errors collects page / GPU validation errors, window.__stats() returns fx + engine stats.
  */
-import * as THREE from 'three';
+import {
+  BoxGeometry,
+  CylinderGeometry,
+  Group,
+  Mesh,
+  Object3D,
+  PlaneGeometry,
+  ShaderMaterial,
+  StandardMaterial,
+  Vector3,
+} from '../src/gpu';
 import { createEngine, qualityFromUrl } from '../src/render/engine';
+import type { Engine } from '../src/render/engine';
 import { createStubEnvironment } from '../src/render/stubs';
-import { createEnvironment } from '../src/render/env';
 import { createFx } from '../src/render/fx';
 import { createSpriteAtlas } from '../src/render/fx/atlas';
-import { createModelLibrary } from '../src/render/models';
-import type { Emitter, EmitterKind, Environment, ExplosionSize, FxMedium, HealthBar, ModelDesc } from '../src/render/contracts';
+import type { Emitter, EmitterKind, Environment, ExplosionSize, FxMedium, HealthBar, ModelDesc, ModelLibrary, RenderDeps } from '../src/render/contracts';
 import type { EnvPresetId, ProjectileKind, Team } from '../src/game/ids';
 import type { ProjectileState } from '../src/game/types';
 
@@ -26,23 +39,47 @@ const W = window as unknown as Record<string, unknown>;
 const canvas = document.getElementById('c') as HTMLCanvasElement;
 const hud = document.getElementById('hud') as HTMLElement;
 if (q.get('hud') === '0') hud.style.display = 'none';
+const errors: string[] = [];
+W.__errors = errors;
+const origErr = console.error;
+console.error = (...a: unknown[]) => {
+  errors.push(a.map(String).join(' '));
+  origErr(...a);
+};
+window.addEventListener('error', (e) => errors.push('page: ' + e.message));
 
-if (q.get('atlas') === '1') atlasViewer();
-else main();
+async function boot(quality = qualityFromUrl('high')): Promise<Engine> {
+  return createEngine(canvas, {
+    quality,
+    adaptive: false,
+    onGPUError: (m) => errors.push('gpu: ' + m),
+    onDeviceLost: (i) => errors.push('lost: ' + i.reason + ' ' + i.message),
+  });
+}
+
+(q.get('atlas') === '1' ? atlasViewer() : main()).catch((e) => {
+  errors.push(String((e as Error)?.stack ?? e));
+  W.__ready = true;
+});
 
 // ───────────────────────────────────────────────────────────────────────────── main sandbox
 
-function main(): void {
+async function main(): Promise<void> {
   const quality = qualityFromUrl('high');
-  const engine = createEngine(canvas, { quality, adaptive: false });
+  const engine = await boot(quality);
   engine.resize(innerWidth, innerHeight);
-  const deps = { renderer: engine.renderer, scene: engine.scene, camera: engine.camera, quality };
+  const deps: RenderDeps = { renderer: engine.renderer, scene: engine.scene, camera: engine.camera, quality };
   const preset = (q.get('preset') ?? 'noon') as EnvPresetId;
-  const env: Environment = q.get('env') === 'stub' ? createStubEnvironment(deps, preset) : createEnvironment(deps, preset);
-  engine.scene.environment = env.envMap;
+  const env: Environment =
+    q.get('env') === 'real' ? (await import('../src/render/env')).createEnvironment(deps, preset) : createStubEnvironment(deps, preset);
   engine.setExposure(env.exposure);
   engine.setBloom(env.bloomStrength);
   engine.onBeforeRender((r, s, c) => env.beforeRender(r, s, c));
+  // &water=0 hides the stub sea surface so underwater effects can be inspected from above
+  if (q.get('water') === '0' && q.get('env') !== 'real')
+    env.group.traverse((o) => {
+      if ((o as Mesh).isMesh) o.visible = false;
+    });
 
   const camX = num('x', 0);
   const zoom = num('zoom', 1);
@@ -57,9 +94,12 @@ function main(): void {
   W.__fx = fx;
   W.__engine = engine;
 
-  // dummy ship (real destroyer model) for the "near a ship" shots
-  const lib = createModelLibrary(deps);
-  const ship = instantiate(lib.get('destroyer', quality.modelLod), 1, env, lib);
+  // dummy ship for the "near a ship" shots: the real destroyer (?models=1) or a placeholder hull
+  let ship: Object3D;
+  if (q.get('models') === '1') {
+    const lib = (await import('../src/render/models')).createModelLibrary(deps);
+    ship = instantiate(lib.get('destroyer', quality.modelLod), 1, lib);
+  } else ship = placeholderShip();
   ship.position.set(camX + 4, 0, -2);
   ship.rotation.y = Math.PI; // faces −X
   ship.visible = false;
@@ -67,9 +107,9 @@ function main(): void {
 
   const demo = q.get('demo') ?? 'showcase';
   const tCapture = q.has('t') ? Math.max(0, num('t', 1)) : -1;
-  const V = (x: number, y: number, z: number) => new THREE.Vector3(camX + x, y, z);
-  const tmp = new THREE.Vector3();
-  const up = new THREE.Vector3(0, 1, 0);
+  const V = (x: number, y: number, z: number) => new Vector3(camX + x, y, z);
+  const tmp = new Vector3();
+  const up = new Vector3(0, 1, 0);
 
   // ── projectile playground (synthetic ProjectileState list, simple ballistics / guidance)
   const projs: ProjectileState[] = [];
@@ -344,12 +384,17 @@ function main(): void {
       const s = fx.stats();
       const e = engine.stats();
       hud.textContent =
-        `fx ${demo} t=${simT.toFixed(2)}  env=${q.get('env') ?? 'real'} q=${quality.level}\n` +
+        `fx ${demo} t=${simT.toFixed(2)}  env=${q.get('env') ?? 'stub'} q=${quality.level}\n` +
         `particles alpha ${s.live.alpha}/${s.capacity.alpha}  glow ${s.live.glow}/${s.capacity.glow}  under ${s.live.under}/${s.capacity.under}  dropped ${s.dropped}\n` +
         `emitters ${s.emitters}  trails ${s.trails}  sprites ${s.sprites}  draws ${e.calls}  tris ${e.triangles}  frame ${e.frameMs.toFixed(1)} ms  fx cpu ${fxMs.toFixed(2)} ms`;
     }
   });
   W.__stats = () => ({ fx: fx.stats(), engine: engine.stats(), fxCpuMs: +fxMs.toFixed(3) });
+
+  // build every FX pipeline behind "loading" (each draw holds one invisible instance right now)
+  const tc = performance.now();
+  await engine.renderer.compile(engine.scene, engine.camera, engine.hdr);
+  W.__compileMs = Math.round(performance.now() - tc);
 
   if (tCapture >= 0) {
     // deterministic capture: fast-forward without drawing, then render a couple of frames
@@ -357,29 +402,56 @@ function main(): void {
     const n = Math.round(tCapture / step);
     for (let i = 0; i < n; i++) engine.renderFrame(step, false);
     engine.renderFrame(step, true);
-    requestAnimationFrame(() => {
-      engine.renderFrame(0, true);
-      W.__ready = true;
-    });
+    await engine.idle();
+    engine.renderFrame(0, true);
+    await engine.idle();
+    W.__ready = true;
   } else {
     engine.start();
     let k = 0;
     engine.onFrame(() => {
-      if (++k === 4) W.__ready = true;
+      if (++k === 4) void engine.idle().then(() => (W.__ready = true));
     });
   }
   window.addEventListener('resize', () => engine.resize(innerWidth, innerHeight));
 }
 
-function instantiate(desc: ModelDesc, team: Team, env: Environment, lib: ReturnType<typeof createModelLibrary>): THREE.Group {
-  const objs: THREE.Object3D[] = [];
-  const root = new THREE.Group();
+/** Simple grey hull + superstructure + funnel (≈ destroyer proportions), facing −X. */
+function placeholderShip(): Group {
+  const root = new Group();
+  const hullMat = new StandardMaterial({ color: 0x6d747b, roughness: 0.55, metalness: 0.35 });
+  const deckMat = new StandardMaterial({ color: 0x4a5056, roughness: 0.8, metalness: 0.2 });
+  const hull = new Mesh(new BoxGeometry(9, 1.5, 1.3), hullMat);
+  hull.position.set(0, 0.25, 0);
+  const bow = new Mesh(new CylinderGeometry(0.01, 0.65, 2.2, 4, 1), hullMat);
+  bow.rotation.set(0, Math.PI / 4, Math.PI / 2);
+  bow.scale.set(1, 1, 0.75);
+  bow.position.set(5.6, 0.25, 0);
+  const sup = new Mesh(new BoxGeometry(3.2, 1.4, 1.0), deckMat);
+  sup.position.set(-0.4, 1.7, 0);
+  const bridge = new Mesh(new BoxGeometry(1.2, 0.8, 0.9), deckMat);
+  bridge.position.set(0.7, 2.7, 0);
+  const funnel = new Mesh(new CylinderGeometry(0.32, 0.38, 1.4, 16), hullMat);
+  funnel.position.set(-0.9, 3.0, 0);
+  const mast = new Mesh(new CylinderGeometry(0.05, 0.07, 2.4, 8), deckMat);
+  mast.position.set(0.3, 4.0, 0);
+  for (const m of [hull, bow, sup, bridge, funnel, mast]) {
+    m.castShadow = true;
+    m.receiveShadow = true;
+    root.add(m);
+  }
+  return root;
+}
+
+function instantiate(desc: ModelDesc, team: Team, lib: ModelLibrary): Group {
+  const objs: Object3D[] = [];
+  const root = new Group();
   desc.nodes.forEach((n) => {
-    const g = new THREE.Group();
+    const g = new Group();
     g.position.fromArray(n.position);
     if (n.rotation) g.rotation.set(n.rotation[0], n.rotation[1], n.rotation[2]);
     for (const p of n.parts) {
-      const m = new THREE.Mesh(p.geometry, env.patchMaterial(lib.material(p.material, team)));
+      const m = new Mesh(p.geometry, lib.material(p.material, team));
       m.castShadow = true;
       m.receiveShadow = true;
       g.add(m);
@@ -392,49 +464,66 @@ function instantiate(desc: ModelDesc, team: Team, env: Environment, lib: ReturnT
 
 // ───────────────────────────────────────────────────────────────────────────── atlas viewer
 
-function atlasViewer(): void {
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
-  renderer.setSize(innerWidth, innerHeight, false);
+async function atlasViewer(): Promise<void> {
+  const engine = await boot();
+  engine.resize(innerWidth, innerHeight);
+  engine.post.settings.toneMapping = 'none';
+  engine.post.settings.bloom = false;
+  engine.post.settings.grade = false;
+  engine.post.settings.fxaa = false;
   const t0 = performance.now();
-  const atlas = createSpriteAtlas(renderer, num('size', 1024));
+  const atlas = createSpriteAtlas(engine.renderer, num('size', 1024));
+  await engine.idle();
   const ms = performance.now() - t0;
-  const mat = new THREE.ShaderMaterial({
-    uniforms: { uTex: { value: atlas.texture }, uMode: { value: num('mode', 0) }, uAspect: { value: innerWidth / innerHeight }, uZoom: { value: num('zoom', 1) }, uOff: { value: new THREE.Vector2(num('ox', 0), num('oy', 0)) } },
-    vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
-    fragmentShader: `
-      uniform sampler2D uTex; uniform float uMode; uniform float uAspect; uniform float uZoom; uniform vec2 uOff; varying vec2 vUv;
-      void main(){
-        vec2 uv = vUv; uv.x = (uv.x - 0.5) * uAspect + 0.5;
-        if (uv.x < 0.0 || uv.x > 1.0) { gl_FragColor = vec4(0.05,0.05,0.06,1.0); return; }
-        uv = uv / uZoom + uOff;
-        vec4 t = texture2D(uTex, uv);
-        vec3 n = vec3(t.rg * 2.0 - 1.0, 0.0); n.z = sqrt(max(0.0, 1.0 - dot(n.xy, n.xy)));
-        vec3 L = normalize(vec3(-0.5, 0.6, 0.65));
-        float lit = max(dot(n, L), 0.0) * 0.85 + 0.15;
-        vec2 ck = floor(uv * 128.0); float chk = mod(ck.x + ck.y, 2.0) * 0.08 + 0.18;
-        vec3 bg = vec3(chk, chk + 0.03, chk + 0.08);
-        vec3 col;
-        if (uMode < 0.5) col = mix(bg, vec3(lit) * vec3(0.95, 0.93, 0.9), t.b);
-        else if (uMode < 1.5) col = vec3(t.rg, 1.0) * t.b + bg * (1.0 - t.b);
-        else if (uMode < 2.5) col = vec3(t.b);
-        else col = vec3(t.a);
-        vec2 g = fract(uv * 8.0); float line = step(0.996, max(g.x, g.y)) + step(max(g.x,g.y), 0.004);
-        col = mix(col, vec3(0.9, 0.2, 0.2), line * 0.6);
-        gl_FragColor = vec4(pow(col, vec3(1.0/2.2)), 1.0);
-      }`,
+  const mat = new ShaderMaterial({
+    uniforms: {
+      tex: { value: atlas.texture, type: 'texture_2d' },
+      mode: { value: num('mode', 0) },
+      zoom: { value: num('zoom', 1) },
+      off: { value: new Vector3(num('ox', 0), num('oy', 0), 0) },
+    },
+    attributes: ['position'],
+    depthTest: false,
+    depthWrite: false,
+    code: /* wgsl */ `
+struct VOut { @builtin(position) clip: vec4f, @location(0) uv: vec2f }
+@vertex fn vs(@location(0) position: vec3f) -> VOut {
+  var o: VOut;
+  o.clip = vec4f(position.xy, 0.5, 1.0);
+  o.uv = vec2f(position.x * 0.5 + 0.5, 0.5 - position.y * 0.5);
+  return o;
+}
+@fragment fn fs(in: VOut) -> @location(0) vec4f {
+  let aspect = frame.viewport.x / frame.viewport.y;
+  var uv = in.uv;
+  uv.x = (uv.x - 0.5) * aspect + 0.5;
+  if (uv.x < 0.0 || uv.x > 1.0) { return vec4f(0.004, 0.004, 0.005, 1.0); }
+  uv = uv / material.zoom + material.off.xy;
+  let t = textureSampleLevel(tex, tex_s, uv, 0.0);
+  var n = vec3f(t.rg * 2.0 - 1.0, 0.0);
+  n.z = sqrt(max(0.0, 1.0 - dot(n.xy, n.xy)));
+  let L = normalize(vec3f(-0.5, 0.6, 0.65));
+  let lit = max(dot(n, L), 0.0) * 0.85 + 0.15;
+  let ck = floor(uv * 128.0);
+  let chk = ((ck.x + ck.y) - 2.0 * floor((ck.x + ck.y) * 0.5)) * 0.08 + 0.18;
+  let bg = vec3f(chk, chk + 0.03, chk + 0.08);
+  var col: vec3f;
+  if (material.mode < 0.5) { col = mix(bg, vec3f(lit) * vec3f(0.95, 0.93, 0.9), t.b); }
+  else if (material.mode < 1.5) { col = vec3f(t.rg, 1.0) * t.b + bg * (1.0 - t.b); }
+  else if (material.mode < 2.5) { col = vec3f(t.b); }
+  else { col = vec3f(t.a); }
+  let gg = fract(uv * 8.0);
+  let line = step(0.996, max(gg.x, gg.y)) + step(max(gg.x, gg.y), 0.004);
+  col = mix(col, vec3f(0.9, 0.2, 0.2), line * 0.6);
+  // the post chain only sRGB-encodes (tone mapping off): output linear
+  return vec4f(col * col, 1.0);
+}`,
   });
-  const tri = new THREE.BufferGeometry();
-  tri.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3));
-  tri.setAttribute('uv', new THREE.BufferAttribute(new Float32Array([0, 0, 2, 0, 0, 2]), 2));
-  const scene = new THREE.Scene();
-  const m = new THREE.Mesh(tri, mat);
-  m.frustumCulled = false;
-  scene.add(m);
-  const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-  renderer.render(scene, cam);
+  const quad = new Mesh(new PlaneGeometry(2, 2), mat);
+  quad.frustumCulled = false;
+  engine.scene.add(quad);
+  engine.renderFrame(1 / 60, true);
+  await engine.idle();
   hud.textContent = `atlas ${atlas.size}px generated in ${ms.toFixed(0)} ms`;
-  requestAnimationFrame(() => {
-    renderer.render(scene, cam);
-    W.__ready = true;
-  });
+  W.__ready = true;
 }

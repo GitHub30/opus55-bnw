@@ -10,7 +10,7 @@
  * (see {@link CameraRig.frameContent}). Zooming in also keeps the action in view vertically; zooming out
  * goes all the way to the whole strait.
  */
-import * as THREE from 'three';
+import { MathUtils, Plane, PerspectiveCamera, Raycaster, Vector2, Vector3 } from '../gpu';
 import { WORLD } from '../game/world';
 
 export interface Insets {
@@ -45,17 +45,17 @@ const OVERVIEW_SPAN = 2 * WORLD.fortressFrontX + 90;
 /** Seconds a manual vertical drag overrides the automatic vertical framing. */
 const MANUAL_HOLD = 6;
 
-const _ray = new THREE.Raycaster();
-const _ndc = new THREE.Vector2();
-const _plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
-const _hit = new THREE.Vector3();
-const _target = new THREE.Vector3();
+const _ray = new Raycaster();
+const _ndc = new Vector2();
+const _plane = new Plane(new Vector3(0, 0, 1), 0);
+const _hit = new Vector3();
+const _target = new Vector3();
 const _lo: number[] = [];
 const _hi: number[] = [];
 const _wt: number[] = [];
 
 export class CameraRig {
-  readonly camera: THREE.PerspectiveCamera;
+  readonly camera: PerspectiveCamera;
   /** Current / desired lane x of the camera target. */
   x = -240;
   private tx = -240;
@@ -70,7 +70,7 @@ export class CameraRig {
   private autoCy: number | null = null;
   private manualHold = 0;
   /** Elevation angle of the camera above the target (radians). */
-  elevation = THREE.MathUtils.degToRad(3.2);
+  elevation = MathUtils.degToRad(3.2);
   minZoom = 0.4;
   maxZoom = 1.6;
   shakeEnabled = true;
@@ -91,7 +91,7 @@ export class CameraRig {
   private minX: number = WORLD.cameraMinX;
   private maxX: number = WORLD.cameraMaxX;
 
-  constructor(camera: THREE.PerspectiveCamera) {
+  constructor(camera: PerspectiveCamera) {
     this.camera = camera;
     camera.fov = 30;
     camera.near = 0.5;
@@ -104,7 +104,7 @@ export class CameraRig {
     this.h = Math.max(1, height);
     this.insets = { ...insets };
     const clearH = Math.max(80, this.h - insets.top - insets.bottom);
-    const tanHalf = Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2);
+    const tanHalf = Math.tan(MathUtils.degToRad(this.camera.fov) / 2);
     // band (world units) visible in the clear region at zoom 1
     let band = (FIT_MAX_Y - FIT_MIN_Y) / 0.96;
     band = Math.min(band, Math.max(MIN_BAND, clearH / MIN_PX_PER_UNIT));
@@ -134,15 +134,15 @@ export class CameraRig {
 
   /** Fling velocity (world units / s) after a drag. */
   fling(vx: number): void {
-    this.vx = THREE.MathUtils.clamp(vx, -900, 900);
+    this.vx = MathUtils.clamp(vx, -900, 900);
   }
 
   zoomBy(factor: number): void {
-    this.tzoom = THREE.MathUtils.clamp(this.tzoom * factor, this.minZoom, this.maxZoom);
+    this.tzoom = MathUtils.clamp(this.tzoom * factor, this.minZoom, this.maxZoom);
   }
 
   setZoom(z: number, immediate = false): void {
-    this.tzoom = THREE.MathUtils.clamp(z, this.minZoom, this.maxZoom);
+    this.tzoom = MathUtils.clamp(z, this.minZoom, this.maxZoom);
     if (immediate) this.zoom = this.tzoom;
   }
 
@@ -189,12 +189,12 @@ export class CameraRig {
   }
 
   private clampX(x: number): number {
-    return THREE.MathUtils.clamp(x, this.minX, this.maxX);
+    return MathUtils.clamp(x, this.minX, this.maxX);
   }
 
   /** Visible band height (clear region) at a zoom factor. */
   private heightAt(zoom: number): number {
-    const tanHalf = Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2);
+    const tanHalf = Math.tan(MathUtils.degToRad(this.camera.fov) / 2);
     const clearH = Math.max(80, this.h - this.insets.top - this.insets.bottom);
     return 2 * this.fitDist * zoom * tanHalf * (clearH / this.h);
   }
@@ -242,7 +242,7 @@ export class CameraRig {
       const c = (lo + hi) / 2;
       const mid = (FIT_MIN_Y + FIT_MAX_Y) / 2;
       const free = (room - (hi - lo)) / 2;
-      this.autoCy = THREE.MathUtils.clamp(mid, c - free, c + free);
+      this.autoCy = MathUtils.clamp(mid, c - free, c + free);
       return;
     }
     // not everything fits: slide a window of `room` and keep the heaviest set (ties → nearest the surface)
@@ -267,8 +267,8 @@ export class CameraRig {
   update(dt: number): void {
     this.time += dt;
     if (this.autopilot) {
-      this.tx = this.clampX(THREE.MathUtils.damp(this.tx, this.autopilot.x, 0.35, dt));
-      this.tzoom = THREE.MathUtils.damp(this.tzoom, THREE.MathUtils.clamp(this.autopilot.zoom, this.minZoom, this.maxZoom), 0.4, dt);
+      this.tx = this.clampX(MathUtils.damp(this.tx, this.autopilot.x, 0.35, dt));
+      this.tzoom = MathUtils.damp(this.tzoom, MathUtils.clamp(this.autopilot.zoom, this.minZoom, this.maxZoom), 0.4, dt);
     }
     // inertia
     if (Math.abs(this.vx) > 0.5) {
@@ -276,12 +276,12 @@ export class CameraRig {
       this.vx *= Math.exp(-4.5 * dt);
     } else this.vx = 0;
 
-    this.x = THREE.MathUtils.damp(this.x, this.tx, 9, dt);
-    this.zoom = THREE.MathUtils.damp(this.zoom, this.tzoom, 8, dt);
+    this.x = MathUtils.damp(this.x, this.tx, 9, dt);
+    this.zoom = MathUtils.damp(this.zoom, this.tzoom, 8, dt);
 
     const dist = this.fitDist * this.zoom;
     const cam = this.camera;
-    const tanHalf = Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2);
+    const tanHalf = Math.tan(MathUtils.degToRad(cam.fov) / 2);
     const clearH = Math.max(80, this.h - this.insets.top - this.insets.bottom);
     this.viewHeight = 2 * dist * tanHalf * (clearH / this.h);
     this.viewWidth = 2 * dist * tanHalf * (this.w / this.h);
@@ -293,14 +293,14 @@ export class CameraRig {
     if (this.manualHold <= 0 && this.autoCy !== null) {
       // the automatic framing may leave the zoom-1 band only by a little
       const slack = Math.max(0, (FIT_MAX_Y - FIT_MIN_Y - vh) / 2) + 3;
-      this.tcy = THREE.MathUtils.clamp(this.autoCy, fitMid - slack, fitMid + slack);
+      this.tcy = MathUtils.clamp(this.autoCy, fitMid - slack, fitMid + slack);
     }
     const limSlack = (LIMIT_MAX_Y - LIMIT_MIN_Y - vh) / 2;
     const limMid = (LIMIT_MIN_Y + LIMIT_MAX_Y) / 2;
     // zoomed far out (overview of the strait) the view is taller than the whole water column: keep the
     // waterline low in the frame so it shows sky and coast rather than the void under the seabed
-    this.tcy = limSlack > 0 ? THREE.MathUtils.clamp(this.tcy, limMid - limSlack, limMid + limSlack) : Math.max(fitMid, WORLD.seabedY + 0.38 * vh);
-    this.cy = THREE.MathUtils.damp(this.cy, this.tcy, this.manualHold > 0 ? 8 : 1.8, dt);
+    this.tcy = limSlack > 0 ? MathUtils.clamp(this.tcy, limMid - limSlack, limMid + limSlack) : Math.max(fitMid, WORLD.seabedY + 0.38 * vh);
+    this.cy = MathUtils.damp(this.cy, this.tcy, this.manualHold > 0 ? 8 : 1.8, dt);
 
     // handheld micro-motion + shake
     this.shake = Math.max(0, this.shake - dt * 1.8);

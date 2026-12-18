@@ -14,7 +14,7 @@
  *    edge) so weathering streaks run down from roof and deck edges. Atlas decals use explicit 0..1 UVs.
  *  - Output geometries are indexed and contain exactly position / normal / uv (BatchedMesh friendly).
  */
-import * as THREE from 'three';
+import { BufferAttribute, BufferGeometry } from '../../../gpu';
 
 export class Xform {
   /** Row-major affine 3×4: [a b c tx | d e f ty | g h i tz]. */
@@ -318,13 +318,13 @@ export class MeshBuilder {
   }
 
   /** Indexed BufferGeometry with exactly position / normal / uv. */
-  geometry(): THREE.BufferGeometry {
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(this.p.slice(0, this.vc * 3), 3));
-    g.setAttribute('normal', new THREE.BufferAttribute(this.n.slice(0, this.vc * 3), 3));
-    g.setAttribute('uv', new THREE.BufferAttribute(this.t.slice(0, this.vc * 2), 2));
+  geometry(): BufferGeometry {
+    const g = new BufferGeometry();
+    g.setAttribute('position', new BufferAttribute(this.p.slice(0, this.vc * 3), 3));
+    g.setAttribute('normal', new BufferAttribute(this.n.slice(0, this.vc * 3), 3));
+    g.setAttribute('uv', new BufferAttribute(this.t.slice(0, this.vc * 2), 2));
     const idx = this.vc > 65535 ? this.i.slice(0, this.ic) : Uint16Array.from(this.i.subarray(0, this.ic));
-    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    g.setIndex(new BufferAttribute(idx, 1));
     g.computeBoundingBox();
     g.computeBoundingSphere();
     return g;

@@ -62,7 +62,7 @@
   z-index: 100;
 }
 
-/* Graphics-reset notice (WebGL context loss) — inside the (possibly CSS-rotated) game root, above HUD + menus. */
+/* Graphics-reset notice (WebGPU device loss) — inside the (possibly CSS-rotated) game root, above HUD + menus. */
 #game-root .sw-gpu-notice {
   position: absolute;
   inset: 0;

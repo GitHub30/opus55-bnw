@@ -13,7 +13,7 @@
  * Convention: in generator fields y = 0 is the TOP of the tile (deck / roof edge) and grows downward; rows are
  * flipped when packed so that texture v = 1 is the top edge (UV v = y − yTop ≤ 0 on walls, see builder.ts).
  */
-import * as THREE from 'three';
+import { CanvasTexture, ClampToEdgeWrapping, DataTexture, LinearFilter, LinearMipmapLinearFilter, NoColorSpace, RGBAFormat, RepeatWrapping, SRGBColorSpace, Texture, UnsignedByteType } from '../../gpu';
 import type { QualitySettings } from '../contracts';
 import type { Team } from '../../game/ids';
 import { rng } from './geom/rng';
@@ -818,12 +818,12 @@ export type TexName =
 
 export interface TextureLibrary {
   /** Texture by name (team-specific for hullAlbedo / superAlbedo / markings / flightDeck). Cached. */
-  get(name: TexName, team?: Team): THREE.Texture;
+  get(name: TexName, team?: Team): Texture;
   /** A clone sharing the image (own repeat/offset). */
-  view(name: TexName, team: Team, repeatU: number, repeatV: number): THREE.Texture;
+  view(name: TexName, team: Team, repeatU: number, repeatV: number): Texture;
   /** Milliseconds spent generating so far (diagnostics). */
   readonly ms: number;
-  all(): THREE.Texture[];
+  all(): Texture[];
   dispose(): void;
 }
 
@@ -836,31 +836,31 @@ export const TILE = {
 export function createTextureLibrary(quality: QualitySettings, anisotropy: number): TextureLibrary {
   const scale = quality.level === 'low' ? 0.25 : quality.level === 'medium' ? 0.5 : 1;
   const sz = (n: number) => Math.max(64, Math.round(n * scale));
-  const cache = new Map<string, THREE.Texture>();
-  const views: THREE.Texture[] = [];
+  const cache = new Map<string, Texture>();
+  const views: Texture[] = [];
   let ms = 0;
   let hullF: PlateFields | null = null;
   let superF: PlateFields | null = null;
   let deckF: PlateFields | null = null;
   let nsTile: Float32Array | null = null;
 
-  const data = (d: Uint8Array, w: number, h: number, srgb: boolean): THREE.DataTexture => {
-    const t = new THREE.DataTexture(d, w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
-    t.wrapS = t.wrapT = THREE.RepeatWrapping;
-    t.magFilter = THREE.LinearFilter;
-    t.minFilter = THREE.LinearMipmapLinearFilter;
+  const data = (d: Uint8Array, w: number, h: number, srgb: boolean): DataTexture => {
+    const t = new DataTexture(d, w, h, RGBAFormat, UnsignedByteType);
+    t.wrapS = t.wrapT = RepeatWrapping;
+    t.magFilter = LinearFilter;
+    t.minFilter = LinearMipmapLinearFilter;
     t.generateMipmaps = true;
-    t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    t.colorSpace = srgb ? SRGBColorSpace : NoColorSpace;
     t.anisotropy = anisotropy;
     t.needsUpdate = true;
     return t;
   };
-  const canvasTex = (c: HTMLCanvasElement | OffscreenCanvas, srgb: boolean, wrap: boolean): THREE.Texture => {
-    const t = new THREE.CanvasTexture(c as HTMLCanvasElement);
-    t.wrapS = t.wrapT = wrap ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
-    t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  const canvasTex = (c: HTMLCanvasElement | OffscreenCanvas, srgb: boolean, wrap: boolean): Texture => {
+    const t = new CanvasTexture(c as HTMLCanvasElement);
+    t.wrapS = t.wrapT = wrap ? RepeatWrapping : ClampToEdgeWrapping;
+    t.colorSpace = srgb ? SRGBColorSpace : NoColorSpace;
     t.anisotropy = anisotropy;
-    t.minFilter = THREE.LinearMipmapLinearFilter;
+    t.minFilter = LinearMipmapLinearFilter;
     t.generateMipmaps = true;
     t.needsUpdate = true;
     return t;
@@ -932,7 +932,7 @@ export function createTextureLibrary(quality: QualitySettings, anisotropy: numbe
     return r;
   };
 
-  const make = (name: TexName, team: Team): THREE.Texture => {
+  const make = (name: TexName, team: Team): Texture => {
     switch (name) {
       case 'hullNormal': {
         const F = hull();

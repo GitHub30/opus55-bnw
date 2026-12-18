@@ -1,0 +1,8 @@
+# Cargo reads this file only when it runs inside wasm/ (config discovery follows the working directory,
+# not --manifest-path): `npm run wasm` (scripts/build-wasm.mjs) does that. src/lib.rs refuses to compile
+# without simd128, so a build that missed this file fails loudly instead of silently losing SIMD.
+[build]
+target = "wasm32-unknown-unknown"
+
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

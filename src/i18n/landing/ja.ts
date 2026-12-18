@@ -10,10 +10,10 @@ export default {
     'アズール艦隊を率いて、軍艦・潜水艦・航空機とともに生きた海を押し進み、エンバー・アルマダの城塞を打ち崩せ。ブラウザで無料、ダウンロード不要。',
   'meta.ogImageAlt': 'STEELWAKEで、フォトリアルな3Dの海峡を舞台に軍艦・航空機・潜水艦が激突する場面。',
   'meta.keywords':
-    '海戦ゲーム, ストラテジーゲーム, ブラウザゲーム, 3Dゲーム, リアルタイムストラテジー, タワーディフェンス, 軍艦, 潜水艦, 無料ゲーム, WebGL',
+    '海戦ゲーム, ストラテジーゲーム, ブラウザゲーム, 3Dゲーム, リアルタイムストラテジー, タワーディフェンス, 軍艦, 潜水艦, 無料ゲーム, WebGPU',
   'meta.alternateName': 'スティールウェイク',
   'meta.appDescription':
-    'フォトリアル3Dで描かれる無料のリアルタイム海戦ストラテジーゲーム。WebGL 2に対応した最新のブラウザで動作し、アプリとしてインストールすればオフラインでも遊べます。',
+    'フォトリアル3Dで描かれる無料のリアルタイム海戦ストラテジーゲーム。WebGPU に対応したブラウザで動作し、アプリとしてインストールすればオフラインでも遊べます。',
   'meta.howtoName': 'STEELWAKEの遊び方',
   'manifest.description': '無料で遊べるフォトリアル3Dのリアルタイム海戦ストラテジー。軍艦・潜水艦・航空機を建造し、生きた海を押し進んで敵の要塞を打ち崩そう。オフラインでも遊べます。',
   'manifest.shot.wide': 'STEELWAKEの海戦：フォトリアルな海峡で軍艦・潜水艦・航空機が激突',
@@ -182,7 +182,7 @@ export default {
     'はい。一度アクセスするとゲームがデバイスに保存され、インターネットに接続していなくても起動してプレイできます。アップデートは次にオンラインになったときに自動でダウンロードされます。',
   'faq.q.devices': '対応している端末やブラウザは？',
   'faq.a.devices':
-    'WebGL 2に対応した最新のブラウザ（Chrome、Edge、Safari、Firefox）があれば、Windows、macOS、Linux、Android、iPhone、iPadで遊べます。グラフィック品質はお使いの端末に合わせて自動で調整されます。',
+    'WebGPU に対応したブラウザで遊べます：最新の Chrome / Edge（Windows、macOS、ChromeOS、Android）、Safari 26 以降（Mac、iPhone、iPad）、Firefox 141 以降（Windows）。WebGPU に対応していないブラウザでは、ゲームの代わりにお知らせが表示されます。グラフィック品質はお使いの端末に合わせて自動で調整されます。',
   'faq.q.languages': '対応言語は？',
   'faq.a.languages':
     '英語、日本語、簡体字中国語、韓国語、ベトナム語に対応しています。ブラウザの言語設定に自動で合わせ、言語メニューからいつでも切り替えられます。',
@@ -206,7 +206,7 @@ export default {
   'footer.tagline': 'オープンなWebのために作られた、フォトリアル3Dのオリジナル海戦ストラテジーゲーム。',
   'footer.explore': 'コンテンツ',
   'footer.languages': '言語',
-  'footer.credits': 'three.jsで構築',
+  'footer.credits': '自作WebGPUエンジン・Rust/WebAssembly',
   'footer.licenses': 'ライセンス',
   'footer.privacy': 'Cookieなし・トラッキングなし',
   'footer.version': 'バージョン',

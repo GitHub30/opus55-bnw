@@ -7,3 +7,4 @@ node_modules/.vite*
 /shots/
 /tmp/
 lighthouse-reports/
+wasm/target/

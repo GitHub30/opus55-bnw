@@ -14,7 +14,7 @@
  * Textures are generated once per resolution (quality-scaled) with a deterministic PRNG and are tiled in the
  * world-unit UV convention of geom/builder.ts (1 uv = 1 world unit).
  */
-import * as THREE from 'three';
+import { Color, DataTexture, LinearFilter, LinearMipmapLinearFilter, PhysicalMaterial, StandardMaterial, NoColorSpace, RGBAFormat, RepeatWrapping, SRGBColorSpace, UnsignedByteType, Vector2 } from '../../gpu';
 import type { Team } from '../../game/ids';
 import { registerMaterial, type MaterialContext } from './materials';
 import { rng } from './geom/rng';
@@ -28,9 +28,9 @@ export const AIR_PAINT: Record<Team, number> = { 0: 0x93a0a8, 1: 0x57524d };
 export const SUB_PAINT: Record<Team, number> = { 0: 0x232a30, 1: 0x2c2723 };
 
 interface TexSet {
-  albedo: THREE.DataTexture;
-  normal: THREE.DataTexture;
-  orm: THREE.DataTexture;
+  albedo: DataTexture;
+  normal: DataTexture;
+  orm: DataTexture;
 }
 const cache = new Map<string, TexSet>();
 
@@ -39,13 +39,13 @@ function texSize(ctx: MaterialContext): number {
   return l === 'low' ? 128 : l === 'medium' ? 256 : 512;
 }
 
-function dataTex(d: Uint8Array, s: number, srgb: boolean, aniso: number, repeat: number): THREE.DataTexture {
-  const t = new THREE.DataTexture(d, s, s, THREE.RGBAFormat, THREE.UnsignedByteType);
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.magFilter = THREE.LinearFilter;
-  t.minFilter = THREE.LinearMipmapLinearFilter;
+function dataTex(d: Uint8Array, s: number, srgb: boolean, aniso: number, repeat: number): DataTexture {
+  const t = new DataTexture(d, s, s, RGBAFormat, UnsignedByteType);
+  t.wrapS = t.wrapT = RepeatWrapping;
+  t.magFilter = LinearFilter;
+  t.minFilter = LinearMipmapLinearFilter;
   t.generateMipmaps = true;
-  t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  t.colorSpace = srgb ? SRGBColorSpace : NoColorSpace;
   t.anisotropy = aniso;
   t.repeat.set(1 / repeat, 1 / repeat);
   t.needsUpdate = true;
@@ -320,12 +320,12 @@ registerMaterial({
   desc: 'aircraft paint with panel lines, rivets and fasteners (normal map), per-panel tone/roughness (world-unit UVs)',
   create: (ctx, team) => {
     const T = airPanels(ctx);
-    return new THREE.MeshStandardMaterial({
+    return new StandardMaterial({
       name: `airSkin.${team}`,
       color: AIR_PAINT[team],
       map: T.albedo,
       normalMap: T.normal,
-      normalScale: new THREE.Vector2(0.65, 0.65),
+      normalScale: new Vector2(0.65, 0.65),
       roughnessMap: T.orm,
       aoMap: T.orm,
       aoMapIntensity: 0.6,
@@ -340,11 +340,11 @@ registerMaterial({
   desc: 'dark grey composite (radomes, anti-glare panels, walkways, de-icing boots)',
   create: (ctx) => {
     const T = airPanels(ctx);
-    return new THREE.MeshStandardMaterial({
+    return new StandardMaterial({
       name: 'airDark',
       color: 0x2b2f33,
       normalMap: T.normal,
-      normalScale: new THREE.Vector2(0.35, 0.35),
+      normalScale: new Vector2(0.35, 0.35),
       roughnessMap: T.orm,
       roughness: 0.68,
       metalness: 0.05,
@@ -356,7 +356,7 @@ registerMaterial({
   teamVariant: false,
   desc: 'dark reflective clear-coated canopy glass with a faint gold coating tint (opaque, no transmission)',
   create: () =>
-    new THREE.MeshPhysicalMaterial({
+    new PhysicalMaterial({
       name: 'canopy',
       color: 0x0b1117,
       roughness: 0.12,
@@ -364,7 +364,7 @@ registerMaterial({
       clearcoat: 1,
       clearcoatRoughness: 0.07,
       specularIntensity: 1,
-      specularColor: new THREE.Color(0xf2dcae),
+      specularColor: new Color(0xf2dcae),
       envMapIntensity: 1.5,
     }),
 });
@@ -372,7 +372,7 @@ registerMaterial({
   key: 'nozzle',
   teamVariant: false,
   desc: 'heat-tinted titanium exhaust petals / hot sections',
-  create: () => new THREE.MeshStandardMaterial({ name: 'nozzle', color: 0x8c8379, roughness: 0.36, metalness: 1 }),
+  create: () => new StandardMaterial({ name: 'nozzle', color: 0x8c8379, roughness: 0.36, metalness: 1 }),
 });
 registerMaterial({
   key: 'subHull',
@@ -380,12 +380,12 @@ registerMaterial({
   desc: 'submarine anechoic rubber tile coating (staggered tiles, gaps, rare missing tiles)',
   create: (ctx, team) => {
     const T = anechoic(ctx);
-    return new THREE.MeshStandardMaterial({
+    return new StandardMaterial({
       name: `subHull.${team}`,
       color: SUB_PAINT[team],
       map: T.albedo,
       normalMap: T.normal,
-      normalScale: new THREE.Vector2(0.8, 0.8),
+      normalScale: new Vector2(0.8, 0.8),
       roughnessMap: T.orm,
       aoMap: T.orm,
       aoMapIntensity: 0.7,
@@ -398,5 +398,5 @@ registerMaterial({
   key: 'blade',
   teamVariant: false,
   desc: 'rotor / propeller blade composite (satin dark grey)',
-  create: () => new THREE.MeshStandardMaterial({ name: 'blade', color: 0x25282b, roughness: 0.42, metalness: 0.25 }),
+  create: () => new StandardMaterial({ name: 'blade', color: 0x25282b, roughness: 0.42, metalness: 0.25 }),
 });

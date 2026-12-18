@@ -3,7 +3,7 @@
  * radar, lighthouse, tanks, windows, ladders, bollards, kelp… All static pieces go into per-material
  * batches; moving parts (radar antenna, lighthouse optic) go onto the skinned rig as spinners.
  */
-import * as THREE from 'three';
+import { BufferAttribute, CylinderGeometry, PlaneGeometry, Vector3, Vector4 } from '../../gpu';
 import type { FortressTurretKind } from '../../game/ids';
 import { Batch, alongY, bbox, boulder, ccyl, lathe, mat, sphere, torus, tubePath, unitStrut, V3, type AddOpts, type RGB } from './geom';
 import type { MatKey } from './matset';
@@ -29,10 +29,10 @@ export interface Kit {
   fx: number;
   accent: RGB;
   spinners: Spinner[];
-  damage: THREE.Vector3[];
-  collapse: THREE.Vector3[];
-  scorch: THREE.Vector4[];
-  smoke: THREE.Vector3[];
+  damage: Vector3[];
+  collapse: Vector3[];
+  scorch: Vector4[];
+  smoke: Vector3[];
   /**
    * Collapse registry: breakable structures (pieces with show [0, th], th ∈ [0.9, 1]) fall about a pivot when
    * damage passes th. One entry per threshold: [th, pivotX, pivotY, pivotZ, mode] — mode ±1 topple (+1: top
@@ -63,7 +63,7 @@ export interface LampOpts {
   show?: [number, number];
 }
 
-export function lamp(k: Kit, p: THREE.Vector3, color: RGB, o: LampOpts = {}): void {
+export function lamp(k: Kit, p: Vector3, color: RGB, o: LampOpts = {}): void {
   const r = o.r ?? 0.12;
   k.b('lights').add(sphere(r, 10, 6), mat(p.x, p.y, p.z), {
     tint: color,
@@ -73,8 +73,8 @@ export function lamp(k: Kit, p: THREE.Vector3, color: RGB, o: LampOpts = {}): vo
 }
 
 /** Additive light cone from `p` along `dir` (night only). */
-export function beam(k: Kit, p: THREE.Vector3, dir: THREE.Vector3, len: number, r0: number, r1: number, color: RGB, strength = 0.06, dmg = 0.8): void {
-  const g = new THREE.CylinderGeometry(r1, r0, 1, 16, 6, true);
+export function beam(k: Kit, p: Vector3, dir: Vector3, len: number, r0: number, r1: number, color: RGB, strength = 0.06, dmg = 0.8): void {
+  const g = new CylinderGeometry(r1, r0, 1, 16, 6, true);
   g.deleteAttribute('uv');
   const end = p.clone().addScaledVector(dir, len);
   const m = alongY(p, end);
@@ -92,7 +92,7 @@ export function beam(k: Kit, p: THREE.Vector3, dir: THREE.Vector3, len: number, 
 // ─────────────────────────────────────────────────────────────── railings / stairs / ladders
 
 /** Handrail along a polyline (posts + top and knee rails). */
-export function railing(k: Kit, pts: THREE.Vector3[], h = 1.05, key: MatKey = 'galv', show?: [number, number]): void {
+export function railing(k: Kit, pts: Vector3[], h = 1.05, key: MatKey = 'galv', show?: [number, number]): void {
   const B = k.b(key);
   const post = unitStrut(k.q.lod === 0 ? 8 : 6);
   const o: AddOpts = { show };
@@ -113,7 +113,7 @@ export function railing(k: Kit, pts: THREE.Vector3[], h = 1.05, key: MatKey = 'g
 }
 
 /** Straight concrete stair flight from `a` (bottom) to `b` (top), with stringer and railings. */
-export function stairs(k: Kit, a: THREE.Vector3, b: THREE.Vector3, w = 1.3, show?: [number, number]): void {
+export function stairs(k: Kit, a: Vector3, b: Vector3, w = 1.3, show?: [number, number]): void {
   const C = k.b('concrete');
   const dir = b.clone().sub(a);
   const rise = dir.y;
@@ -133,7 +133,7 @@ export function stairs(k: Kit, a: THREE.Vector3, b: THREE.Vector3, w = 1.3, show
   const slope = Math.atan2(rise, run);
   C.add(bbox(Math.hypot(run, rise), 0.7, w + 0.1, 0.06), mat(mid.x, mid.y - 0.55, mid.z, 0, ang, slope), { show });
   // railings on both sides
-  const side = new THREE.Vector3(-Math.sin(ang), 0, -Math.cos(ang)).multiplyScalar(w / 2 - 0.05);
+  const side = new Vector3(-Math.sin(ang), 0, -Math.cos(ang)).multiplyScalar(w / 2 - 0.05);
   for (const sg of [-1, 1]) {
     const o = side.clone().multiplyScalar(sg);
     railing(k, [a.clone().add(o), b.clone().add(o)], 0.95, 'galv', show);
@@ -214,7 +214,7 @@ export function emplacement(k: Kit, kind: FortressTurretKind, x: number, y: numb
     k.b('paint').add(bbox(0.9, 0.75, 0.6, 0.05, k.q.bs), mat(x + Math.cos(a) * rr, y + 0.25, z - Math.sin(a) * rr, 0, a, 0), { aoBase: y - 0.2, aoHeight: 0.8 });
   }
   // railing along the open front edge
-  const pts: THREE.Vector3[] = [];
+  const pts: Vector3[] = [];
   const n = 6;
   for (let i = 0; i <= n; i++) {
     const ph2 = phi0 - (open * i) / n;
@@ -231,7 +231,7 @@ export function emplacement(k: Kit, kind: FortressTurretKind, x: number, y: numb
 // ─────────────────────────────────────────────────────────────── masts, radar, lighthouse
 
 /** Square lattice tower from `base` to height h; returns the top centre. */
-export function latticeMast(k: Kit, base: THREE.Vector3, h: number, w0: number, w1: number, key: MatKey = 'galv', show?: [number, number]): THREE.Vector3 {
+export function latticeMast(k: Kit, base: Vector3, h: number, w0: number, w1: number, key: MatKey = 'galv', show?: [number, number]): Vector3 {
   const G = k.b(key);
   const s = unitStrut(k.q.lod === 0 ? 8 : 5);
   const levels = Math.max(3, Math.round(h / 2.2));
@@ -260,7 +260,7 @@ export function latticeMast(k: Kit, base: THREE.Vector3, h: number, w0: number, 
 }
 
 /** Air-search radar: platform + rotating open-frame reflector (spinner on the rig). */
-export function radar(k: Kit, top: THREE.Vector3, size = 1, stopAt = 0.55, show?: [number, number]): number {
+export function radar(k: Kit, top: Vector3, size = 1, stopAt = 0.55, show?: [number, number]): number {
   const { rig, q } = k;
   const P = k.b('paint');
   P.add(ccyl(1.5 * size, 0.18, q.seg(32), 0.04), mat(top.x, top.y + 0.09, top.z), { show });
@@ -290,7 +290,7 @@ export function radar(k: Kit, top: THREE.Vector3, size = 1, stopAt = 0.55, show?
   }
   for (let j = 0; j <= 4; j++) {
     const y = 0.75 * size - H / 2 + (H * j) / 4;
-    const pts: THREE.Vector3[] = [];
+    const pts: Vector3[] = [];
     for (let i = 0; i <= 8; i++) {
       const u = (i / 8) * 2 - 1;
       pts.push(V3(curve(u) - 0.3 * size, y, u * W * 0.5));
@@ -306,7 +306,7 @@ export function radar(k: Kit, top: THREE.Vector3, size = 1, stopAt = 0.55, show?
 }
 
 /** Whip / HF antenna mast with guy wires. */
-export function antennaMast(k: Kit, base: THREE.Vector3, h: number, show?: [number, number]): void {
+export function antennaMast(k: Kit, base: Vector3, h: number, show?: [number, number]): void {
   const G = k.b('galv');
   const s = unitStrut(6);
   G.add(ccyl(0.09, h * 0.55, 8, 0.01, 0.06), mat(base.x, base.y + h * 0.275, base.z), { show });
@@ -321,7 +321,7 @@ export function antennaMast(k: Kit, base: THREE.Vector3, h: number, show?: [numb
 }
 
 /** Lighthouse: tapered tower, daymark band, gallery, lantern with rotating optic + beams. */
-export function lighthouse(k: Kit, base: THREE.Vector3, h: number, show: [number, number]): { top: THREE.Vector3; bone: number } {
+export function lighthouse(k: Kit, base: Vector3, h: number, show: [number, number]): { top: Vector3; bone: number } {
   const { q, rig } = k;
   const P = k.b('plain');
   const seg = q.seg(40);
@@ -414,9 +414,9 @@ export function windows(k: Kit, cx: number, cy: number, cz: number, a: number, c
 /** Kelp strand (sways in the vertex shader). */
 export function kelp(k: Kit, x: number, z: number, y0: number, len: number): void {
   const seg = Math.max(6, Math.round(len * 1.2));
-  const g = new THREE.PlaneGeometry(0.28, len, 1, seg);
+  const g = new PlaneGeometry(0.28, len, 1, seg);
   g.deleteAttribute('uv');
-  const p = g.getAttribute('position') as THREE.BufferAttribute;
+  const p = g.getAttribute('position') as BufferAttribute;
   const ph = k.rnd() * 6.28;
   for (let i = 0; i < p.count; i++) {
     const y = p.getY(i) + len / 2;

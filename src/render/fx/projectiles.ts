@@ -1,12 +1,27 @@
 /**
  * Projectile visuals: smooth lathe-turned instanced bodies (one InstancedMesh per body type, shared
- * env-patched PBR materials), HDR tracer / motor sprites in the shared sprite batch, and a trail emitter
+ * PBR StandardMaterials — the engine applies sun, IBL, point-light flashes and the env fog/underwater optics), HDR tracer / motor sprites in the shared sprite batch, and a trail emitter
  * per projectile id (created on first sight, stopped the first frame the id is missing).
  * No allocations per frame (records are pooled; matrices are written straight into the instance buffers).
  */
-import * as THREE from 'three';
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import type { Environment, FrameInfo, ProjectileKind } from '../contracts';
+import {
+  BoxGeometry,
+  BufferGeometry,
+  Color,
+  DynamicDrawUsage,
+  ExtrudeGeometry,
+  Group,
+  InstancedMesh,
+  LatheGeometry,
+  Shape,
+  StandardMaterial,
+  TorusGeometry,
+  Vector2,
+  Vector3,
+  mergeGeometries,
+} from '../../gpu';
+import type { Material } from '../../gpu';
+import type { FrameInfo, ProjectileKind } from '../contracts';
 import type { ProjectileState } from '../../game/types';
 import { FRAME } from './atlas';
 import type { FxEmitter, TrailKind } from './emitters';
@@ -48,28 +63,28 @@ const TRAIL_SCALE: Record<ProjectileKind, number> = {
 // ─────────────────────────────────────────────────────────────── geometry (built once)
 
 /** Lathe a radius profile [(x, r)...] (x along the body axis, nose toward +X). */
-function lathe(profile: number[], segs = 20): THREE.BufferGeometry {
-  const pts: THREE.Vector2[] = [];
-  for (let i = 0; i < profile.length; i += 2) pts.push(new THREE.Vector2(Math.max(1e-4, profile[i + 1]), profile[i]));
-  const g = new THREE.LatheGeometry(pts, segs);
+function lathe(profile: number[], segs = 20): BufferGeometry {
+  const pts: Vector2[] = [];
+  for (let i = 0; i < profile.length; i += 2) pts.push(new Vector2(Math.max(1e-4, profile[i + 1]), profile[i]));
+  const g = new LatheGeometry(pts, segs);
   g.rotateZ(-Math.PI / 2); // lathe axis Y → +X
   return g;
 }
 
 /** Cruciform / planar fins: thin bevel-less plates (tiny on screen). */
-function fins(x0: number, x1: number, r: number, span: number, thick: number, count: number, roll = Math.PI / 4, sweep = 0.6): THREE.BufferGeometry[] {
-  const out: THREE.BufferGeometry[] = [];
+function fins(x0: number, x1: number, r: number, span: number, thick: number, count: number, roll = Math.PI / 4, sweep = 0.6): BufferGeometry[] {
+  const out: BufferGeometry[] = [];
   const len = x1 - x0;
   for (let i = 0; i < count; i++) {
     // trapezoid: root chord len, tip chord len·(1−sweep)
-    const shape = new THREE.Shape();
+    const shape = new Shape();
     shape.moveTo(0, 0);
     shape.lineTo(len, 0);
     shape.lineTo(len, span * 0.25);
     shape.lineTo(len * sweep, span);
     shape.lineTo(len * (sweep - 0.25), span);
     shape.closePath();
-    const g = new THREE.ExtrudeGeometry(shape, { depth: thick, bevelEnabled: false, curveSegments: 1 });
+    const g = new ExtrudeGeometry(shape, { depth: thick, bevelEnabled: false, curveSegments: 1 });
     g.translate(x0, r * 0.9, -thick / 2);
     g.rotateX(roll + (i * Math.PI * 2) / count);
     out.push(g);
@@ -77,7 +92,7 @@ function fins(x0: number, x1: number, r: number, span: number, thick: number, co
   return out;
 }
 
-function merge(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+function merge(parts: BufferGeometry[]): BufferGeometry {
   const clean = parts.map((g) => {
     for (const k of Object.keys(g.attributes)) if (k !== 'position' && k !== 'normal' && k !== 'uv') g.deleteAttribute(k);
     return g.index ? g.toNonIndexed() : g;
@@ -90,7 +105,7 @@ function merge(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   return m;
 }
 
-function buildBodies(): Record<BodyId, THREE.BufferGeometry> {
+function buildBodies(): Record<BodyId, BufferGeometry> {
   // anti-ship missile: 1.25 long, ogive nose, mid wings + tail fins
   const missile = merge([
     lathe([-0.62, 0.0, -0.62, 0.035, -0.6, 0.048, -0.5, 0.052, 0.3, 0.052, 0.42, 0.047, 0.52, 0.033, 0.59, 0.015, 0.62, 0.0]),
@@ -120,7 +135,7 @@ function buildBodies(): Record<BodyId, THREE.BufferGeometry> {
     ...fins(-0.6, -0.48, 0.04, 0.06, 0.006, 4, 0, 0.7),
   ];
   for (let i = 0; i < 5; i++) {
-    const b = new THREE.BoxGeometry(0.012, 0.075, 0.022);
+    const b = new BoxGeometry(0.012, 0.075, 0.022);
     b.translate(-0.69, 0.035, 0);
     b.rotateX((i * Math.PI * 2) / 5);
     torpedoParts.push(b);
@@ -131,7 +146,7 @@ function buildBodies(): Record<BodyId, THREE.BufferGeometry> {
     lathe([-0.42, 0.0, -0.42, 0.03, -0.3, 0.055, -0.1, 0.082, 0.15, 0.085, 0.3, 0.07, 0.38, 0.04, 0.42, 0.0], 20),
     ...fins(-0.44, -0.26, 0.03, 0.09, 0.006, 4, Math.PI / 4, 0.2),
   ];
-  const ring = new THREE.TorusGeometry(0.1, 0.006, 6, 20);
+  const ring = new TorusGeometry(0.1, 0.006, 6, 20);
   ring.rotateY(Math.PI / 2);
   ring.translate(-0.4, 0, 0);
   bombParts.push(ring);
@@ -169,15 +184,15 @@ interface TrailRec {
   dz: number;
 }
 
-const _v = new THREE.Vector3();
+const _v = new Vector3();
 
 export class ProjectileRenderer {
-  readonly group = new THREE.Group();
-  private meshes = new Map<BodyId, THREE.InstancedMesh>();
-  private meshList: THREE.InstancedMesh[] = [];
+  readonly group = new Group();
+  private meshes = new Map<BodyId, InstancedMesh>();
+  private meshList: InstancedMesh[] = [];
   private counts: Record<BodyId, number> = { missile: 0, sam: 0, cruise: 0, rocket: 0, torpedo: 0, bomb: 0, charge: 0 };
-  private geos: THREE.BufferGeometry[] = [];
-  private mats: THREE.Material[] = [];
+  private geos: BufferGeometry[] = [];
+  private mats: Material[] = [];
   private recs = new Map<number, TrailRec>();
   private recList: TrailRec[] = [];
   private free: TrailRec[] = [];
@@ -186,7 +201,6 @@ export class ProjectileRenderer {
   private cap = 256;
 
   constructor(
-    private readonly env: Environment,
     private readonly sprites: SpriteBatch,
     private readonly makeTrail: (kind: TrailKind, x: number, y: number, z: number, scale: number) => FxEmitter | null,
   ) {
@@ -194,12 +208,10 @@ export class ProjectileRenderer {
     const geos = buildBodies();
     for (const id of BODY_IDS) {
       const c = BODY_COLOR[id];
-      const mat = env.patchMaterial(
-        new THREE.MeshStandardMaterial({ name: 'fx.proj.' + id, color: new THREE.Color(c[0], c[1], c[2]), roughness: c[3], metalness: c[4] }),
-      );
-      const mesh = new THREE.InstancedMesh(geos[id], mat, this.cap);
+      const mat = new StandardMaterial({ name: 'fx.proj.' + id, color: new Color(c[0], c[1], c[2]), roughness: c[3], metalness: c[4], envMapIntensity: 1 });
+      const mesh = new InstancedMesh(geos[id], mat, this.cap);
       mesh.name = 'fx.proj.' + id;
-      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      mesh.instanceMatrix.setUsage(DynamicDrawUsage);
       mesh.count = 0;
       mesh.frustumCulled = false;
       mesh.castShadow = false;
@@ -213,7 +225,7 @@ export class ProjectileRenderer {
     }
   }
 
-  materials(): THREE.Material[] {
+  materials(): Material[] {
     return this.mats;
   }
 
@@ -332,7 +344,7 @@ export class ProjectileRenderer {
     }
     // finalize instance buffers
     for (const id of BODY_IDS) {
-      const m = this.meshes.get(id) as THREE.InstancedMesh;
+      const m = this.meshes.get(id) as InstancedMesh;
       const n = this.counts[id];
       m.count = n;
       if (n > 0) {
@@ -359,7 +371,7 @@ export class ProjectileRenderer {
     const n = this.counts[body];
     if (n >= this.cap) return;
     this.counts[body] = n + 1;
-    const m = this.meshes.get(body) as THREE.InstancedMesh;
+    const m = this.meshes.get(body) as InstancedMesh;
     const a = m.instanceMatrix.array as Float32Array;
     // basis: X = dir, Y = up projected ⟂ X, Z = X × Y, then roll about X
     let ux = 0;
@@ -410,6 +422,15 @@ export class ProjectileRenderer {
     a[o + 13] = y;
     a[o + 14] = z;
     a[o + 15] = 1;
+  }
+
+  /** Draw one zero-scale instance per body until the next render() (pipeline warm-up via renderer.compile). */
+  warmup(): void {
+    for (const m of this.meshList) {
+      if (m.count > 0) continue;
+      (m.instanceMatrix.array as Float32Array).fill(0, 0, 16);
+      m.count = 1;
+    }
   }
 
   /** Stop every trail (world reset). */
