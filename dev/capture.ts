@@ -5,6 +5,9 @@
  *   ?mode=scene&preset=golden&seconds=70&x=-40&zoom=0.9[&yOff=0][&seed=1][&stage=5][&q=ultra][&overlay=1]
  *                                         → renders one still of the real game into the page
  *
+ *   ?mode=video&q=ultra                   → exposes window.__video (scene setup, camera, one-frame step) so
+ *                                           a driver can capture the real game frame by frame at any quality
+ *
  * Sets window.__ready = true when done (window.__error on failure).
  */
 import { GameApp } from '../src/app/game';
@@ -13,7 +16,8 @@ import { QUALITY_PRESETS, type QualityLevel } from '../src/render/contracts';
 import { createEnvironment } from '../src/render/env';
 import { createModelLibrary } from '../src/render/models';
 import { createUnitRenderer } from '../src/render/models/unitRenderer';
-import { UNIT_IDS, type EnvPresetId, type Team } from '../src/game/ids';
+import { UNIT_IDS, type EnvPresetId, type SpecialId, type Team, type UpgradeId } from '../src/game/ids';
+import type { UnitState } from '../src/game/types';
 
 declare global {
   interface Window {
@@ -90,9 +94,151 @@ async function scene(): Promise<void> {
   }
 }
 
+/** Internals the frame-by-frame video driver pokes at (dev only). */
+interface VideoInternals {
+  engine: { renderFrame(dt?: number, draw?: boolean): void; idle(): Promise<void> };
+  rig: {
+    autopilot: { x: number; zoom: number } | null;
+    panTo(x: number, immediate?: boolean): void;
+    setZoom(z: number, immediate?: boolean): void;
+    setYOffset(y: number, immediate?: boolean): void;
+    resetVertical(immediate?: boolean): void;
+    x: number;
+    zoom: number;
+  };
+  focusX: number | null;
+  follow: boolean;
+  sim: unknown;
+  actionFocus(fallback: number): number;
+}
+
+interface SimInternals {
+  time: number;
+  result: string;
+  units: readonly UnitState[];
+  teamArr: {
+    fortressHp: number;
+    fortressMaxHp: number;
+    resources: number;
+    maxResources: number;
+    lastStand: boolean;
+    specials: Record<SpecialId, { cooldown: number }>;
+  }[];
+  command(c: { type: 'special'; team: 0 | 1; special: SpecialId; x?: number } | { type: 'upgrade'; team: 0 | 1; upgrade: UpgradeId }): unknown;
+}
+
+async function video(): Promise<void> {
+  document.getElementById('c')!.remove();
+  // profiling overrides (e.g. &ov={"supersample":1}) — patched into the preset before the app reads it
+  if (q.has('ov')) Object.assign(QUALITY_PRESETS[(q.get('q') as QualityLevel) || 'ultra'], JSON.parse(q.get('ov')!));
+  const root = document.getElementById('game-root') as HTMLElement;
+  const quality = (q.get('q') as QualityLevel) || 'ultra';
+  const app = new GameApp({ root, onExit() {}, capture: { quality } });
+  (window as unknown as { __app: GameApp }).__app = app;
+  await app.init();
+  const g = app as unknown as VideoInternals;
+  (window as unknown as { __video: unknown }).__video = {
+    /** Fast-forward a battle (attract AI-vs-AI, or a stage with the bot playing Azure) and frame it. */
+    async setup(o: { preset: EnvPresetId; seconds: number; x?: number; zoom?: number; yOff?: number; seed?: number; stage?: number; autopilot?: boolean }) {
+      await app.captureScene({
+        preset: o.preset,
+        seconds: o.seconds,
+        x: o.x ?? NaN,
+        zoom: o.zoom ?? 1,
+        yOff: o.yOff,
+        seed: o.seed ?? 1234,
+        stage: o.stage,
+      });
+      if (o.autopilot) g.rig.autopilot = { x: g.rig.x, zoom: o.zoom ?? 1 };
+    },
+    cam(o: { x?: number; zoom?: number; yOff?: number; reset?: boolean; immediate?: boolean; autopilot?: boolean; focus?: number | null }) {
+      if (o.autopilot === false) g.rig.autopilot = null;
+      if (o.autopilot === true) g.rig.autopilot = { x: o.x ?? g.rig.x, zoom: o.zoom ?? g.rig.zoom };
+      if (g.rig.autopilot) {
+        if (o.x !== undefined) g.rig.autopilot.x = o.x;
+        if (o.zoom !== undefined) g.rig.autopilot.zoom = o.zoom;
+      } else {
+        if (o.x !== undefined) g.rig.panTo(o.x, !!o.immediate);
+        if (o.zoom !== undefined) g.rig.setZoom(o.zoom, !!o.immediate);
+      }
+      if (o.yOff !== undefined) g.rig.setYOffset(o.yOff, !!o.immediate);
+      if (o.reset) g.rig.resetVertical(!!o.immediate);
+      if (o.focus !== undefined) g.focusX = o.focus;
+    },
+    /** Advance the sim without drawing (cheap). */
+    skip(seconds: number) {
+      const n = Math.round(seconds * 30);
+      for (let i = 0; i < n; i++) g.engine.renderFrame(1 / 30, false);
+    },
+    /** Advance one frame without drawing (previews draw only every n-th frame but keep the same timeline). */
+    tick(dt = 1 / 30) {
+      g.engine.renderFrame(dt, false);
+    },
+    /** Step and draw exactly one frame, then wait for the GPU so the screenshot sees it. */
+    async frame(dt = 1 / 30) {
+      g.engine.renderFrame(dt, true);
+      await g.engine.idle();
+    },
+    state() {
+      const sim = g.sim as SimInternals | null;
+      const tm = sim?.teamArr;
+      return {
+        x: g.rig.x,
+        zoom: g.rig.zoom,
+        focus: g.actionFocus(-100),
+        t: sim?.time,
+        result: sim?.result,
+        units: sim?.units.length,
+        fort: tm?.map((t) => [Math.round(t.fortressHp), Math.round(t.fortressMaxHp)]),
+        res: tm?.map((t) => Math.round(t.resources)),
+        lastStand: tm?.[1].lastStand,
+      };
+    },
+    /** Live units (for picking a subject to follow). */
+    units() {
+      const sim = g.sim as SimInternals | null;
+      return (sim?.units ?? [])
+        .filter((u) => u.alive)
+        .map((u) => ({ id: u.id, type: u.type, team: u.team, x: Math.round(u.x * 10) / 10, y: Math.round(u.y * 10) / 10 }));
+    },
+    /** Lane x of a unit (NaN once it is gone). */
+    unitX(id: number) {
+      const u = (g.sim as SimInternals | null)?.units.find((v) => v.id === id);
+      return u && u.alive ? u.x : NaN;
+    },
+    /** Fire a special for `team` now, whatever its cooldown and the team's stock (cue for a shot). */
+    special(team: 0 | 1, special: SpecialId, x?: number) {
+      const sim = g.sim as SimInternals;
+      const tm = sim.teamArr[team];
+      tm.resources = Math.max(tm.resources, 5000);
+      tm.specials[special].cooldown = 0;
+      return sim.command({ type: 'special', team, special, x });
+    },
+    /** Buy an upgrade for `team` now (stock topped up first), so its toast and fortress change show on cue. */
+    upgrade(team: 0 | 1, upgrade: UpgradeId) {
+      const sim = g.sim as SimInternals;
+      const tm = sim.teamArr[team];
+      tm.resources = tm.maxResources;
+      return sim.command({ type: 'upgrade', team, upgrade });
+    },
+    /** Set a fortress to a fraction of its max hp (e.g. 0.26 for the Ember last stand just ahead). */
+    fortress(team: 0 | 1, frac: number) {
+      const tm = (g.sim as SimInternals).teamArr[team];
+      tm.fortressHp = tm.fortressMaxHp * frac;
+    },
+    /** Give a team stock (e.g. for upgrades to show up). */
+    give(team: 0 | 1, amount: number) {
+      const tm = (g.sim as SimInternals).teamArr[team];
+      tm.resources = Math.min(tm.maxResources, tm.resources + amount);
+    },
+  };
+}
+
 (async () => {
   try {
-    if ((q.get('mode') ?? 'scene') === 'thumbs') await thumbs();
+    const mode = q.get('mode') ?? 'scene';
+    if (mode === 'thumbs') await thumbs();
+    else if (mode === 'video') await video();
     else await scene();
   } catch (e) {
     console.error(e);
