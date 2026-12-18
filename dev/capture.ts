@@ -137,6 +137,35 @@ async function video(): Promise<void> {
   (window as unknown as { __app: GameApp }).__app = app;
   await app.init();
   const g = app as unknown as VideoInternals;
+  // Game-time timers: a frame can take ~45 s to draw at ultra, so wall-clock timeouts (toasts last
+  // 3.4–9 s) would expire between two frames. Once a shot is set up, timeouts of 1 s or more run on
+  // the frame clock instead; shorter ones (fade-outs) stay on the wall clock.
+  const clock = { armed: false, now: 0, next: 1, due: new Map<number, { at: number; fn: () => void }>() };
+  const realSet = window.setTimeout.bind(window);
+  const realClear = window.clearTimeout.bind(window);
+  window.setTimeout = ((fn: TimerHandler, ms = 0, ...args: unknown[]) => {
+    if (!clock.armed || ms < 1000 || typeof fn !== 'function') return realSet(fn, ms, ...args);
+    const id = 1e9 + clock.next++;
+    clock.due.set(id, { at: clock.now + ms, fn: () => (fn as (...a: unknown[]) => void)(...args) });
+    return id;
+  }) as typeof window.setTimeout;
+  window.clearTimeout = ((id?: number) => {
+    if (id !== undefined && clock.due.delete(id)) return;
+    realClear(id);
+  }) as typeof window.clearTimeout;
+  const advance = (dt: number) => {
+    if (!clock.armed) return;
+    clock.now += dt * 1000;
+    for (const [id, t] of [...clock.due].sort((a, b) => a[1].at - b[1].at)) {
+      if (t.at > clock.now) break;
+      clock.due.delete(id);
+      t.fn();
+    }
+  };
+  const step = (dt: number, draw: boolean) => {
+    g.engine.renderFrame(dt, draw);
+    advance(dt);
+  };
   (window as unknown as { __video: unknown }).__video = {
     /** Fast-forward a battle (attract AI-vs-AI, or a stage with the bot playing Azure) and frame it. */
     async setup(o: { preset: EnvPresetId; seconds: number; x?: number; zoom?: number; yOff?: number; seed?: number; stage?: number; autopilot?: boolean }) {
@@ -150,6 +179,7 @@ async function video(): Promise<void> {
         stage: o.stage,
       });
       if (o.autopilot) g.rig.autopilot = { x: g.rig.x, zoom: o.zoom ?? 1 };
+      clock.armed = true;
     },
     cam(o: { x?: number; zoom?: number; yOff?: number; reset?: boolean; immediate?: boolean; autopilot?: boolean; focus?: number | null }) {
       if (o.autopilot === false) g.rig.autopilot = null;
@@ -168,15 +198,15 @@ async function video(): Promise<void> {
     /** Advance the sim without drawing (cheap). */
     skip(seconds: number) {
       const n = Math.round(seconds * 30);
-      for (let i = 0; i < n; i++) g.engine.renderFrame(1 / 30, false);
+      for (let i = 0; i < n; i++) step(1 / 30, false);
     },
     /** Advance one frame without drawing (previews draw only every n-th frame but keep the same timeline). */
     tick(dt = 1 / 30) {
-      g.engine.renderFrame(dt, false);
+      step(dt, false);
     },
     /** Step and draw exactly one frame, then wait for the GPU so the screenshot sees it. */
     async frame(dt = 1 / 30) {
-      g.engine.renderFrame(dt, true);
+      step(dt, true);
       await g.engine.idle();
     },
     state() {
