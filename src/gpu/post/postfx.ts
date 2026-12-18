@@ -46,6 +46,16 @@ struct Post {
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
 @group(0) @binding(3) var bloomTex: texture_2d<f32>;
+/**
+ * NaN / ±Inf → 0, then clamp. One non-finite or absurd pixel (a shader bug, a degenerate particle) must
+ * never reach the bloom pyramid: it would be spread into a screen-sized white blob.
+ * Bit test instead of x != x, which compilers may fold away.
+ */
+fn sane(c: vec3f) -> vec3f {
+  let e = bitcast<vec3u>(c) & vec3u(0x7f800000u);
+  let bad = e == vec3u(0x7f800000u);
+  return clamp(select(c, vec3f(0.0), bad), vec3f(0.0), vec3f(4096.0));
+}
 fn lum(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
 `;
 
@@ -63,25 +73,25 @@ fn prefilter(c: vec3f) -> vec3f {
 @fragment fn first(in: FSIn) -> @location(0) vec4f {
   let t = P.texel;
   let uv = in.uv;
-  let a = textureSampleLevel(src, samp, uv + t * vec2f(-2.0, -2.0), 0.0).rgb;
-  let b = textureSampleLevel(src, samp, uv + t * vec2f(0.0, -2.0), 0.0).rgb;
-  let c = textureSampleLevel(src, samp, uv + t * vec2f(2.0, -2.0), 0.0).rgb;
-  let d = textureSampleLevel(src, samp, uv + t * vec2f(-2.0, 0.0), 0.0).rgb;
-  let e = textureSampleLevel(src, samp, uv, 0.0).rgb;
-  let f = textureSampleLevel(src, samp, uv + t * vec2f(2.0, 0.0), 0.0).rgb;
-  let g = textureSampleLevel(src, samp, uv + t * vec2f(-2.0, 2.0), 0.0).rgb;
-  let h = textureSampleLevel(src, samp, uv + t * vec2f(0.0, 2.0), 0.0).rgb;
-  let i = textureSampleLevel(src, samp, uv + t * vec2f(2.0, 2.0), 0.0).rgb;
-  let j = textureSampleLevel(src, samp, uv + t * vec2f(-1.0, -1.0), 0.0).rgb;
-  let k = textureSampleLevel(src, samp, uv + t * vec2f(1.0, -1.0), 0.0).rgb;
-  let l = textureSampleLevel(src, samp, uv + t * vec2f(-1.0, 1.0), 0.0).rgb;
-  let m = textureSampleLevel(src, samp, uv + t * vec2f(1.0, 1.0), 0.0).rgb;
+  let a = sane(textureSampleLevel(src, samp, uv + t * vec2f(-2.0, -2.0), 0.0).rgb);
+  let b = sane(textureSampleLevel(src, samp, uv + t * vec2f(0.0, -2.0), 0.0).rgb);
+  let c = sane(textureSampleLevel(src, samp, uv + t * vec2f(2.0, -2.0), 0.0).rgb);
+  let d = sane(textureSampleLevel(src, samp, uv + t * vec2f(-2.0, 0.0), 0.0).rgb);
+  let e = sane(textureSampleLevel(src, samp, uv, 0.0).rgb);
+  let f = sane(textureSampleLevel(src, samp, uv + t * vec2f(2.0, 0.0), 0.0).rgb);
+  let g = sane(textureSampleLevel(src, samp, uv + t * vec2f(-2.0, 2.0), 0.0).rgb);
+  let h = sane(textureSampleLevel(src, samp, uv + t * vec2f(0.0, 2.0), 0.0).rgb);
+  let i = sane(textureSampleLevel(src, samp, uv + t * vec2f(2.0, 2.0), 0.0).rgb);
+  let j = sane(textureSampleLevel(src, samp, uv + t * vec2f(-1.0, -1.0), 0.0).rgb);
+  let k = sane(textureSampleLevel(src, samp, uv + t * vec2f(1.0, -1.0), 0.0).rgb);
+  let l = sane(textureSampleLevel(src, samp, uv + t * vec2f(-1.0, 1.0), 0.0).rgb);
+  let m = sane(textureSampleLevel(src, samp, uv + t * vec2f(1.0, 1.0), 0.0).rgb);
   // Karis average per 2x2 group (kills fireflies from tiny HDR highlights)
   var g0 = (a + b + d + e) * 0.25; var g1 = (b + c + e + f) * 0.25; var g2 = (d + e + g + h) * 0.25;
   var g3 = (e + f + h + i) * 0.25; var g4 = (j + k + l + m) * 0.25;
   let w0 = karis(g0) * 0.125; let w1 = karis(g1) * 0.125; let w2 = karis(g2) * 0.125; let w3 = karis(g3) * 0.125; let w4 = karis(g4) * 0.5;
   var col = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / (w0 + w1 + w2 + w3 + w4);
-  col = min(prefilter(col), vec3f(65000.0));
+  col = min(prefilter(col), vec3f(4096.0));
   return vec4f(col, 1.0);
 }
 @fragment fn down(in: FSIn) -> @location(0) vec4f {
@@ -191,7 +201,7 @@ fn hash(p: vec2f) -> f32 { var q = fract(p * vec2f(443.897, 441.423)); q += dot(
   if (P.bloomOn > 0.5) {
     hdr += textureSampleLevel(bloomTex, samp, uv, 0.0).rgb * P.bloomStrength;
   }
-  hdr = max(hdr, vec3f(0.0)) * P.exposure;
+  hdr = sane(hdr) * P.exposure;
   var c: vec3f;
   if (P.toneMap < 0.5) { c = clamp(hdr, vec3f(0.0), vec3f(1.0)); }
   else if (P.toneMap < 1.5) { c = acesFilmic(hdr); }

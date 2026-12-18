@@ -51,8 +51,25 @@ const ATTRACT_UNITS = UNIT_IDS.filter((u) => u !== 'missileSub' && u !== 'carrie
 const yieldFrame = () => new Promise<void>((r) => requestAnimationFrame(() => r()));
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+const LEVELS: QualityLevel[] = ['low', 'medium', 'high', 'ultra'];
+/** "auto" ceiling learned on this device (a level the GPU could not carry, see {@link GameApp.autoStepDown}). */
+const AUTO_CAP_KEY = 'sw.quality.autoCap';
+/** Seconds of low frame rate at the dynamic-resolution floor before "auto" drops one level. */
+const STEP_DOWN_AFTER = 6;
+
+function autoCap(): QualityLevel | null {
+  try {
+    const v = localStorage.getItem(AUTO_CAP_KEY);
+    return v && (LEVELS as string[]).includes(v) ? (v as QualityLevel) : null;
+  } catch {
+    return null;
+  }
+}
+
 function resolveQuality(level: Settings['quality'], renderer: Renderer): QualitySettings {
-  const lv: QualityLevel = level === 'auto' ? autoQuality(renderer) : level;
+  let lv: QualityLevel = level === 'auto' ? autoQuality(renderer) : level;
+  const cap = level === 'auto' ? autoCap() : null;
+  if (cap && LEVELS.indexOf(cap) < LEVELS.indexOf(lv)) lv = cap;
   return { ...QUALITY_PRESETS[lv] };
 }
 
@@ -419,7 +436,17 @@ export class GameApp {
     };
     document.addEventListener('visibilitychange', onVis);
     const offSettings = settings.subscribe((s, changed) => {
-      if (changed.includes('quality')) this.applyQuality();
+      if (changed.includes('quality')) {
+        // picking "auto" again re-probes from the top
+        if (s.quality === 'auto') {
+          try {
+            localStorage.removeItem(AUTO_CAP_KEY);
+          } catch {
+            /* storage blocked */
+          }
+        }
+        this.applyQuality();
+      }
       if (changed.includes('cameraShake')) this.rig.shakeEnabled = s.cameraShake && !matchMedia('(prefers-reduced-motion: reduce)').matches;
       if (changed.includes('showFps')) this.fpsEl.hidden = !s.showFps;
       if (changed.includes('theme')) applyTheme(s.theme);
@@ -430,6 +457,25 @@ export class GameApp {
       document.removeEventListener('visibilitychange', onVis);
       offSettings();
     });
+  }
+
+  /**
+   * "auto" picked a level this GPU cannot carry even at the lowest dynamic resolution: drop one level and
+   * remember it for this device. An explicitly chosen level is left alone.
+   */
+  private autoStepDown(): void {
+    if (this.opts.capture || this.gpuLost || settings.get().quality !== 'auto') return;
+    const from = this.engine.quality.level as QualityLevel;
+    const i = LEVELS.indexOf(from);
+    if (i <= 0) return;
+    const to = LEVELS[i - 1];
+    try {
+      localStorage.setItem(AUTO_CAP_KEY, to);
+    } catch {
+      /* storage blocked: the cap holds for this session only via the engine level */
+    }
+    telemetry.report('perf', `auto quality ${from} -> ${to}`, { fps: Math.round(this.engine.fps), scale: this.engine.scale });
+    this.applyQuality();
   }
 
   private applyQuality(): void {
@@ -882,6 +928,7 @@ export class GameApp {
       this.fpsEl.textContent = `${this.engine.fps.toFixed(0)} fps · ${s.calls} draws · ${(s.triangles / 1e6).toFixed(2)}M tris · ${s.pixelRatio.toFixed(2)}x`;
     }
     telemetry.frame(this.engine, this.state === 'playing' && !this.paused, this.stage?.id);
+    if (this.engine.struggling > STEP_DOWN_AFTER) this.autoStepDown();
 
     // result screen after the collapse sequence
     if (sim && this.state === 'playing' && sim.result !== 'playing') {

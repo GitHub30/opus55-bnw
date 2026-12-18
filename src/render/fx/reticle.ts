@@ -60,10 +60,10 @@ fn band(r: f32, c: f32, w: f32) -> f32 { let x = (r - c) / w; return exp(-x * x)
   let ph = fract(time * 0.7);
   let pulse = band(r, mix(0.15, 1.0, ph), lw * 2.5) * (1.0 - ph) * 0.7;
   // soft fill + centre pip
-  let fill = smoothstep(1.0, 0.2, r) * 0.07;
+  let fill = (1.0 - smoothstep(0.2, 1.0, r)) * 0.07;
   let pip = band(r, 0.0, 0.05) * 0.8;
   // outer glow skirt
-  let skirt = smoothstep(1.2, 1.0, r) * step(1.0, r) * 0.12;
+  let skirt = (1.0 - smoothstep(1.0, 1.2, r)) * step(1.0, r) * 0.12;
   let k = outer + inner + brackets + pulse + fill + pip + skirt;
   let breathe = 0.85 + 0.15 * sin(time * 4.0);
   // haze dims it with distance like everything else (transmittance only: additive light)
@@ -99,7 +99,9 @@ struct COut {
 @fragment fn fs(in: COut) -> @location(0) vec4f {
   if (clipDiscard(in.wp)) { discard; }
   let time = material.time;
-  let h = in.uv.y;
+  // MSAA evaluates varyings at the pixel centre, which can lie just outside the quad: keep h in 0..1
+  // (pow of a negative base is NaN, and one NaN pixel used to bloom into a white screen)
+  let h = clamp(in.uv.y, 0.0, 1.0);
   let y = h * material.height;
   let ax = abs(in.x);
   // central beam

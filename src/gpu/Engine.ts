@@ -57,6 +57,11 @@ export interface Engine<Q extends EngineQuality = EngineQuality> {
   readonly hdr: RenderTarget;
   readonly scale: number;
   readonly fps: number;
+  /**
+   * Seconds the frame rate has stayed low while dynamic resolution is already at its floor: the level is
+   * too heavy for this GPU (0 while the frame rate is fine or resolution can still drop).
+   */
+  readonly struggling: number;
   readonly running: boolean;
   /** The GPU device was lost (driver reset, GPU process crash): nothing renders until recover(). */
   readonly lost: boolean;
@@ -83,6 +88,10 @@ export interface Engine<Q extends EngineQuality = EngineQuality> {
 }
 
 const SUPERSAMPLE_BUDGET = 3840 * 2160;
+/** Frames the CPU may queue ahead of the GPU (see `inFlight`). */
+const MAX_IN_FLIGHT = 2;
+/** A pending frame older than this is treated as finished (completion lost with the device). */
+const STALL_RESET_MS = 4000;
 
 export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasElement, opts: EngineOptions<Q>): Promise<Engine<Q>> {
   const requestGPU = (): Promise<GPUContext> =>
@@ -173,7 +182,17 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
   let lastFrameMs = 0;
   let holdUntil = 0;
   let prevLong = false;
+  let lowSince = 0;
+  let struggling = 0;
   let lost = false;
+  /**
+   * Frames submitted to the GPU queue that have not finished yet. requestAnimationFrame does not wait for
+   * the GPU: when a frame takes the GPU longer than the display interval, every tick would queue one more
+   * full frame and the backlog grows without bound until the browser declares the page hung. Ticks are
+   * skipped while {@link MAX_IN_FLIGHT} frames are pending, so the CPU never runs ahead of the GPU.
+   */
+  let inFlight = 0;
+  let inFlightSince = 0;
   if (opts.gpu) {
     device.lost.then(() => {
       lost = true;
@@ -182,6 +201,13 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
 
   function frame(now: number): void {
     raf = requestAnimationFrame(frame);
+    if (inFlight >= MAX_IN_FLIGHT && !lost) {
+      // the GPU is still busy: skip this tick (the next rendered frame's dt covers the skipped time, so the
+      // simulation and the adaptive resolution see the real frame time). A completion that never arrives
+      // (a lost device that did not report) must not freeze the loop forever.
+      if (now - inFlightSince < STALL_RESET_MS) return;
+      inFlight = 0;
+    }
     const dtRaw = last ? (now - last) / 1000 : 1 / 60;
     last = now;
     renderFrame(dtRaw);
@@ -202,6 +228,30 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
         resize(cssW, cssH);
       }
     }
+    // below ~36 fps with no resolution left to give
+    if (adaptive && scale <= adaptiveLimits().floor + 1e-3 && emaMs > 28) {
+      if (!lowSince) lowSince = now;
+      struggling = (now - lowSince) / 1000;
+    } else {
+      lowSince = 0;
+      struggling = 0;
+    }
+  }
+
+  function track(): void {
+    if (inFlight === 0) inFlightSince = performance.now();
+    inFlight++;
+    const dev = device;
+    dev.queue.onSubmittedWorkDone().then(
+      () => {
+        if (dev !== device) return;
+        inFlight = Math.max(0, inFlight - 1);
+        inFlightSince = performance.now();
+      },
+      () => {
+        if (dev === device) inFlight = 0;
+      },
+    );
   }
 
   function renderFrame(dtRaw = 1 / 60, draw = true): void {
@@ -224,6 +274,7 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
     const tex = context.getCurrentTexture();
     post.render(renderer.encoder, hdr.gpuColor[0], tex.createView(), format);
     renderer.endFrame();
+    track();
     lastFrameMs = performance.now() - t0;
   }
 
@@ -258,6 +309,9 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
     get fps() {
       return fps;
     },
+    get struggling() {
+      return struggling;
+    },
     get running() {
       return running;
     },
@@ -268,6 +322,8 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
         scale = 1;
         emaMs = 16.7;
         holdUntil = 0;
+        lowSince = 0;
+        struggling = 0;
       }
       applyQuality();
       resize(cssW, cssH);
@@ -333,6 +389,7 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
       post.settings.bloomStrength = bloomStrength;
       hdr = makeHDR(1, 1);
       lost = false;
+      inFlight = 0;
       applyQuality();
       resize(cssW, cssH);
     },

@@ -158,7 +158,7 @@ fn fxHidden() -> POut {
     pos.x += in.a7.z * sin(ph);
     pos.z += in.a7.z * 0.6 * cos(ph * 1.3);
   }
-  let size = mix(in.a3.x, in.a3.y, 1.0 - pow(1.0 - t, in.a6.x));
+  let size = mix(in.a3.x, in.a3.y, 1.0 - pow(max(1.0 - t, 0.0), in.a6.x));
   let rot = in.a3.z + in.a3.w * g;
 
   // fades: fade-in fraction, fade-out from a7.x to the end, erosion grows with life
