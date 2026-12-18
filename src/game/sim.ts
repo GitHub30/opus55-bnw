@@ -2699,7 +2699,7 @@ class Sim implements Simulation {
       u.restT += dt;
       u.vx = 0;
       u.vy = 0;
-      const sink = Math.max(0, u.restT - (WRECK.rest - WRECK.settle)) / WRECK.settle;
+      const sink = Math.min(1, Math.max(0, u.restT - WRECK.rest) / WRECK.settle);
       u.y = rest - sink * sink * (dom === 'surface' ? u.hullTop * 0.5 : dom === 'sub' ? u.subHalfH : 1.5);
       u.pitch *= Math.max(0, 1 - 0.8 * dt);
       if (dom === 'air') u.bank *= Math.max(0, 1 - 0.8 * dt);
@@ -2720,8 +2720,8 @@ class Sim implements Simulation {
     } else {
       // going down: the descent speeds up as the hull floods, the drift dies away
       const under = dom === 'air' ? u.dying - u.waterT : u.dying;
-      const k = clamp(under / WRECK.ramp[dom], 0, 1);
-      const speed = (dom === 'surface' ? 0.25 : 0.8) + (WRECK.sink[dom] - (dom === 'surface' ? 0.25 : 0.8)) * k * k;
+      const sk = WRECK.sink[dom];
+      const speed = Math.min(sk.max, sk.start + sk.accel * under);
       u.spd *= Math.max(0, 1 - (dom === 'air' ? 1.5 : 0.7) * dt);
       if (dom === 'air') u.vx *= Math.max(0, 1 - 1.5 * dt);
       else u.vx = u.spd * u.dir;
@@ -2745,7 +2745,7 @@ class Sim implements Simulation {
     const hi = dom === 'air' ? -AIR_BACK_LIMIT : WORLD.laneMaxX;
     if (u.x < lo) u.x = lo;
     else if (u.x > hi) u.x = hi;
-    if (u.restT >= WRECK.rest || u.dying >= WRECK.maxTime) {
+    if (u.restT >= WRECK.rest + WRECK.settle || u.dying >= WRECK.maxTime) {
       u.removed = true;
       this.unitsDirty = true;
       this.unitMap.delete(u.id);

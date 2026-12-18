@@ -46,8 +46,8 @@ destroy the enemy fortress. Genre: lane-push real-time strategy / tower-siege.
 * Air units fly at y 9–40, subs cruise at y -6 … -20, surface ships ride the waves at y ≈ 0.
 * Scale: 1 unit ≈ 10 m for ships; aircraft drawn ~1.8× real scale for readability.
 * Wrecks (`WRECK` in world.ts): a destroyed ship, sub or aircraft (after falling into the sea) sinks all the
-  way to the seabed (the rendered terrain, passed to the sim as `seabed`), lies there 4 s, settles into the
-  sand and is removed. The camera eases down to follow a wreck when little else needs the frame.
+  way to the seabed (the rendered terrain, passed to the sim as `seabed`) at the pace of the original short
+  sinking animation, lies there 10 s, settles into the sand over 1.5 s and is removed. The camera eases down to follow a wreck when little else needs the frame.
 
 ## Units (13 model ids; 12 buildable + carrier drone)
 | id | domain | tier | role | approx. length (units) |

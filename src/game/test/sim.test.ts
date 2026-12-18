@@ -150,7 +150,7 @@ test('combat: kills are announced, wrecks sink to the seabed and are removed aft
   let restedAt = -1;
   let restY = 0;
   let minY = 0;
-  for (let i = 0; i < 60 * 150 && removedAt < 0; i++) {
+  for (let i = 0; i < 60 * 200 && removedAt < 0; i++) {
     sim.step(SIM_DT);
     const w = sim.getUnit(victim.id);
     if (w && !w.alive) {
@@ -171,7 +171,7 @@ test('combat: kills are announced, wrecks sink to the seabed and are removed aft
   ok(ev.some((e) => e.t === 'damage' && e.unitId === victim.id), 'damage events');
   ok(restedAt > destroyedAt + 2, 'the wreck takes a while to go down');
   ok(restY < seabedAt(-230) + 5 && minY > seabedAt(-230) - 4, `wreck rests on the seabed (y ${restY.toFixed(2)}, floor ${seabedAt(-230).toFixed(2)})`);
-  near(removedAt - restedAt, WRECK.rest, 0.1, 'removed WRECK.rest seconds after reaching the seabed');
+  near(removedAt - restedAt, WRECK.rest + WRECK.settle, 0.1, 'lies WRECK.rest seconds on the seabed, then settles into the sand');
   eq(sim.getUnit(victim.id), undefined, 'getUnit forgets removed units');
   ok(!sim.units.some((u) => u.id === victim.id), 'units list compacted');
 });

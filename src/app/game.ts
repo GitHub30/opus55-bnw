@@ -243,7 +243,7 @@ export class GameApp {
       build: (u) => this.build(u),
       upgrade: (id) => this.upgrade(id),
       special: (id) => this.special(id),
-      togglePause: () => this.togglePause(),
+      togglePause: () => this.gesturePause(),
       cycleSpeed: () => this.setSpeed(this.speed === 3 ? 1 : ((this.speed + 1) as 2 | 3)),
       menu: () => this.togglePause(true),
       isTargeting: () => this.targeting !== null,
@@ -727,7 +727,7 @@ export class GameApp {
         upgrade: (id) => this.upgrade(id),
         special: (id) => this.special(id),
         cancelTargeting: () => this.cancelTargeting(),
-        togglePause: () => this.togglePause(),
+        togglePause: () => this.gesturePause(),
         setSpeed: (s) => this.setSpeed(s),
         jumpCamera: (x) => {
           this.follow = false;
@@ -847,6 +847,18 @@ export class GameApp {
     this.fx?.setReticle(null, 0, false);
   }
 
+  /**
+   * Pause / resume from a player gesture (pause menu Resume, HUD button, hotkey). Resuming goes back to
+   * landscape fullscreen (when "auto fullscreen" is on): leaving fullscreen with Esc / the system back
+   * gesture also pauses, so Resume restores the game view. The fullscreen request is issued synchronously
+   * here, inside the gesture.
+   */
+  private gesturePause(force?: boolean): void {
+    const resuming = this.state === 'playing' && this.paused && !(force ?? !this.paused);
+    if (resuming && !this.gpuLost && settings.get().autoFullscreen && !isFullscreen()) enterGameMode().catch(() => {});
+    this.togglePause(force);
+  }
+
   private togglePause(force?: boolean): void {
     if (this.state !== 'playing') return;
     // no pausing during the collapse sequence after the battle is decided (resuming still works)
@@ -857,7 +869,7 @@ export class GameApp {
     this.cancelTargeting();
     this.hud?.setPaused(this.paused);
     this.menus.showPause(this.paused, {
-      resume: () => this.togglePause(false),
+      resume: () => this.gesturePause(false),
       restart: () => {
         this.menus.showPause(false, NOOP_PAUSE);
         void this.startStage(this.stage?.id ?? 1, this.skirmish ? { skirmish: this.skirmish } : undefined);

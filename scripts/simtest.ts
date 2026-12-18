@@ -92,7 +92,7 @@ class Checker {
             if (lived < WRECK.rest + 1 || lived > WRECK.maxTime + 0.1) this.err(`removed ${e.unitId} after ${lived.toFixed(2)}s`);
             const rested = this.restedAt.get(e.unitId);
             if (rested === undefined) this.err(`wreck ${e.unitId} removed before it reached the seabed`);
-            else if (Math.abs(sim.time - rested - WRECK.rest) > 0.2) this.err(`wreck ${e.unitId} rested ${(sim.time - rested).toFixed(2)}s (WRECK.rest ${WRECK.rest})`);
+            else if (Math.abs(sim.time - rested - WRECK.rest - WRECK.settle) > 0.2) this.err(`wreck ${e.unitId} rested ${(sim.time - rested).toFixed(2)}s (WRECK.rest ${WRECK.rest} + settle ${WRECK.settle})`);
           }
           if (this.removed.has(e.unitId)) this.err(`removed twice ${e.unitId}`);
           this.removed.add(e.unitId);
