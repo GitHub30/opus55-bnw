@@ -374,6 +374,7 @@ export default {
   'toast.lowResources': '补给不足',
   'toast.enemySpecial': '敌方特殊打击：{name}',
   'toast.qualityLowered': '为保持流畅，本次已临时将画质降为“{level}”',
+  'toast.qualityRestored': '画质已恢复为“{level}”',
   'toast.built': '{name}已出航',
 
   // ── 指令失败

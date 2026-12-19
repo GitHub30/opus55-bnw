@@ -375,6 +375,7 @@ export default {
   'toast.lowResources': 'Not enough supply',
   'toast.enemySpecial': 'Enemy special: {name}',
   'toast.qualityLowered': 'Graphics lowered to {level} for this session to keep the game smooth',
+  'toast.qualityRestored': 'Graphics back to {level}',
   'toast.built': '{name} launched',
 
   // ── command failures

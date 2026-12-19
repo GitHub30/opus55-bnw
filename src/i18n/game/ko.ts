@@ -374,6 +374,7 @@ export default {
   'toast.lowResources': '보급이 부족합니다',
   'toast.enemySpecial': '적 특수 공격: {name}',
   'toast.qualityLowered': '원활한 플레이를 위해 이번에는 화질을 \'{level}\'(으)로 낮췄습니다',
+  'toast.qualityRestored': '화질을 \'{level}\'(으)로 되돌렸습니다',
   'toast.built': '{name} 출항',
 
   // ── 명령 실패

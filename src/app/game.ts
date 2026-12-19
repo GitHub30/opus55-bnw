@@ -68,10 +68,18 @@ function autoCap(): QualityLevel | null {
 }
 
 /**
- * Level a GPU freeze / steady low frame rate capped an explicitly chosen quality to. Module state, so it
- * holds for the whole page load: leaving to the title page and back makes a new GameApp.
+ * Steps an explicitly chosen quality was lowered by on this page load (oldest first), each with the frame
+ * rate at the level it left. Module state, so it survives leaving to the title page (a new GameApp).
  */
-let pageCap: QualityLevel | null = null;
+const capSteps: { from: QualityLevel; dropFps: number; lowFps?: number }[] = [];
+/** Raises that were followed by another drop within {@link RESTORE_FAIL_MS}; at 2 the cap stays put. */
+let restoreFails = 0;
+let lastRestoreAt = 0;
+
+function pageCap(): QualityLevel | null {
+  const top = capSteps[capSteps.length - 1];
+  return top ? LEVELS[LEVELS.indexOf(top.from) - 1] : null;
+}
 
 function resolveQuality(level: Settings['quality'], renderer: Renderer, sessionCap: QualityLevel | null = null): QualitySettings {
   let lv: QualityLevel = level === 'auto' ? autoQuality(renderer) : level;
@@ -85,8 +93,20 @@ const FREEZE_MS = 1000;
 const QUALITY_GRACE_MS = 20000;
 /** Freeze reports per page load. */
 const MAX_FREEZE_REPORTS = 6;
-/** Below this (at the dynamic-resolution floor) even an explicitly chosen level drops one step for the session. */
-const EXPLICIT_MIN_FPS = 24;
+/**
+ * A level the player chose drops one step only below this frame rate, held for {@link EXPLICIT_SLOW_S}
+ * seconds with the resolution already at its floor (or after two GPU freezes within a minute).
+ */
+const EXPLICIT_MIN_FPS = 16;
+const EXPLICIT_SLOW_S = 10;
+/**
+ * …and comes back once the chosen level is predicted to run at this rate or more for
+ * {@link RESTORE_HOLD_S} seconds. The prediction scales the current rate by what the drop gained, so a
+ * lighter level running fast right after the drop does not bounce straight back.
+ */
+const RESTORE_FPS = 18;
+const RESTORE_HOLD_S = 10;
+const RESTORE_FAIL_MS = 60000;
 
 export interface GameAppOptions {
   root: HTMLElement;
@@ -166,6 +186,12 @@ export class GameApp {
   private qualityAt = 0;
   private visibleAt = 0;
   private freezeReports = 0;
+  /** Since when (performance.now(), 0 = not) a chosen level has run below EXPLICIT_MIN_FPS at the resolution floor. */
+  private slowFor = 0;
+  /** Since when the capped chosen level has been predicted to run fine again. */
+  private restoreHold = 0;
+  /** GPU freezes outside the grace period (performance.now()), for the two-in-a-minute rule. */
+  private gpuFreezes: number[] = [];
   private pendingFreeze: { ms: number; gpuMs: number } | null = null;
   /** Last few gameplay events, attached to freeze reports (what was happening when it froze). */
   private recentEvents: string[] = [];
@@ -240,7 +266,7 @@ export class GameApp {
     telemetry.setContext({ renderer: 'webgpu', adapter: { ...this.engine.gpu.info } });
     const quality = this.opts.capture
       ? { ...QUALITY_PRESETS[this.opts.capture.quality] }
-      : resolveQuality(settings.get().quality, this.engine.renderer, pageCap);
+      : resolveQuality(settings.get().quality, this.engine.renderer, pageCap());
     this.engine.setQuality(quality);
     this.rig = new CameraRig(this.engine.camera);
     this.rig.shakeEnabled = settings.get().cameraShake && !matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -470,7 +496,8 @@ export class GameApp {
     document.addEventListener('visibilitychange', onVis);
     const offSettings = settings.subscribe((s, changed) => {
       if (changed.includes('quality')) {
-        pageCap = null;
+        capSteps.length = 0;
+        restoreFails = 0;
         // picking "auto" again re-probes from the top
         if (s.quality === 'auto') {
           try {
@@ -512,8 +539,12 @@ export class GameApp {
         /* storage blocked: the cap holds for this session only via the engine level */
       }
     } else {
-      pageCap = to;
+      if (lastRestoreAt && performance.now() - lastRestoreAt < RESTORE_FAIL_MS) restoreFails++;
+      lastRestoreAt = 0;
+      capSteps.push({ from, dropFps: this.engine.fps });
     }
+    this.slowFor = 0;
+    this.restoreHold = 0;
     telemetry.report('perf', `${auto ? 'auto' : 'chosen'} quality ${from} -> ${to} (${reason})`, { fps: Math.round(this.engine.fps), scale: this.engine.scale });
     this.applyQuality();
     if (!auto && this.state === 'playing') this.hud?.toast(t('toast.qualityLowered', { level: t(`settings.q.${to}`) }), 'info');
@@ -521,7 +552,7 @@ export class GameApp {
 
   private applyQuality(): void {
     if (this.opts.capture) return;
-    const q = resolveQuality(settings.get().quality, this.engine.renderer, pageCap);
+    const q = resolveQuality(settings.get().quality, this.engine.renderer, pageCap());
     this.qualityAt = performance.now();
     this.engine.setQuality(q);
     // while the GL context is lost the world is rebuilt from engine.quality on restore
@@ -754,6 +785,15 @@ export class GameApp {
     this.resultShown = false;
     this.resultAt = 0;
     this.speed = settings.get().speed;
+    // each stage tries the chosen level again, unless raising it already failed twice on this page
+    if (capSteps.length && restoreFails < 2 && settings.get().quality !== 'auto') {
+      capSteps.length = 0;
+      lastRestoreAt = performance.now();
+      this.applyQuality();
+    }
+    this.slowFor = 0;
+    this.restoreHold = 0;
+    this.gpuFreezes = [];
     // a new sea / sky preset brings new materials: build their pipelines behind the loading screen
     await this.warmShaders();
     if (this.disposed || !this.sim || this.stage !== def) return;
@@ -969,7 +1009,15 @@ export class GameApp {
           recent: this.recentEvents.join(' '),
         });
       }
-      if (gpu && performance.now() - this.qualityAt > QUALITY_GRACE_MS) this.stepDown('freeze');
+      const now = performance.now();
+      if (gpu && now - this.qualityAt > QUALITY_GRACE_MS) {
+        this.gpuFreezes = this.gpuFreezes.filter((t) => now - t < 60000);
+        this.gpuFreezes.push(now);
+        if (settings.get().quality === 'auto' || this.gpuFreezes.length >= 2) {
+          this.gpuFreezes = [];
+          this.stepDown('freeze');
+        }
+      }
     }
     const now = performance.now();
     if (
@@ -982,6 +1030,55 @@ export class GameApp {
     ) {
       this.pendingFreeze = { ms: gapMs, gpuMs };
     }
+  }
+
+  /**
+   * "auto" gives up a level below ~36 fps at the resolution floor. A level the player chose is kept as long
+   * as it is playable (16 fps), and once lowered it is raised again when the load allows.
+   */
+  private watchQuality(): void {
+    if (this.opts.capture || this.gpuLost) return;
+    const e = this.engine;
+    if (settings.get().quality === 'auto') {
+      if (e.struggling > STEP_DOWN_AFTER) this.stepDown('slow');
+      return;
+    }
+    const active = this.state === 'playing' && !this.paused && document.visibilityState === 'visible';
+    if (!active) {
+      this.slowFor = 0;
+      this.restoreHold = 0;
+      return;
+    }
+    const now = performance.now();
+    this.slowFor = e.struggling > 0 && e.fps < EXPLICIT_MIN_FPS ? this.slowFor || now : 0;
+    if (this.slowFor && now - this.slowFor > EXPLICIT_SLOW_S * 1000) {
+      this.stepDown('slow');
+      return;
+    }
+    const top = capSteps[capSteps.length - 1];
+    const since = now - this.qualityAt;
+    // what the drop gained: the lower level's rate a few seconds in, under the load that caused the drop
+    if (top && top.lowFps === undefined && since > 5000) top.lowFps = e.fps;
+    if (!top || top.lowFps === undefined || restoreFails >= 2 || since < 15000) {
+      this.restoreHold = 0;
+      return;
+    }
+    const gain = Math.min(4, Math.max(1, top.lowFps / Math.max(1, top.dropFps)));
+    const predicted = e.fps / gain;
+    this.restoreHold = predicted >= RESTORE_FPS * (1 + 0.25 * restoreFails) ? this.restoreHold || now : 0;
+    if (this.restoreHold && now - this.restoreHold >= RESTORE_HOLD_S * 1000) this.raiseQuality(Math.round(predicted));
+  }
+
+  /** Undo the latest drop of a chosen level (a drop again within a minute counts as a failed raise). */
+  private raiseQuality(predictedFps: number): void {
+    const top = capSteps.pop();
+    if (!top) return;
+    lastRestoreAt = performance.now();
+    this.restoreHold = 0;
+    this.slowFor = 0;
+    telemetry.report('perf', `chosen quality ${this.engine.quality.level} -> ${top.from} (restore)`, { fps: Math.round(this.engine.fps), predicted: predictedFps, scale: this.engine.scale });
+    this.applyQuality();
+    if (this.state === 'playing') this.hud?.toast(t('toast.qualityRestored', { level: t(`settings.q.${top.from}`) }), 'info');
   }
 
   private frame(f: { time: number; dt: number; gapMs: number; camera: PerspectiveCamera }): void {
@@ -1035,8 +1132,7 @@ export class GameApp {
     }
     telemetry.frame(this.engine, this.state === 'playing' && !this.paused, this.stage?.id);
     this.watchFreezes(f.gapMs);
-    // "auto" also gives up a level below ~36 fps; a level the player chose only when it is really slow
-    if (this.engine.struggling > STEP_DOWN_AFTER && (settings.get().quality === 'auto' || this.engine.fps < EXPLICIT_MIN_FPS)) this.stepDown('slow');
+    this.watchQuality();
 
     // result screen after the collapse sequence
     if (sim && this.state === 'playing' && sim.result !== 'playing') {

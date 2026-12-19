@@ -375,6 +375,7 @@ export default {
   'toast.lowResources': 'Không đủ quân nhu',
   'toast.enemySpecial': 'Đòn đặc biệt của địch: {name}',
   'toast.qualityLowered': 'Đã tạm hạ đồ họa xuống “{level}” để game chạy mượt',
+  'toast.qualityRestored': 'Đã khôi phục đồ họa về “{level}”',
   'toast.built': '{name} đã hạ thủy',
 
   // ── lệnh thất bại

@@ -374,6 +374,7 @@ export default {
   'toast.lowResources': '物資が足りません',
   'toast.enemySpecial': '敵の特殊攻撃：{name}',
   'toast.qualityLowered': '動作を安定させるため、画質を一時的に「{level}」に下げました',
+  'toast.qualityRestored': '画質を「{level}」に戻しました',
   'toast.built': '{name}が出撃',
 
   // ── コマンド失敗
