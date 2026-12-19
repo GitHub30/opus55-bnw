@@ -237,8 +237,11 @@ export class Renderer {
    * behind a loading screen, where everything must draw at once; on during play.
    */
   asyncPipelines = false;
-  /** Also build each 4x MSAA pipeline's single-sample twin in the background (a quality step down needs it). */
-  warmSingleSample = false;
+  /**
+   * Sample counts a quality change may switch the main view to: each new color pipeline's twins at these
+   * counts are built in the background (e.g. [1] lets Ultra drop MSAA, [1, 4] also lets a lower level rise).
+   */
+  warmSamples: number[] = [];
   private readonly pendingPipelines = new Map<string, Promise<void>>();
   /** Screen-space ambient occlusion (main view; render with `ao: true`). */
   get ao(): AOSettings {
@@ -986,10 +989,8 @@ export class Renderer {
     let p = prog.pipelines.get(key);
     if (p) return p;
     const desc = this.pipelineDesc(prog, binding, m, pass, colorFormats, depthFormat, samples, side, blend);
-    // a 4x MSAA pipeline's single-sample twin is what a quality step down needs next: build it off the queue now
-    if (samples === 4 && this.warmSingleSample && pass === 'color') {
-      this.queuePipeline(prog, keyFor(1), { ...desc, multisample: { count: 1 } });
-    }
+    // the twins a quality change needs next (MSAA on / off): build them off the queue now
+    if (pass === 'color') for (const n of this.warmSamples) if (n !== samples) this.queuePipeline(prog, keyFor(n), { ...desc, multisample: { count: n } });
     if (this.asyncPipelines) {
       // compiling on the queue would stall the GPU (seconds on some phones): skip this draw until it is built
       this.queuePipeline(prog, key, desc);
@@ -1350,15 +1351,18 @@ export class Renderer {
       pipe = this.device.createRenderPipeline(this.depthCopyDesc(samples));
       this.depthCopy.set(key, pipe);
     }
-    if (samples > 1 && this.warmSingleSample && !this.depthCopy.has('single') && !this.pendingPipelines.has('depthcopy')) {
+    for (const n of this.warmSamples) {
+      const k = n > 1 ? 'msaa' : 'single';
+      const pk = `depthcopy-${k}`;
+      if (this.depthCopy.has(k) || this.pendingPipelines.has(pk)) continue;
       const job = this.device
-        .createRenderPipelineAsync(this.depthCopyDesc(1))
+        .createRenderPipelineAsync(this.depthCopyDesc(n))
         .then((p) => {
-          if (!this.depthCopy.has('single')) this.depthCopy.set('single', p);
+          if (!this.depthCopy.has(k)) this.depthCopy.set(k, p);
         })
         .catch(() => {})
-        .finally(() => this.pendingPipelines.delete('depthcopy'));
-      this.pendingPipelines.set('depthcopy', job);
+        .finally(() => this.pendingPipelines.delete(pk));
+      this.pendingPipelines.set(pk, job);
     }
     const bg = this.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: depth.createView({ aspect: 'depth-only' }) }] });
     const pass = encoder.beginRenderPass({ label: 'depthcopy', colorAttachments: [{ view: this.sceneDepth!.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }] });
@@ -1414,6 +1418,11 @@ export class Renderer {
     await this.device.queue.onSubmittedWorkDone();
     // async mode skipped those draws: wait for them (background twins are left to finish on their own)
     if (this.asyncPipelines) await this.pipelinesReady();
+  }
+
+  /** Pipelines still being built off the queue. */
+  get pendingPipelineCount(): number {
+    return this.pendingPipelines.size;
   }
 
   /** Resolves once every pipeline queued so far (async mode, single-sample twins) is built. */

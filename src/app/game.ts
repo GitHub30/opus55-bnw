@@ -53,37 +53,59 @@ const yieldFrame = () => new Promise<void>((r) => requestAnimationFrame(() => r(
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 const LEVELS: QualityLevel[] = ['low', 'medium', 'high', 'ultra'];
-/** "auto" ceiling learned on this device (a level the GPU could not carry, see {@link GameApp.stepDown}). */
-const AUTO_CAP_KEY = 'sw.quality.autoCap';
-/** Seconds of low frame rate at the dynamic-resolution floor before "auto" drops one level. */
-const STEP_DOWN_AFTER = 6;
+/** Level "auto" settled on for this device: raised and lowered with the frame rate (key name kept from when it only went down). */
+const AUTO_LEVEL_KEY = 'sw.quality.autoCap';
 
-function autoCap(): QualityLevel | null {
+function storedAutoLevel(): QualityLevel | null {
   try {
-    const v = localStorage.getItem(AUTO_CAP_KEY);
+    const v = localStorage.getItem(AUTO_LEVEL_KEY);
     return v && (LEVELS as string[]).includes(v) ? (v as QualityLevel) : null;
   } catch {
     return null;
   }
 }
 
-/**
- * Steps an explicitly chosen quality was lowered by on this page load (oldest first), each with the frame
- * rate at the level it left. Module state, so it survives leaving to the title page (a new GameApp).
- */
-const capSteps: { from: QualityLevel; dropFps: number; lowFps?: number }[] = [];
-/** Raises that were followed by another drop within {@link RESTORE_FAIL_MS}; at 2 the cap stays put. */
-let restoreFails = 0;
-let lastRestoreAt = 0;
-
-function pageCap(): QualityLevel | null {
-  const top = capSteps[capSteps.length - 1];
-  return top ? LEVELS[LEVELS.indexOf(top.from) - 1] : null;
+function storeAutoLevel(lv: QualityLevel | null): void {
+  try {
+    if (lv) localStorage.setItem(AUTO_LEVEL_KEY, lv);
+    else localStorage.removeItem(AUTO_LEVEL_KEY);
+  } catch {
+    /* storage blocked: the level holds for this page load through the engine */
+  }
 }
 
-function resolveQuality(level: Settings['quality'], renderer: Renderer, sessionCap: QualityLevel | null = null): QualitySettings {
-  let lv: QualityLevel = level === 'auto' ? autoQuality(renderer) : level;
-  for (const cap of [level === 'auto' ? autoCap() : null, sessionCap]) if (cap && LEVELS.indexOf(cap) < LEVELS.indexOf(lv)) lv = cap;
+/**
+ * Frame-rate rules. A level drops one step after `slowS` seconds below `minFps` with the resolution already
+ * at its floor, and rises one step once the level above is predicted to run at `raiseFps` or more for
+ * {@link RAISE_HOLD_S} seconds. "auto" aims for the best look at 20 fps and may rise to Ultra; a level the
+ * player chose is kept while playable and only ever comes back up to that level.
+ */
+const RULES = {
+  auto: { minFps: 20, slowS: 6, raiseFps: 23 },
+  chosen: { minFps: 16, slowS: 10, raiseFps: 18 },
+} as const;
+const RAISE_HOLD_S = 10;
+/** A drop this soon after a raise means the raise failed: the bar for that level goes up, and after two it stays below. */
+const RAISE_FAIL_MS = 60000;
+/** Typical fps(level below) ÷ fps(level): what a raise is expected to cost until a drop on this device measured it. */
+const DEFAULT_GAIN: Record<QualityLevel, number> = { low: 1, medium: 1.3, high: 1.4, ultra: 1.6 };
+
+/** Quality tuning for this page load. Module state, so it survives leaving to the title page (a new GameApp). */
+const tuning = {
+  /** Level an explicitly chosen quality is held at for now (null: the chosen level itself). */
+  cap: null as QualityLevel | null,
+  /** Measured fps(level below) ÷ fps(level) on this device. */
+  gain: {} as Partial<Record<QualityLevel, number>>,
+  /** Failed raises per level. */
+  fails: {} as Partial<Record<QualityLevel, number>>,
+  lastRaise: null as { to: QualityLevel; at: number } | null,
+  /** Just dropped from this level at this frame rate: 5 s in, the lower level's rate gives the gain. */
+  drop: null as { from: QualityLevel; fps: number; at: number } | null,
+};
+
+function resolveQuality(level: Settings['quality'], renderer: Renderer, cap: QualityLevel | null = tuning.cap): QualitySettings {
+  let lv: QualityLevel = level === 'auto' ? (storedAutoLevel() ?? autoQuality(renderer)) : level;
+  if (level !== 'auto' && cap && LEVELS.indexOf(cap) < LEVELS.indexOf(lv)) lv = cap;
   return { ...QUALITY_PRESETS[lv] };
 }
 
@@ -93,21 +115,6 @@ const FREEZE_MS = 1000;
 const QUALITY_GRACE_MS = 20000;
 /** Freeze reports per page load. */
 const MAX_FREEZE_REPORTS = 6;
-/**
- * A level the player chose drops one step only below this frame rate, held for {@link EXPLICIT_SLOW_S}
- * seconds with the resolution already at its floor (or after two GPU freezes within a minute).
- */
-const EXPLICIT_MIN_FPS = 16;
-const EXPLICIT_SLOW_S = 10;
-/**
- * …and comes back once the chosen level is predicted to run at this rate or more for
- * {@link RESTORE_HOLD_S} seconds. The prediction scales the current rate by what the drop gained, so a
- * lighter level running fast right after the drop does not bounce straight back.
- */
-const RESTORE_FPS = 18;
-const RESTORE_HOLD_S = 10;
-const RESTORE_FAIL_MS = 60000;
-
 export interface GameAppOptions {
   root: HTMLElement;
   onExit(): void;
@@ -186,10 +193,10 @@ export class GameApp {
   private qualityAt = 0;
   private visibleAt = 0;
   private freezeReports = 0;
-  /** Since when (performance.now(), 0 = not) a chosen level has run below EXPLICIT_MIN_FPS at the resolution floor. */
+  /** Since when (performance.now(), 0 = not) the frame rate has been below the rule's minimum at the resolution floor. */
   private slowFor = 0;
-  /** Since when the capped chosen level has been predicted to run fine again. */
-  private restoreHold = 0;
+  /** Since when the level above has been predicted to run fine. */
+  private raiseHold = 0;
   /** GPU freezes outside the grace period (performance.now()), for the two-in-a-minute rule. */
   private gpuFreezes: number[] = [];
   private pendingFreeze: { ms: number; gpuMs: number } | null = null;
@@ -266,7 +273,7 @@ export class GameApp {
     telemetry.setContext({ renderer: 'webgpu', adapter: { ...this.engine.gpu.info } });
     const quality = this.opts.capture
       ? { ...QUALITY_PRESETS[this.opts.capture.quality] }
-      : resolveQuality(settings.get().quality, this.engine.renderer, pageCap());
+      : resolveQuality(settings.get().quality, this.engine.renderer);
     this.engine.setQuality(quality);
     this.rig = new CameraRig(this.engine.camera);
     this.rig.shakeEnabled = settings.get().cameraShake && !matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -447,7 +454,7 @@ export class GameApp {
     // behind the loading screen everything must draw at once; during play a missing pipeline is built off
     // the GPU queue and its draw skipped meanwhile (compiling on the queue froze Mali phones for seconds)
     r.asyncPipelines = false;
-    r.warmSingleSample = !this.opts.capture;
+    this.warmTwins();
     void this.engine.post.warm(this.engine.gpu.preferredFormat);
     try {
       await Promise.race([r.compile(this.engine.scene, this.engine.camera, this.engine.hdr), giveUp]);
@@ -496,17 +503,14 @@ export class GameApp {
     document.addEventListener('visibilitychange', onVis);
     const offSettings = settings.subscribe((s, changed) => {
       if (changed.includes('quality')) {
-        capSteps.length = 0;
-        restoreFails = 0;
-        // picking "auto" again re-probes from the top
-        if (s.quality === 'auto') {
-          try {
-            localStorage.removeItem(AUTO_CAP_KEY);
-          } catch {
-            /* storage blocked */
-          }
-        }
+        tuning.cap = null;
+        tuning.fails = {};
+        tuning.lastRaise = null;
+        tuning.drop = null;
+        // picking "auto" again starts over from this device's first guess
+        if (s.quality === 'auto') storeAutoLevel(null);
         this.applyQuality();
+        this.warmTwins();
       }
       if (changed.includes('cameraShake')) this.rig.shakeEnabled = s.cameraShake && !matchMedia('(prefers-reduced-motion: reduce)').matches;
       if (changed.includes('showFps')) this.fpsEl.hidden = !s.showFps;
@@ -522,8 +526,8 @@ export class GameApp {
 
   /**
    * The current level is more than this GPU can carry: frame rate stays low with dynamic resolution at its
-   * floor, or the GPU froze the game. Drop one level. "auto" remembers the ceiling on this device; an explicitly
-   * chosen level is capped for this page load only (the setting is kept) and the player is told once.
+   * floor, or the GPU froze the game. Drop one level: "auto" remembers it on this device; an explicitly
+   * chosen level is held lower for now (the setting is kept) and the player is told.
    */
   private stepDown(reason: 'slow' | 'freeze'): void {
     if (this.opts.capture || this.gpuLost) return;
@@ -532,29 +536,56 @@ export class GameApp {
     if (i <= 0) return;
     const to = LEVELS[i - 1];
     const auto = settings.get().quality === 'auto';
-    if (auto) {
-      try {
-        localStorage.setItem(AUTO_CAP_KEY, to);
-      } catch {
-        /* storage blocked: the cap holds for this session only via the engine level */
-      }
-    } else {
-      if (lastRestoreAt && performance.now() - lastRestoreAt < RESTORE_FAIL_MS) restoreFails++;
-      lastRestoreAt = 0;
-      capSteps.push({ from, dropFps: this.engine.fps });
-    }
+    const now = performance.now();
+    const lr = tuning.lastRaise;
+    if (lr && lr.to === from && now - lr.at < RAISE_FAIL_MS) tuning.fails[from] = (tuning.fails[from] ?? 0) + 1;
+    tuning.lastRaise = null;
+    tuning.drop = { from, fps: this.engine.fps, at: now };
+    if (auto) storeAutoLevel(to);
+    else tuning.cap = to;
     this.slowFor = 0;
-    this.restoreHold = 0;
+    this.raiseHold = 0;
     telemetry.report('perf', `${auto ? 'auto' : 'chosen'} quality ${from} -> ${to} (${reason})`, { fps: Math.round(this.engine.fps), scale: this.engine.scale });
     this.applyQuality();
     if (!auto && this.state === 'playing') this.hud?.toast(t('toast.qualityLowered', { level: t(`settings.q.${to}`) }), 'info');
   }
 
+  /** One level up: the load allows it (see {@link watchQuality}). */
+  private raiseQuality(to: QualityLevel, predictedFps: number): void {
+    const from = this.engine.quality.level;
+    const auto = settings.get().quality === 'auto';
+    tuning.lastRaise = { to, at: performance.now() };
+    if (auto) storeAutoLevel(to);
+    else tuning.cap = to === settings.get().quality ? null : to;
+    this.raiseHold = 0;
+    this.slowFor = 0;
+    telemetry.report('perf', `${auto ? 'auto' : 'chosen'} quality ${from} -> ${to} (raise)`, { fps: Math.round(this.engine.fps), predicted: predictedFps, scale: this.engine.scale });
+    this.applyQuality();
+    if (!auto && this.state === 'playing') this.hud?.toast(t('toast.qualityRestored', { level: t(`settings.q.${to}`) }), 'info');
+  }
+
+  /**
+   * Sample counts the main view may switch to from here: MSAA off (Ultra dropping) and, when a raise to
+   * Ultra is possible, MSAA on. Their pipeline twins build in the background so the switch draws at once.
+   */
+  private warmTwins(): void {
+    const r = this.engine.renderer;
+    if (this.opts.capture) {
+      r.warmSamples = [];
+      return;
+    }
+    const q = settings.get().quality;
+    const lv = this.engine.quality.level as QualityLevel;
+    const canReachUltra = q === 'ultra' || (q === 'auto' && LEVELS.indexOf(lv) >= LEVELS.indexOf('medium'));
+    r.warmSamples = canReachUltra ? [1, 4] : [1];
+  }
+
   private applyQuality(): void {
     if (this.opts.capture) return;
-    const q = resolveQuality(settings.get().quality, this.engine.renderer, pageCap());
+    const q = resolveQuality(settings.get().quality, this.engine.renderer);
     this.qualityAt = performance.now();
     this.engine.setQuality(q);
+    this.warmTwins();
     // while the GL context is lost the world is rebuilt from engine.quality on restore
     if (this.gpuLost || !this.env) return;
     this.env.setQuality(q);
@@ -786,13 +817,15 @@ export class GameApp {
     this.resultAt = 0;
     this.speed = settings.get().speed;
     // each stage tries the chosen level again, unless raising it already failed twice on this page
-    if (capSteps.length && restoreFails < 2 && settings.get().quality !== 'auto') {
-      capSteps.length = 0;
-      lastRestoreAt = performance.now();
+    const chosen = settings.get().quality;
+    if (chosen !== 'auto' && tuning.cap && (tuning.fails[chosen] ?? 0) < 2) {
+      tuning.cap = null;
+      tuning.drop = null;
+      tuning.lastRaise = { to: chosen, at: performance.now() };
       this.applyQuality();
     }
     this.slowFor = 0;
-    this.restoreHold = 0;
+    this.raiseHold = 0;
     this.gpuFreezes = [];
     // a new sea / sky preset brings new materials: build their pipelines behind the loading screen
     await this.warmShaders();
@@ -1011,6 +1044,7 @@ export class GameApp {
       }
       const now = performance.now();
       if (gpu && now - this.qualityAt > QUALITY_GRACE_MS) {
+        // "auto" gives up a level on one GPU freeze, a chosen level on two within a minute
         this.gpuFreezes = this.gpuFreezes.filter((t) => now - t < 60000);
         this.gpuFreezes.push(now);
         if (settings.get().quality === 'auto' || this.gpuFreezes.length >= 2) {
@@ -1033,52 +1067,44 @@ export class GameApp {
   }
 
   /**
-   * "auto" gives up a level below ~36 fps at the resolution floor. A level the player chose is kept as long
-   * as it is playable (16 fps), and once lowered it is raised again when the load allows.
+   * Drop a level when the frame rate stays below the rule's minimum at the resolution floor; raise one when
+   * the level above is predicted to hold the rule's raise rate (current rate ÷ that level's cost, measured
+   * on a drop or a typical figure), and its pipelines are already built.
    */
   private watchQuality(): void {
     if (this.opts.capture || this.gpuLost) return;
     const e = this.engine;
-    if (settings.get().quality === 'auto') {
-      if (e.struggling > STEP_DOWN_AFTER) this.stepDown('slow');
-      return;
-    }
     const active = this.state === 'playing' && !this.paused && document.visibilityState === 'visible';
     if (!active) {
       this.slowFor = 0;
-      this.restoreHold = 0;
+      this.raiseHold = 0;
       return;
     }
+    const q = settings.get().quality;
+    const rule = q === 'auto' ? RULES.auto : RULES.chosen;
+    const lv = e.quality.level as QualityLevel;
     const now = performance.now();
-    this.slowFor = e.struggling > 0 && e.fps < EXPLICIT_MIN_FPS ? this.slowFor || now : 0;
-    if (this.slowFor && now - this.slowFor > EXPLICIT_SLOW_S * 1000) {
+    const d = tuning.drop;
+    if (d && now - d.at > 5000) {
+      // what the drop gained, under the load that caused it
+      if (LEVELS.indexOf(d.from) === LEVELS.indexOf(lv) + 1) tuning.gain[d.from] = Math.min(4, Math.max(1, e.fps / Math.max(1, d.fps)));
+      tuning.drop = null;
+    }
+    this.slowFor = e.struggling > 0 && e.fps < rule.minFps ? this.slowFor || now : 0;
+    if (this.slowFor && now - this.slowFor > rule.slowS * 1000) {
       this.stepDown('slow');
       return;
     }
-    const top = capSteps[capSteps.length - 1];
-    const since = now - this.qualityAt;
-    // what the drop gained: the lower level's rate a few seconds in, under the load that caused the drop
-    if (top && top.lowFps === undefined && since > 5000) top.lowFps = e.fps;
-    if (!top || top.lowFps === undefined || restoreFails >= 2 || since < 15000) {
-      this.restoreHold = 0;
+    const ceiling: QualityLevel = q === 'auto' ? 'ultra' : q;
+    const next = LEVELS[LEVELS.indexOf(lv) + 1];
+    const fails = next ? (tuning.fails[next] ?? 0) : 0;
+    if (!next || LEVELS.indexOf(next) > LEVELS.indexOf(ceiling) || fails >= 2 || tuning.drop || now - this.qualityAt < 15000 || e.renderer.pendingPipelineCount > 0) {
+      this.raiseHold = 0;
       return;
     }
-    const gain = Math.min(4, Math.max(1, top.lowFps / Math.max(1, top.dropFps)));
-    const predicted = e.fps / gain;
-    this.restoreHold = predicted >= RESTORE_FPS * (1 + 0.25 * restoreFails) ? this.restoreHold || now : 0;
-    if (this.restoreHold && now - this.restoreHold >= RESTORE_HOLD_S * 1000) this.raiseQuality(Math.round(predicted));
-  }
-
-  /** Undo the latest drop of a chosen level (a drop again within a minute counts as a failed raise). */
-  private raiseQuality(predictedFps: number): void {
-    const top = capSteps.pop();
-    if (!top) return;
-    lastRestoreAt = performance.now();
-    this.restoreHold = 0;
-    this.slowFor = 0;
-    telemetry.report('perf', `chosen quality ${this.engine.quality.level} -> ${top.from} (restore)`, { fps: Math.round(this.engine.fps), predicted: predictedFps, scale: this.engine.scale });
-    this.applyQuality();
-    if (this.state === 'playing') this.hud?.toast(t('toast.qualityRestored', { level: t(`settings.q.${top.from}`) }), 'info');
+    const predicted = e.fps / (tuning.gain[next] ?? DEFAULT_GAIN[next]);
+    this.raiseHold = predicted >= rule.raiseFps * (1 + 0.25 * fails) ? this.raiseHold || now : 0;
+    if (this.raiseHold && now - this.raiseHold >= RAISE_HOLD_S * 1000) this.raiseQuality(next, Math.round(predicted));
   }
 
   private frame(f: { time: number; dt: number; gapMs: number; camera: PerspectiveCamera }): void {
