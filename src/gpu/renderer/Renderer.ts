@@ -231,6 +231,15 @@ export class Renderer {
   readonly resources: Resources;
   readonly ibl: IBL;
   readonly info: RenderInfo = { calls: 0, triangles: 0, instances: 0, pipelines: 0, views: 0 };
+  /**
+   * Build missing pipelines with createRenderPipelineAsync and skip their draws until ready, instead of
+   * compiling on the GPU queue (which freezes the frame: seconds on some Mali phones). Off while warming up
+   * behind a loading screen, where everything must draw at once; on during play.
+   */
+  asyncPipelines = false;
+  /** Also build each 4x MSAA pipeline's single-sample twin in the background (a quality step down needs it). */
+  warmSingleSample = false;
+  private readonly pendingPipelines = new Map<string, Promise<void>>();
   /** Screen-space ambient occlusion (main view; render with `ao: true`). */
   get ao(): AOSettings {
     return this.ssao.settings;
@@ -958,22 +967,75 @@ export class Renderer {
   ): GPURenderPipeline | null {
     const blend = pass === 'color' ? blendState(m) : undefined;
     const side = pass === 'shadow' ? (m.shadowSide ?? 2) : m.side;
-    const key = [
-      binding.key,
-      pass,
-      colorFormats.join(','),
-      depthFormat,
-      samples,
-      side,
-      JSON.stringify(blend ?? 0),
-      m.depthTest ? 1 : 0,
-      m.depthWrite ? 1 : 0,
-      m.depthFunc,
-      m.colorWrite ? 1 : 0,
-      m.polygonOffset ? `${m.polygonOffsetFactor}/${m.polygonOffsetUnits}` : '',
-    ].join('|');
+    const keyFor = (n: number): string =>
+      [
+        binding.key,
+        pass,
+        colorFormats.join(','),
+        depthFormat,
+        n,
+        side,
+        JSON.stringify(blend ?? 0),
+        m.depthTest ? 1 : 0,
+        m.depthWrite ? 1 : 0,
+        m.depthFunc,
+        m.colorWrite ? 1 : 0,
+        m.polygonOffset ? `${m.polygonOffsetFactor}/${m.polygonOffsetUnits}` : '',
+      ].join('|');
+    const key = keyFor(samples);
     let p = prog.pipelines.get(key);
     if (p) return p;
+    const desc = this.pipelineDesc(prog, binding, m, pass, colorFormats, depthFormat, samples, side, blend);
+    // a 4x MSAA pipeline's single-sample twin is what a quality step down needs next: build it off the queue now
+    if (samples === 4 && this.warmSingleSample && pass === 'color') {
+      this.queuePipeline(prog, keyFor(1), { ...desc, multisample: { count: 1 } });
+    }
+    if (this.asyncPipelines) {
+      // compiling on the queue would stall the GPU (seconds on some phones): skip this draw until it is built
+      this.queuePipeline(prog, key, desc);
+      return null;
+    }
+    try {
+      p = this.device.createRenderPipeline(desc);
+    } catch (e) {
+      console.error('[gpu] pipeline creation failed', prog.source.key, e);
+      return null;
+    }
+    prog.pipelines.set(key, p);
+    this.info.pipelines++;
+    return p;
+  }
+
+  /** Create a pipeline on the browser's compile threads; it joins the cache when ready. */
+  private queuePipeline(prog: ProgramEntry, key: string, desc: GPURenderPipelineDescriptor): void {
+    const pk = `${prog.id}#${key}`;
+    if (prog.pipelines.has(key) || this.pendingPipelines.has(pk)) return;
+    const job = this.device
+      .createRenderPipelineAsync(desc)
+      .then((pipe) => {
+        if (!prog.pipelines.has(key)) {
+          prog.pipelines.set(key, pipe);
+          this.info.pipelines++;
+        }
+      })
+      .catch((e: unknown) => {
+        console.error('[gpu] pipeline creation failed', prog.source.key, e);
+      })
+      .finally(() => this.pendingPipelines.delete(pk));
+    this.pendingPipelines.set(pk, job);
+  }
+
+  private pipelineDesc(
+    prog: ProgramEntry,
+    binding: GeometryBinding,
+    m: Material,
+    pass: 'color' | 'shadow',
+    colorFormats: GPUTextureFormat[],
+    depthFormat: GPUTextureFormat | null,
+    samples: number,
+    side: number,
+    blend: GPUBlendState | undefined,
+  ): GPURenderPipelineDescriptor {
     const src = prog.source;
     const shadow = pass === 'shadow';
     const fragEntry = src.fragmentEntry;
@@ -1008,15 +1070,7 @@ export class Renderer {
         targets: shadow ? [] : colorFormats.map((format) => ({ format, blend, writeMask: m.colorWrite ? 0xf : 0 })),
       };
     }
-    try {
-      p = this.device.createRenderPipeline(desc);
-    } catch (e) {
-      console.error('[gpu] pipeline creation failed', src.key, e);
-      return null;
-    }
-    prog.pipelines.set(key, p);
-    this.info.pipelines++;
-    return p;
+    return desc;
   }
 
   // ───────────────────────────────────────── bind groups
@@ -1278,19 +1332,33 @@ export class Renderer {
     this.sceneDepth = this.device.createTexture({ label: 'sceneDepth', size: [w, h], format: 'r32float', usage: TextureUsage.TEXTURE_BINDING | TextureUsage.RENDER_ATTACHMENT });
   }
 
+  private depthCopyDesc(samples: number): GPURenderPipelineDescriptor {
+    const module = this.device.createShaderModule({ label: 'depthcopy', code: preprocess(DEPTH_COPY_WGSL, samples > 1 ? { MSAA: 1 } : {}) });
+    return {
+      label: `depthcopy-${samples > 1 ? 'msaa' : 'single'}`,
+      layout: 'auto',
+      vertex: { module, entryPoint: 'vs' },
+      fragment: { module, entryPoint: 'fs', targets: [{ format: 'r32float' }] },
+      primitive: { topology: 'triangle-list' },
+    };
+  }
+
   private copyDepth(encoder: GPUCommandEncoder, depth: GPUTexture, samples: number): void {
     const key = samples > 1 ? 'msaa' : 'single';
     let pipe = this.depthCopy.get(key);
     if (!pipe) {
-      const module = this.device.createShaderModule({ label: 'depthcopy', code: preprocess(DEPTH_COPY_WGSL, samples > 1 ? { MSAA: 1 } : {}) });
-      pipe = this.device.createRenderPipeline({
-        label: `depthcopy-${key}`,
-        layout: 'auto',
-        vertex: { module, entryPoint: 'vs' },
-        fragment: { module, entryPoint: 'fs', targets: [{ format: 'r32float' }] },
-        primitive: { topology: 'triangle-list' },
-      });
+      pipe = this.device.createRenderPipeline(this.depthCopyDesc(samples));
       this.depthCopy.set(key, pipe);
+    }
+    if (samples > 1 && this.warmSingleSample && !this.depthCopy.has('single') && !this.pendingPipelines.has('depthcopy')) {
+      const job = this.device
+        .createRenderPipelineAsync(this.depthCopyDesc(1))
+        .then((p) => {
+          if (!this.depthCopy.has('single')) this.depthCopy.set('single', p);
+        })
+        .catch(() => {})
+        .finally(() => this.pendingPipelines.delete('depthcopy'));
+      this.pendingPipelines.set('depthcopy', job);
     }
     const bg = this.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: depth.createView({ aspect: 'depth-only' }) }] });
     const pass = encoder.beginRenderPass({ label: 'depthcopy', colorAttachments: [{ view: this.sceneDepth!.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }] });
@@ -1344,6 +1412,13 @@ export class Renderer {
     this.render(scene, camera, { target, opaqueCopy: true });
     if (auto) this.endFrame();
     await this.device.queue.onSubmittedWorkDone();
+    // async mode skipped those draws: wait for them (background twins are left to finish on their own)
+    if (this.asyncPipelines) await this.pipelinesReady();
+  }
+
+  /** Resolves once every pipeline queued so far (async mode, single-sample twins) is built. */
+  async pipelinesReady(): Promise<void> {
+    while (this.pendingPipelines.size) await Promise.all([...this.pendingPipelines.values()]);
   }
 
   /** Read back an RGBA8 render target as bytes (rows top to bottom). */

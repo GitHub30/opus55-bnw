@@ -67,6 +67,12 @@ function autoCap(): QualityLevel | null {
   }
 }
 
+/**
+ * Level a GPU freeze / steady low frame rate capped an explicitly chosen quality to. Module state, so it
+ * holds for the whole page load: leaving to the title page and back makes a new GameApp.
+ */
+let pageCap: QualityLevel | null = null;
+
 function resolveQuality(level: Settings['quality'], renderer: Renderer, sessionCap: QualityLevel | null = null): QualitySettings {
   let lv: QualityLevel = level === 'auto' ? autoQuality(renderer) : level;
   for (const cap of [level === 'auto' ? autoCap() : null, sessionCap]) if (cap && LEVELS.indexOf(cap) < LEVELS.indexOf(lv)) lv = cap;
@@ -157,7 +163,6 @@ export class GameApp {
    * Level ceiling for this page load when an explicitly chosen level froze the game or could not hold a
    * playable frame rate (the setting itself is kept; changing it in Settings clears the ceiling).
    */
-  private sessionCap: QualityLevel | null = null;
   private qualityAt = 0;
   private visibleAt = 0;
   private freezeReports = 0;
@@ -235,7 +240,7 @@ export class GameApp {
     telemetry.setContext({ renderer: 'webgpu', adapter: { ...this.engine.gpu.info } });
     const quality = this.opts.capture
       ? { ...QUALITY_PRESETS[this.opts.capture.quality] }
-      : resolveQuality(settings.get().quality, this.engine.renderer);
+      : resolveQuality(settings.get().quality, this.engine.renderer, pageCap);
     this.engine.setQuality(quality);
     this.rig = new CameraRig(this.engine.camera);
     this.rig.shakeEnabled = settings.get().cameraShake && !matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -412,13 +417,20 @@ export class GameApp {
     // empty particle pools / unit batches get warm-up instances so their pipelines compile too
     this.fx?.warmup();
     this.units?.warm(true);
+    const r = this.engine.renderer;
+    // behind the loading screen everything must draw at once; during play a missing pipeline is built off
+    // the GPU queue and its draw skipped meanwhile (compiling on the queue froze Mali phones for seconds)
+    r.asyncPipelines = false;
+    r.warmSingleSample = !this.opts.capture;
+    void this.engine.post.warm(this.engine.gpu.preferredFormat);
     try {
-      await Promise.race([this.engine.renderer.compile(this.engine.scene, this.engine.camera, this.engine.hdr), giveUp]);
+      await Promise.race([r.compile(this.engine.scene, this.engine.camera, this.engine.hdr), giveUp]);
     } catch {
       /* optional */
     } finally {
       clearTimeout(timer);
       this.units?.warm(false);
+      if (!this.opts.capture) r.asyncPipelines = true;
     }
   }
 
@@ -458,7 +470,7 @@ export class GameApp {
     document.addEventListener('visibilitychange', onVis);
     const offSettings = settings.subscribe((s, changed) => {
       if (changed.includes('quality')) {
-        this.sessionCap = null;
+        pageCap = null;
         // picking "auto" again re-probes from the top
         if (s.quality === 'auto') {
           try {
@@ -500,7 +512,7 @@ export class GameApp {
         /* storage blocked: the cap holds for this session only via the engine level */
       }
     } else {
-      this.sessionCap = to;
+      pageCap = to;
     }
     telemetry.report('perf', `${auto ? 'auto' : 'chosen'} quality ${from} -> ${to} (${reason})`, { fps: Math.round(this.engine.fps), scale: this.engine.scale });
     this.applyQuality();
@@ -509,7 +521,7 @@ export class GameApp {
 
   private applyQuality(): void {
     if (this.opts.capture) return;
-    const q = resolveQuality(settings.get().quality, this.engine.renderer, this.sessionCap);
+    const q = resolveQuality(settings.get().quality, this.engine.renderer, pageCap);
     this.qualityAt = performance.now();
     this.engine.setQuality(q);
     // while the GL context is lost the world is rebuilt from engine.quality on restore
@@ -742,6 +754,9 @@ export class GameApp {
     this.resultShown = false;
     this.resultAt = 0;
     this.speed = settings.get().speed;
+    // a new sea / sky preset brings new materials: build their pipelines behind the loading screen
+    await this.warmShaders();
+    if (this.disposed || !this.sim || this.stage !== def) return;
 
     this.hud?.dispose();
     this.hud = createHud(this.hudLayer, {

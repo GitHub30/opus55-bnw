@@ -314,24 +314,55 @@ export class PostFX {
     this.black = resources.placeholder('2d', 'float');
   }
 
+  /**
+   * Build every post pipeline either path (FXAA on or off, bloom) may draw with, off the GPU queue, so a
+   * quality change mid-game does not compile on the queue and stall the frame.
+   */
+  async warm(outFormat: GPUTextureFormat): Promise<void> {
+    const jobs: [Parameters<PostFX['pipe']>[0], string, GPUTextureFormat, boolean][] = [
+      ['down', 'first', this.bloomFormat, false],
+      ['down', 'down', this.bloomFormat, false],
+      ['down', 'up', this.bloomFormat, true],
+      ['composite', 'composite', 'rgba8unorm', false],
+      ['fxaa', 'fxaa', outFormat, false],
+      ['composite', 'composite', outFormat, false],
+    ];
+    await Promise.all(
+      jobs.map(async ([module, entry, format, additive]) => {
+        const k = `${entry}|${format}|${additive}`;
+        if (this.pipes.has(k)) return;
+        try {
+          const p = await this.device.createRenderPipelineAsync(this.pipeDesc(module, entry, format, additive));
+          if (!this.pipes.has(k)) this.pipes.set(k, p);
+        } catch {
+          /* built on first use instead */
+        }
+      }),
+    );
+  }
+
   private pipe(module: 'down' | 'composite' | 'fxaa', entry: string, format: GPUTextureFormat, additive = false): GPURenderPipeline {
     const k = `${entry}|${format}|${additive}`;
     let p = this.pipes.get(k);
     if (!p) {
-      p = this.device.createRenderPipeline({
-        label: `post-${entry}`,
-        layout: this.pipelineLayout,
-        vertex: { module: this.modules[module], entryPoint: 'fsVert' },
-        fragment: {
-          module: this.modules[module],
-          entryPoint: entry,
-          targets: [{ format, blend: additive ? { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } } : undefined }],
-        },
-        primitive: { topology: 'triangle-list' },
-      });
+      p = this.device.createRenderPipeline(this.pipeDesc(module, entry, format, additive));
       this.pipes.set(k, p);
     }
     return p;
+  }
+
+  private pipeDesc(module: 'down' | 'composite' | 'fxaa', entry: string, format: GPUTextureFormat, additive: boolean): GPURenderPipelineDescriptor {
+    return {
+      label: `post-${entry}`,
+      layout: this.pipelineLayout,
+      vertex: { module: this.modules[module], entryPoint: 'fsVert' },
+      fragment: {
+        module: this.modules[module],
+        entryPoint: entry,
+        targets: [{ format, blend: additive ? { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } } : undefined }],
+      },
+      primitive: { topology: 'triangle-list' },
+    };
   }
 
   private ubo(texelW: number, texelH: number, resW: number, resH: number): GPUBuffer {
