@@ -193,7 +193,7 @@ export interface MenuOptions {
   t: Translator;
   settings: SettingsStore;
   progress: ProgressStore;
-  onStart(stageId: number, opts?: { skirmish?: { env: EnvPresetId; difficulty: number } }): void;
+  onStart(stageId: number, opts?: { skirmish?: { env: EnvPresetId; difficulty: number; infinite?: boolean } }): void;
   onBackToTitle(): void;
   /** Change language from settings (shell handles reload of dictionaries + URL). */
   onLanguage(lang: Lang): void;

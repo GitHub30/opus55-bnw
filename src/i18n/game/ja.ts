@@ -256,6 +256,8 @@ export default {
   'menu.diff.3': 'むずかしい',
   'menu.diff.4': '鬼',
   'menu.skirmishStart': '対戦開始',
+  'menu.infiniteSupplies': '物資無限',
+  'menu.infiniteSuppliesNote': 'ランキングには記録されません',
   'menu.pause': '一時停止中',
   'menu.resume': '再開',
   'menu.restart': 'やり直す',

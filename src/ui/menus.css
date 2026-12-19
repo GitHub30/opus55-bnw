@@ -738,6 +738,39 @@
   outline: 2px solid var(--sw-focus);
   outline-offset: 3px;
 }
+.swm-inf {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(var(--u) * 0.7);
+  align-self: flex-start;
+  cursor: pointer;
+}
+.swm-inf-input {
+  flex: none;
+  width: calc(var(--u) * 1.35);
+  height: calc(var(--u) * 1.35);
+  margin: 0;
+  accent-color: var(--sw-accent);
+  cursor: pointer;
+}
+.swm-inf-input:focus-visible {
+  outline: 2px solid var(--sw-focus);
+  outline-offset: 2px;
+}
+.swm-inf-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 calc(var(--u) * 0.7);
+}
+.swm-inf-name {
+  font-size: calc(var(--u) * 0.95);
+  font-weight: 700;
+}
+.swm-inf-note {
+  color: var(--sw-text-faint);
+  font-size: calc(var(--u) * 0.78);
+}
 .swm-sk-row {
   display: flex;
   align-items: flex-end;

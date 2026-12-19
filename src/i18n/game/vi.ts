@@ -257,6 +257,8 @@ export default {
   'menu.diff.3': 'Khó',
   'menu.diff.4': 'Tàn khốc',
   'menu.skirmishStart': 'Bắt đầu giao tranh',
+  'menu.infiniteSupplies': 'Vật tư vô hạn',
+  'menu.infiniteSuppliesNote': 'Không được ghi vào bảng xếp hạng',
   'menu.pause': 'Đã tạm dừng',
   'menu.resume': 'Tiếp tục',
   'menu.restart': 'Chơi lại từ đầu',

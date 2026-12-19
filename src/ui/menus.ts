@@ -63,6 +63,7 @@ class MenusImpl implements Menus {
   private rankingPanel: RankingPanel | null = null;
   private skEnv: EnvPresetId = 'golden';
   private skDiff = 2;
+  private skInfinite = false;
   private layout = '';
   private lastFocus = new Map<View, string>();
   private announceTimer = 0;
@@ -337,6 +338,7 @@ class MenusImpl implements Menus {
     this.on(this.root, 'change', (e) => {
       const tgt = e.target as HTMLInputElement;
       if (tgt.matches('.swm-env-input') && tgt.checked) this.skEnv = tgt.value as EnvPresetId;
+      if (tgt.matches('.swm-inf-input')) this.skInfinite = tgt.checked;
     });
   }
 
@@ -366,7 +368,7 @@ class MenusImpl implements Menus {
     const act = tgt.closest<HTMLElement>('[data-act]')?.dataset.act;
     if (!act) return;
     if (act === 'skirmish') {
-      return void this.opts.onStart(0, { skirmish: { env: this.skEnv, difficulty: SKIRMISH_DIFFICULTY[this.skDiff] } });
+      return void this.opts.onStart(0, { skirmish: { env: this.skEnv, difficulty: SKIRMISH_DIFFICULTY[this.skDiff], infinite: this.skInfinite } });
     }
     const a = this.pauseActions;
     if (act === 'resume') a?.resume();
@@ -594,6 +596,8 @@ class MenusImpl implements Menus {
     body.innerHTML =
       `<div class="swm-sk">` +
       `<div class="swm-envs" role="radiogroup" aria-labelledby="${legendId}"><p class="swm-label" id="${legendId}">${esc(t('menu.environment'))}</p><div class="swm-env-grid">${envs}</div></div>` +
+      `<label class="swm-inf"><input class="swm-inf-input" type="checkbox"${this.skInfinite ? ' checked' : ''} data-focus-key="infinite">` +
+      `<span class="swm-inf-text"><span class="swm-inf-name">${esc(t('menu.infiniteSupplies'))}</span><span class="swm-inf-note">${esc(t('menu.infiniteSuppliesNote'))}</span></span></label>` +
       `<div class="swm-sk-row">` +
       `<div class="swm-diff"><div class="swm-diff-head"><label class="swm-label" for="${rangeId}">${esc(t('menu.difficulty'))}</label><output class="swm-diff-out" for="${rangeId}"></output></div>` +
       `<input id="${rangeId}" class="sws-range swm-diff-range" type="range" min="0" max="4" step="1" value="${this.skDiff}" data-focus-key="diff">` +

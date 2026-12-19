@@ -428,6 +428,8 @@ class TeamRt implements TeamState {
   readonly team: Team;
   resources: number;
   maxResources: number;
+  /** Sandbox: the store refills every tick. */
+  unlimited = false;
   income: number;
   fortressHp: number;
   fortressMaxHp: number;
@@ -880,7 +882,8 @@ class Sim implements Simulation {
     if (tm.lastStand && this.t < tm.rageUntil) mul *= 1 + LAST_STAND.incomePerDifficulty * this.difficulty;
     const inc = tm.baseIncome * mul;
     tm.income = inc;
-    if (tm.resources < tm.maxResources) tm.resources = Math.min(tm.maxResources, tm.resources + inc * dt);
+    if (tm.unlimited) tm.resources = tm.maxResources;
+    else if (tm.resources < tm.maxResources) tm.resources = Math.min(tm.maxResources, tm.resources + inc * dt);
   }
 
   private production(tm: TeamRt, dt: number): void {
@@ -2787,6 +2790,11 @@ class Sim implements Simulation {
   debugSetFortressHp(team: Team, hp: number): void {
     const tm = this.teamArr[team];
     tm.fortressHp = clamp(hp, 0, tm.fortressMaxHp);
+  }
+  setUnlimitedResources(team: Team, on: boolean): void {
+    const tm = this.teamArr[team];
+    tm.unlimited = on;
+    if (on) tm.resources = tm.maxResources;
   }
   debugSetResources(team: Team, amount: number): void {
     const tm = this.teamArr[team];

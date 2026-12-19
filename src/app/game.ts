@@ -189,7 +189,7 @@ export class GameApp {
   private cleanups: (() => void)[] = [];
   private builtModels = new Set<string>();
   private disposed = false;
-  private skirmish: { env: EnvPresetId; difficulty: number } | null = null;
+  private skirmish: { env: EnvPresetId; difficulty: number; infinite?: boolean } | null = null;
   private attractTimer = 0;
   /** Second commander for the attract battle (Ember side driven by the same autopilot as Azure). */
   private attractAI: AIController | null = null;
@@ -799,7 +799,7 @@ export class GameApp {
 
   // ───────────────────────────────────────────────────────────── stages
 
-  async startStage(stageId: number, o?: { skirmish?: { env: EnvPresetId; difficulty: number }; playerAI?: number; seed?: number }): Promise<void> {
+  async startStage(stageId: number, o?: { skirmish?: { env: EnvPresetId; difficulty: number; infinite?: boolean }; playerAI?: number; seed?: number }): Promise<void> {
     // (no world while it is being rebuilt after a context loss — the notice blocks the UI meanwhile)
     if (this.disposed || !this.env) return;
     this.audio.unlock();
@@ -824,6 +824,7 @@ export class GameApp {
 
     this.sim = createSimulation(def, { seed: (o?.seed ?? def.id * 7919 + Math.floor(performance.now())) >>> 0, playerAI: o?.playerAI, seabed: seabedHeightAt });
     this.stage = def;
+    if (this.skirmish?.infinite) this.sim.setUnlimitedResources(PLAYER, true);
     this.attractAI = null;
     this.world.reset();
     this.world.attract = false;
@@ -1260,7 +1261,8 @@ export class GameApp {
   /** Register the finished battle in the online ranking and show the board on the result screen. */
   private submitRanking(info: ResultInfo): void {
     const hud = this.hud;
-    if (!hud?.mountRanking) return;
+    // unlimited supplies is a sandbox: not a ranked result
+    if (!hud?.mountRanking || this.skirmish?.infinite) return;
     const board = this.skirmish ? skirmishBoard(this.skirmish.difficulty) : campaignBoard(info.stageId);
     const panel = createRankingPanel({ board, nameEditor: true, limit: 10 });
     hud.mountRanking(panel.el);

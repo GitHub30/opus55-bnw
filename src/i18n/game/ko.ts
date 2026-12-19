@@ -256,6 +256,8 @@ export default {
   'menu.diff.3': '어려움',
   'menu.diff.4': '혹독함',
   'menu.skirmishStart': '대전 시작',
+  'menu.infiniteSupplies': '물자 무한',
+  'menu.infiniteSuppliesNote': '랭킹에 기록되지 않습니다',
   'menu.pause': '일시 정지됨',
   'menu.resume': '계속',
   'menu.restart': '다시 시작',

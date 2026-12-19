@@ -276,6 +276,8 @@ export interface Simulation extends SimulationView {
   command(cmd: Command): CommandResult;
   /** Returns and clears events emitted since the last call. */
   drainEvents(): SimEvent[];
+  /** Sandbox option: this team's store stays full (refilled every tick, also after a storage upgrade). */
+  setUnlimitedResources(team: Team, on: boolean): void;
 }
 
 export const QUEUE_MAX = 5;

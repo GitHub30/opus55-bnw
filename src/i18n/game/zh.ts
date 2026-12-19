@@ -256,6 +256,8 @@ export default {
   'menu.diff.3': '困难',
   'menu.diff.4': '残酷',
   'menu.skirmishStart': '开始遭遇战',
+  'menu.infiniteSupplies': '无限物资',
+  'menu.infiniteSuppliesNote': '不计入排行榜',
   'menu.pause': '已暂停',
   'menu.resume': '继续',
   'menu.restart': '重新开始',

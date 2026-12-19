@@ -257,6 +257,8 @@ export default {
   'menu.diff.3': 'Hard',
   'menu.diff.4': 'Brutal',
   'menu.skirmishStart': 'Start skirmish',
+  'menu.infiniteSupplies': 'Unlimited supplies',
+  'menu.infiniteSuppliesNote': 'Not recorded in the ranking',
   'menu.pause': 'Paused',
   'menu.resume': 'Resume',
   'menu.restart': 'Restart',
