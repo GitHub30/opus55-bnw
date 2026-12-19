@@ -373,6 +373,7 @@ export default {
   'toast.enemyLastStand': '敌方基地发动最后总攻！全部兵力正在扑来',
   'toast.lowResources': '补给不足',
   'toast.enemySpecial': '敌方特殊打击：{name}',
+  'toast.qualityLowered': '为保持流畅，本次已临时将画质降为“{level}”',
   'toast.built': '{name}已出航',
 
   // ── 指令失败

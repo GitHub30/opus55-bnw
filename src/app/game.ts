@@ -53,7 +53,7 @@ const yieldFrame = () => new Promise<void>((r) => requestAnimationFrame(() => r(
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 const LEVELS: QualityLevel[] = ['low', 'medium', 'high', 'ultra'];
-/** "auto" ceiling learned on this device (a level the GPU could not carry, see {@link GameApp.autoStepDown}). */
+/** "auto" ceiling learned on this device (a level the GPU could not carry, see {@link GameApp.stepDown}). */
 const AUTO_CAP_KEY = 'sw.quality.autoCap';
 /** Seconds of low frame rate at the dynamic-resolution floor before "auto" drops one level. */
 const STEP_DOWN_AFTER = 6;
@@ -67,12 +67,20 @@ function autoCap(): QualityLevel | null {
   }
 }
 
-function resolveQuality(level: Settings['quality'], renderer: Renderer): QualitySettings {
+function resolveQuality(level: Settings['quality'], renderer: Renderer, sessionCap: QualityLevel | null = null): QualitySettings {
   let lv: QualityLevel = level === 'auto' ? autoQuality(renderer) : level;
-  const cap = level === 'auto' ? autoCap() : null;
-  if (cap && LEVELS.indexOf(cap) < LEVELS.indexOf(lv)) lv = cap;
+  for (const cap of [level === 'auto' ? autoCap() : null, sessionCap]) if (cap && LEVELS.indexOf(cap) < LEVELS.indexOf(lv)) lv = cap;
   return { ...QUALITY_PRESETS[lv] };
 }
+
+/** A gap this long between two rendered frames while the battle runs in a visible tab is a freeze. */
+const FREEZE_MS = 1000;
+/** After loading a stage or changing quality, pipelines compile / buffers grow: freezes then are not the GPU being too slow. */
+const QUALITY_GRACE_MS = 20000;
+/** Freeze reports per page load. */
+const MAX_FREEZE_REPORTS = 6;
+/** Below this (at the dynamic-resolution floor) even an explicitly chosen level drops one step for the session. */
+const EXPLICIT_MIN_FPS = 24;
 
 export interface GameAppOptions {
   root: HTMLElement;
@@ -145,6 +153,17 @@ export class GameApp {
   private ready = false;
   /** GPU device loss: lost flag, generation (bumped on every loss / dispose to abort a rebuild in flight). */
   private gpuLost = false;
+  /**
+   * Level ceiling for this page load when an explicitly chosen level froze the game or could not hold a
+   * playable frame rate (the setting itself is kept; changing it in Settings clears the ceiling).
+   */
+  private sessionCap: QualityLevel | null = null;
+  private qualityAt = 0;
+  private visibleAt = 0;
+  private freezeReports = 0;
+  private pendingFreeze: { ms: number; gpuMs: number } | null = null;
+  /** Last few gameplay events, attached to freeze reports (what was happening when it froze). */
+  private recentEvents: string[] = [];
   private gpuGen = 0;
   /** The context came back while a load (init / stage) was running: rebuild when it finishes. */
   private rebuildPending = false;
@@ -428,6 +447,7 @@ export class GameApp {
     window.addEventListener('resize', onResize);
     const offLs = landscape.onChange(onResize);
     const onVis = () => {
+      this.visibleAt = performance.now();
       if (document.visibilityState === 'hidden') {
         if (this.state === 'playing' && !this.paused) this.togglePause(true);
         this.audio.suspend(true);
@@ -438,6 +458,7 @@ export class GameApp {
     document.addEventListener('visibilitychange', onVis);
     const offSettings = settings.subscribe((s, changed) => {
       if (changed.includes('quality')) {
+        this.sessionCap = null;
         // picking "auto" again re-probes from the top
         if (s.quality === 'auto') {
           try {
@@ -461,27 +482,35 @@ export class GameApp {
   }
 
   /**
-   * "auto" picked a level this GPU cannot carry even at the lowest dynamic resolution: drop one level and
-   * remember it for this device. An explicitly chosen level is left alone.
+   * The current level is more than this GPU can carry: frame rate stays low with dynamic resolution at its
+   * floor, or the GPU froze the game. Drop one level. "auto" remembers the ceiling on this device; an explicitly
+   * chosen level is capped for this page load only (the setting is kept) and the player is told once.
    */
-  private autoStepDown(): void {
-    if (this.opts.capture || this.gpuLost || settings.get().quality !== 'auto') return;
+  private stepDown(reason: 'slow' | 'freeze'): void {
+    if (this.opts.capture || this.gpuLost) return;
     const from = this.engine.quality.level as QualityLevel;
     const i = LEVELS.indexOf(from);
     if (i <= 0) return;
     const to = LEVELS[i - 1];
-    try {
-      localStorage.setItem(AUTO_CAP_KEY, to);
-    } catch {
-      /* storage blocked: the cap holds for this session only via the engine level */
+    const auto = settings.get().quality === 'auto';
+    if (auto) {
+      try {
+        localStorage.setItem(AUTO_CAP_KEY, to);
+      } catch {
+        /* storage blocked: the cap holds for this session only via the engine level */
+      }
+    } else {
+      this.sessionCap = to;
     }
-    telemetry.report('perf', `auto quality ${from} -> ${to}`, { fps: Math.round(this.engine.fps), scale: this.engine.scale });
+    telemetry.report('perf', `${auto ? 'auto' : 'chosen'} quality ${from} -> ${to} (${reason})`, { fps: Math.round(this.engine.fps), scale: this.engine.scale });
     this.applyQuality();
+    if (!auto && this.state === 'playing') this.hud?.toast(t('toast.qualityLowered', { level: t(`settings.q.${to}`) }), 'info');
   }
 
   private applyQuality(): void {
     if (this.opts.capture) return;
-    const q = resolveQuality(settings.get().quality, this.engine.renderer);
+    const q = resolveQuality(settings.get().quality, this.engine.renderer, this.sessionCap);
+    this.qualityAt = performance.now();
     this.engine.setQuality(q);
     // while the GL context is lost the world is rebuilt from engine.quality on restore
     if (this.gpuLost || !this.env) return;
@@ -503,6 +532,8 @@ export class GameApp {
     // title screen: frame the battle in the open water beside the menu column, not behind it
     if (this.state === 'menu') ins.left = Math.min(width * 0.45, this.menuColumnRight());
     this.rig.setViewport(width, height, ins);
+    // the fps readout sits just above the HUD dock (over it, it hid the resource meter's income line)
+    this.fpsEl.style.bottom = ins.bottom > 0 ? `${Math.round(ins.bottom + 6)}px` : '';
   }
 
   /** Right edge (game-root px, rotation-safe) of the main menu column, 0 when it is not shown. */
@@ -746,6 +777,8 @@ export class GameApp {
     this.hud.setSpeed(this.speed);
     this.menus.hideAll();
     this.state = 'playing';
+    this.qualityAt = performance.now();
+    this.recentEvents = [];
     this.resize();
     this.audio.setAmbience(def.env);
     this.audio.setMusic(0.15);
@@ -891,7 +924,52 @@ export class GameApp {
 
   // ───────────────────────────────────────────────────────────── frame
 
-  private frame(f: { time: number; dt: number; camera: PerspectiveCamera }): void {
+  /**
+   * A battle frame that came more than {@link FREEZE_MS} after the previous one, in a tab that stayed
+   * visible, is a freeze. It is reported (with whether the GPU caused it: a frame that took the GPU a second
+   * or more) one frame later, once that frame's GPU completion is known; a GPU freeze outside the grace
+   * period after a load / quality change also steps quality down.
+   */
+  private watchFreezes(gapMs: number): void {
+    const gpuMs = this.engine.takeGpuMaxMs();
+    const pend = this.pendingFreeze;
+    if (pend) {
+      this.pendingFreeze = null;
+      pend.gpuMs = Math.max(pend.gpuMs, gpuMs);
+      const gpu = pend.gpuMs >= FREEZE_MS * 0.8;
+      if (this.freezeReports < MAX_FREEZE_REPORTS) {
+        this.freezeReports++;
+        const st = this.engine.stats();
+        telemetry.report('perf', `freeze ${gpu ? 'gpu' : 'main'} ${Math.round(pend.ms)}ms`, {
+          ms: Math.round(pend.ms),
+          gpuMs: Math.round(pend.gpuMs),
+          quality: this.engine.quality.level,
+          scale: this.engine.scale,
+          fps: Math.round(this.engine.fps),
+          tris: st.triangles,
+          calls: st.calls,
+          units: this.sim?.units.length,
+          speed: this.speed,
+          t: Math.round(this.sim?.time ?? 0),
+          recent: this.recentEvents.join(' '),
+        });
+      }
+      if (gpu && performance.now() - this.qualityAt > QUALITY_GRACE_MS) this.stepDown('freeze');
+    }
+    const now = performance.now();
+    if (
+      gapMs > FREEZE_MS &&
+      this.state === 'playing' &&
+      !this.paused &&
+      document.visibilityState === 'visible' &&
+      now - this.visibleAt > gapMs + 500 &&
+      now - this.qualityAt > 3000
+    ) {
+      this.pendingFreeze = { ms: gapMs, gpuMs };
+    }
+  }
+
+  private frame(f: { time: number; dt: number; gapMs: number; camera: PerspectiveCamera }): void {
     if (this.disposed) return;
     // drawing-buffer size (adaptive resolution changes it) for the env's screen-sized passes
     this.env?.setViewSize(this.engine.canvas.width, this.engine.canvas.height);
@@ -941,7 +1019,9 @@ export class GameApp {
       this.fpsEl.textContent = `${this.engine.fps.toFixed(0)} fps · ${s.calls} draws · ${(s.triangles / 1e6).toFixed(2)}M tris · ${s.pixelRatio.toFixed(2)}x`;
     }
     telemetry.frame(this.engine, this.state === 'playing' && !this.paused, this.stage?.id);
-    if (this.engine.struggling > STEP_DOWN_AFTER) this.autoStepDown();
+    this.watchFreezes(f.gapMs);
+    // "auto" also gives up a level below ~36 fps; a level the player chose only when it is really slow
+    if (this.engine.struggling > STEP_DOWN_AFTER && (settings.get().quality === 'auto' || this.engine.fps < EXPLICIT_MIN_FPS)) this.stepDown('slow');
 
     // result screen after the collapse sequence
     if (sim && this.state === 'playing' && sim.result !== 'playing') {
@@ -966,6 +1046,11 @@ export class GameApp {
   private gameEvents(events: SimEvent[]): void {
     if (this.state !== 'playing' || !this.hud) return;
     for (const e of events) {
+      const tag = e.t === 'special' ? `special:${e.team}:${e.special}` : e.t === 'upgraded' ? `upgrade:${e.team}:${e.upgrade}` : e.t === 'techUnlocked' ? `tech:${e.team}:${e.level}` : e.t === 'warning' ? `warn:${e.team}:${e.key}` : '';
+      if (tag) {
+        this.recentEvents.push(`${tag}@${Math.round(this.sim?.time ?? 0)}`);
+        if (this.recentEvents.length > 5) this.recentEvents.shift();
+      }
       switch (e.t) {
         case 'upgraded':
           if (e.team === PLAYER) this.hud.toast(t('toast.upgraded', { name: t(`upgrade.${e.upgrade}.name`), level: e.level }), 'success');

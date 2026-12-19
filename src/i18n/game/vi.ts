@@ -374,6 +374,7 @@ export default {
   'toast.enemyLastStand': 'Địch tổng phản công lần cuối! Toàn bộ hạm đội đang lao tới',
   'toast.lowResources': 'Không đủ quân nhu',
   'toast.enemySpecial': 'Đòn đặc biệt của địch: {name}',
+  'toast.qualityLowered': 'Đã tạm hạ đồ họa xuống “{level}” để game chạy mượt',
   'toast.built': '{name} đã hạ thủy',
 
   // ── lệnh thất bại

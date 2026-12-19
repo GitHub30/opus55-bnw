@@ -29,7 +29,10 @@ export interface EngineQuality {
 
 export interface EngineFrame {
   time: number;
+  /** Seconds since the previous frame, clamped to 0.1 (animation / simulation step). */
   dt: number;
+  /** Real milliseconds since the previous rendered frame (unclamped; a freeze shows up here). */
+  gapMs: number;
   camera: PerspectiveCamera;
 }
 
@@ -62,6 +65,11 @@ export interface Engine<Q extends EngineQuality = EngineQuality> {
    * too heavy for this GPU (0 while the frame rate is fine or resolution can still drop).
    */
   readonly struggling: number;
+  /**
+   * Longest submit → GPU-completion time (ms) of the frames finished since the last call, then reset. A
+   * value of a second or more means the GPU itself froze the game (rather than the main thread).
+   */
+  takeGpuMaxMs(): number;
   readonly running: boolean;
   /** The GPU device was lost (driver reset, GPU process crash): nothing renders until recover(). */
   readonly lost: boolean;
@@ -193,6 +201,8 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
    */
   let inFlight = 0;
   let inFlightSince = 0;
+  let gpuMaxMs = 0;
+  let gapMs = 0;
   if (opts.gpu) {
     device.lost.then(() => {
       lost = true;
@@ -209,6 +219,7 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
       inFlight = 0;
     }
     const dtRaw = last ? (now - last) / 1000 : 1 / 60;
+    gapMs = last ? now - last : 0;
     last = now;
     renderFrame(dtRaw);
     const ms = dtRaw * 1000;
@@ -242,9 +253,11 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
     if (inFlight === 0) inFlightSince = performance.now();
     inFlight++;
     const dev = device;
+    const t0 = performance.now();
     dev.queue.onSubmittedWorkDone().then(
       () => {
         if (dev !== device) return;
+        gpuMaxMs = Math.max(gpuMaxMs, performance.now() - t0);
         inFlight = Math.max(0, inFlight - 1);
         inFlightSince = performance.now();
       },
@@ -258,7 +271,8 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
     const t0 = performance.now();
     const dt = Math.min(0.1, Math.max(0, dtRaw));
     elapsed += dt;
-    const info: EngineFrame = { time: elapsed, dt, camera };
+    const info: EngineFrame = { time: elapsed, dt, gapMs, camera };
+    gapMs = 0;
     for (const cb of frameCbs) cb(info);
     if (!draw || lost) return;
     renderer.time = elapsed;
@@ -312,6 +326,11 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
     get struggling() {
       return struggling;
     },
+    takeGpuMaxMs() {
+      const v = gpuMaxMs;
+      gpuMaxMs = 0;
+      return v;
+    },
     get running() {
       return running;
     },
@@ -347,6 +366,7 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
       if (running) return;
       running = true;
       last = 0;
+      gapMs = 0;
       raf = requestAnimationFrame(frame);
     },
     stop() {

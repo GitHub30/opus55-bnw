@@ -373,6 +373,7 @@ export default {
   'toast.enemyLastStand': '敵基地が最後の総攻撃！全戦力が押し寄せてきます',
   'toast.lowResources': '物資が足りません',
   'toast.enemySpecial': '敵の特殊攻撃：{name}',
+  'toast.qualityLowered': '動作を安定させるため、画質を一時的に「{level}」に下げました',
   'toast.built': '{name}が出撃',
 
   // ── コマンド失敗

@@ -374,6 +374,7 @@ export default {
   'toast.enemyLastStand': 'Ember last stand! Their whole fleet is coming at you',
   'toast.lowResources': 'Not enough supply',
   'toast.enemySpecial': 'Enemy special: {name}',
+  'toast.qualityLowered': 'Graphics lowered to {level} for this session to keep the game smooth',
   'toast.built': '{name} launched',
 
   // ── command failures
