@@ -53,8 +53,15 @@ const yieldFrame = () => new Promise<void>((r) => requestAnimationFrame(() => r(
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 const LEVELS: QualityLevel[] = ['low', 'medium', 'high', 'ultra'];
-/** Level "auto" settled on for this device: raised and lowered with the frame rate (key name kept from when it only went down). */
-const AUTO_LEVEL_KEY = 'sw.quality.autoCap';
+/** Level "auto" settled on for this device, raised and lowered with the frame rate. */
+const AUTO_LEVEL_KEY = 'sw.quality.autoLevel';
+/** Earlier builds only ever lowered "auto" (below 36 fps) and kept that here: too pessimistic to start from. */
+const OLD_AUTO_CAP_KEY = 'sw.quality.autoCap';
+try {
+  localStorage.removeItem(OLD_AUTO_CAP_KEY);
+} catch {
+  /* storage blocked */
+}
 
 function storedAutoLevel(): QualityLevel | null {
   try {
@@ -84,10 +91,22 @@ const RULES = {
   auto: { minFps: 20, slowS: 6, raiseFps: 23 },
   chosen: { minFps: 16, slowS: 10, raiseFps: 18 },
 } as const;
-const RAISE_HOLD_S = 10;
-/** A drop this soon after a raise means the raise failed: the bar for that level goes up, and after two it stays below. */
+const RAISE_HOLD_S = 6;
+/** Settling time after a quality change before a raise is considered. */
+const RAISE_AFTER_MS = 8000;
+/** A drop this soon after a raise means the raise failed: the bar for that level goes up 25% per recent failure, and two block it. */
 const RAISE_FAIL_MS = 60000;
 /** Typical fps(level below) ÷ fps(level): what a raise is expected to cost until a drop on this device measured it. */
+/** A failed raise stops counting after this long (the load that caused it has usually passed). */
+const FAIL_MEMORY_MS = 5 * 60000;
+
+function failCount(lv: QualityLevel): number {
+  const now = performance.now();
+  const list = (tuning.fails[lv] ?? []).filter((t) => now - t < FAIL_MEMORY_MS);
+  tuning.fails[lv] = list;
+  return list.length;
+}
+
 const DEFAULT_GAIN: Record<QualityLevel, number> = { low: 1, medium: 1.3, high: 1.4, ultra: 1.6 };
 
 /** Quality tuning for this page load. Module state, so it survives leaving to the title page (a new GameApp). */
@@ -96,8 +115,8 @@ const tuning = {
   cap: null as QualityLevel | null,
   /** Measured fps(level below) ÷ fps(level) on this device. */
   gain: {} as Partial<Record<QualityLevel, number>>,
-  /** Failed raises per level. */
-  fails: {} as Partial<Record<QualityLevel, number>>,
+  /** When raises to each level failed (performance.now()); they count for {@link FAIL_MEMORY_MS}. */
+  fails: {} as Partial<Record<QualityLevel, number[]>>,
   lastRaise: null as { to: QualityLevel; at: number } | null,
   /** Just dropped from this level at this frame rate: 5 s in, the lower level's rate gives the gain. */
   drop: null as { from: QualityLevel; fps: number; at: number } | null,
@@ -275,6 +294,7 @@ export class GameApp {
       ? { ...QUALITY_PRESETS[this.opts.capture.quality] }
       : resolveQuality(settings.get().quality, this.engine.renderer);
     this.engine.setQuality(quality);
+    this.engine.setTargetFps(settings.get().quality === 'auto' ? RULES.auto.minFps : RULES.chosen.minFps);
     this.rig = new CameraRig(this.engine.camera);
     this.rig.shakeEnabled = settings.get().cameraShake && !matchMedia('(prefers-reduced-motion: reduce)').matches;
     this.resize();
@@ -538,7 +558,7 @@ export class GameApp {
     const auto = settings.get().quality === 'auto';
     const now = performance.now();
     const lr = tuning.lastRaise;
-    if (lr && lr.to === from && now - lr.at < RAISE_FAIL_MS) tuning.fails[from] = (tuning.fails[from] ?? 0) + 1;
+    if (lr && lr.to === from && now - lr.at < RAISE_FAIL_MS) (tuning.fails[from] ??= []).push(now);
     tuning.lastRaise = null;
     tuning.drop = { from, fps: this.engine.fps, at: now };
     if (auto) storeAutoLevel(to);
@@ -585,6 +605,7 @@ export class GameApp {
     const q = resolveQuality(settings.get().quality, this.engine.renderer);
     this.qualityAt = performance.now();
     this.engine.setQuality(q);
+    this.engine.setTargetFps(settings.get().quality === 'auto' ? RULES.auto.minFps : RULES.chosen.minFps);
     this.warmTwins();
     // while the GL context is lost the world is rebuilt from engine.quality on restore
     if (this.gpuLost || !this.env) return;
@@ -818,7 +839,7 @@ export class GameApp {
     this.speed = settings.get().speed;
     // each stage tries the chosen level again, unless raising it already failed twice on this page
     const chosen = settings.get().quality;
-    if (chosen !== 'auto' && tuning.cap && (tuning.fails[chosen] ?? 0) < 2) {
+    if (chosen !== 'auto' && tuning.cap && failCount(chosen) < 2) {
       tuning.cap = null;
       tuning.drop = null;
       tuning.lastRaise = { to: chosen, at: performance.now() };
@@ -1097,8 +1118,9 @@ export class GameApp {
     }
     const ceiling: QualityLevel = q === 'auto' ? 'ultra' : q;
     const next = LEVELS[LEVELS.indexOf(lv) + 1];
-    const fails = next ? (tuning.fails[next] ?? 0) : 0;
-    if (!next || LEVELS.indexOf(next) > LEVELS.indexOf(ceiling) || fails >= 2 || tuning.drop || now - this.qualityAt < 15000 || e.renderer.pendingPipelineCount > 0) {
+    const fails = next ? failCount(next) : 0;
+    // resolution comes back first: a level up at a reduced resolution would look worse, not better
+    if (!next || LEVELS.indexOf(next) > LEVELS.indexOf(ceiling) || fails >= 2 || tuning.drop || e.scale < 0.999 || now - this.qualityAt < RAISE_AFTER_MS || e.renderer.pendingPipelineCount > 0) {
       this.raiseHold = 0;
       return;
     }

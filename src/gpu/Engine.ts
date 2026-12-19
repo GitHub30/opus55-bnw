@@ -74,6 +74,12 @@ export interface Engine<Q extends EngineQuality = EngineQuality> {
   /** The GPU device was lost (driver reset, GPU process crash): nothing renders until recover(). */
   readonly lost: boolean;
   setQuality(q: Q): void;
+  /**
+   * Lowest frame rate the app is willing to run at (0 = the default ~47 / 56 fps band). Dynamic resolution
+   * then only gives up pixels below ~1.15× this rate and takes them back above ~1.5×, and `struggling`
+   * counts from below 1.15×.
+   */
+  setTargetFps(fps: number): void;
   setExposure(exposure: number): void;
   setBloom(strength: number): void;
   resize(width?: number, height?: number): void;
@@ -156,8 +162,14 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
     return Math.max(0.5, pr * scale);
   }
 
-  function adaptiveLimits(): { floor: number; downMs: number } {
-    return quality.level === 'ultra' ? { floor: 0.7, downMs: 24 } : { floor: 0.55, downMs: 21 };
+  let targetFps = 0;
+  function adaptiveLimits(): { floor: number; downMs: number; upMs: number; lowMs: number } {
+    const floor = quality.level === 'ultra' ? 0.7 : 0.55;
+    if (targetFps > 0) {
+      const downMs = 1000 / (targetFps * 1.15);
+      return { floor, downMs, upMs: 1000 / (targetFps * 1.5), lowMs: downMs };
+    }
+    return { floor, downMs: quality.level === 'ultra' ? 24 : 21, upMs: 17.8, lowMs: 28 };
   }
 
   let maxDim = gpu.caps.maxTextureDimension2D;
@@ -229,18 +241,19 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
     fps = 1000 / emaMs;
     if (adaptive && now - lastAdjust > 1200) {
       lastAdjust = now;
-      const { floor, downMs } = adaptiveLimits();
+      const { floor, downMs, upMs } = adaptiveLimits();
       if (emaMs > downMs && scale > floor) {
         scale = Math.max(floor, scale - 0.1);
         holdUntil = now + 8000;
         resize(cssW, cssH);
-      } else if (emaMs < 17.8 && scale < 1 && now > holdUntil) {
+      } else if (emaMs < upMs && scale < 1 && now > holdUntil) {
         scale = Math.min(1, scale + 0.05);
         resize(cssW, cssH);
       }
     }
-    // below ~36 fps with no resolution left to give
-    if (adaptive && scale <= adaptiveLimits().floor + 1e-3 && emaMs > 28) {
+    // too slow with no resolution left to give
+    const lim = adaptiveLimits();
+    if (adaptive && scale <= lim.floor + 1e-3 && emaMs > lim.lowMs) {
       if (!lowSince) lowSince = now;
       struggling = (now - lowSince) / 1000;
     } else {
@@ -346,6 +359,9 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
       }
       applyQuality();
       resize(cssW, cssH);
+    },
+    setTargetFps(f) {
+      targetFps = Math.max(0, f);
     },
     setExposure(e) {
       post.settings.exposure = e;
