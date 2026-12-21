@@ -30,4 +30,4 @@ export { Resources } from './renderer/resources';
 export { FullscreenPass, ComputeKernel, makeUniformBuffer, FULLSCREEN_VS_WGSL, type FullscreenPassOptions } from './post/fullscreen';
 export { PostFX, type PostSettings, type ToneMapping } from './post/postfx';
 export { DEFAULT_ENV_WGSL, MAX_POINT_LIGHTS, MAX_CASCADES } from './shaders/frame';
-export { createEngine, type Engine, type EngineOptions, type EngineQuality } from './Engine';
+export { createEngine, isDeviceLostError, type Engine, type EngineOptions, type EngineQuality } from './Engine';

@@ -400,6 +400,7 @@ export class Renderer {
     if (this.encoder_) return;
     this.frameId++;
     this.encoder_ = this.device.createCommandEncoder({ label: `frame${this.frameId}` });
+    this.resources.setRecording(true);
     for (const p of this.pages) p.used = 0;
     this.frameUBOUsed = 0;
     this.info.calls = 0;
@@ -409,20 +410,44 @@ export class Renderer {
     this.shadowState.valid = false;
     this.resources.uploaded = 0;
     // environment uniforms (same for every view of the frame)
-    this.envUBO.setAll(this.envDesc.uniforms as Record<string, { value: unknown }>);
-    this.envUBO.upload();
-    if (this.envDirty) {
-      this.envDirty = false;
-      this.captureEnvironment(this.encoder_);
+    const wasEnvDirty = this.envDirty;
+    try {
+      this.envUBO.setAll(this.envDesc.uniforms as Record<string, { value: unknown }>);
+      this.envUBO.upload();
+      if (this.envDirty) {
+        this.envDirty = false;
+        this.captureEnvironment(this.encoder_);
+      }
+    } catch (err) {
+      if (wasEnvDirty) this.envDirty = true;
+      this.abortFrame();
+      throw err;
     }
   }
 
   endFrame(): void {
     if (!this.encoder_) return;
-    for (const p of this.pages) if (p.used > 0) this.device.queue.writeBuffer(p.buffer, 0, p.data.buffer, 0, p.used);
-    this.device.queue.submit([this.encoder_.finish()]);
+    const enc = this.encoder_;
     this.encoder_ = null;
     this.autoFrame = false;
+    try {
+      for (const p of this.pages) if (p.used > 0) this.device.queue.writeBuffer(p.buffer, 0, p.data.buffer, 0, p.used);
+      this.device.queue.submit([enc.finish()]);
+    } finally {
+      for (const p of this.pages) p.used = 0;
+      this.frameUBOUsed = 0;
+      this.resources.setRecording(false);
+    }
+  }
+
+  /** Discard an in-progress frame after an error so subsequent frames start with a clean encoder and buffers. */
+  abortFrame(): void {
+    this.encoder_ = null;
+    this.autoFrame = false;
+    for (const p of this.pages) p.used = 0;
+    this.frameUBOUsed = 0;
+    this.shadowState.valid = false;
+    this.resources.setRecording(false);
   }
 
   /** Submit the work recorded so far if it was started implicitly (render() outside begin/endFrame). */
@@ -1413,8 +1438,13 @@ export class Renderer {
     // building the draw lists creates the pipelines; the work is discarded
     const saved = this.encoder_;
     const auto = !saved;
-    this.render(scene, camera, { target, opaqueCopy: true });
-    if (auto) this.endFrame();
+    try {
+      this.render(scene, camera, { target, opaqueCopy: true });
+      if (auto) this.endFrame();
+    } catch (err) {
+      if (auto) this.abortFrame();
+      throw err;
+    }
     await this.device.queue.onSubmittedWorkDone();
     // async mode skipped those draws: wait for them (background twins are left to finish on their own)
     if (this.asyncPipelines) await this.pipelinesReady();
@@ -1461,6 +1491,7 @@ export class Renderer {
   }
 
   dispose(): void {
+    this.abortFrame();
     for (const p of this.pages) p.buffer.destroy();
     for (const b of this.frameUBOs) b.destroy();
     this.shadowTex?.destroy();

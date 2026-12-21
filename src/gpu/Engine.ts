@@ -98,6 +98,12 @@ export interface Engine<Q extends EngineQuality = EngineQuality> {
    * (environment, materials' GPU state, offscreen targets) must be rebuilt by the caller afterwards.
    */
   recover(): Promise<void>;
+  /**
+   * Inspect an error thrown by a GPU call outside renderFrame() (e.g. preset/quality bakes): aborts any open
+   * encoder and triggers device-loss recovery when the error indicates a dead device (Safari InvalidStateError).
+   * Returns true if the error was handled as a device loss.
+   */
+  handleGPUError(err: unknown): boolean;
   dispose(): void;
 }
 
@@ -107,15 +113,55 @@ const MAX_IN_FLIGHT = 2;
 /** A pending frame older than this is treated as finished (completion lost with the device). */
 const STALL_RESET_MS = 4000;
 
+/**
+ * True when a synchronous WebGPU error indicates the underlying GPU process or device is gone
+ * (notably iOS Safari/WebKit throwing InvalidStateError on createCommandEncoder / createBuffer /
+ * createView / createTexture without resolving device.lost).
+ */
+export function isDeviceLostError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  return (err as { name?: unknown }).name === 'InvalidStateError';
+}
+
 export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasElement, opts: EngineOptions<Q>): Promise<Engine<Q>> {
-  const requestGPU = (): Promise<GPUContext> =>
-    initGPU({
+  let deviceGen = 0;
+  let lost = false;
+  let inFlight = 0;
+  let inFlightSince = 0;
+  let inFlightEpoch = 0;
+  let gpuMaxMs = 0;
+  let gapMs = 0;
+  let renderer!: Renderer;
+
+  function notifyLost(info: { reason: string; message: string }): void {
+    if (lost) return;
+    lost = true;
+    inFlight = 0;
+    inFlightEpoch++;
+    renderer?.abortFrame();
+    opts.onDeviceLost?.(info);
+  }
+
+  function handleGPUError(err: unknown): boolean {
+    renderer?.abortFrame();
+    if (!isDeviceLostError(err)) return false;
+    notifyLost({ reason: 'unknown', message: String((err as Error)?.message ?? err) });
+    return true;
+  }
+
+  const requestGPU = (): Promise<GPUContext> => {
+    const myGen = ++deviceGen;
+    return initGPU({
       onLost: (i) => {
-        lost = true;
-        opts.onDeviceLost?.(i);
+        if (myGen !== deviceGen) return;
+        notifyLost(i);
       },
-      onError: (m, k) => opts.onGPUError?.(m, k),
+      onError: (m, k) => {
+        if (myGen !== deviceGen) return;
+        opts.onGPUError?.(m, k);
+      },
     });
+  };
   let gpu = opts.gpu ?? (await requestGPU());
   let device = gpu.device;
   const ctx = canvas.getContext('webgpu') as GPUCanvasContext | null;
@@ -124,7 +170,7 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
   let format = gpu.preferredFormat;
   context.configure({ device, format, alphaMode: opts.transparent ? 'premultiplied' : 'opaque' });
 
-  let renderer = new Renderer(gpu);
+  renderer = new Renderer(gpu);
   let post = new PostFX(device, renderer.resources, gpu.caps.rg11b10Renderable);
   const scene = new Scene();
   const camera = new PerspectiveCamera(opts.fov ?? 30, 16 / 9, 0.5, 20000);
@@ -204,20 +250,17 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
   let prevLong = false;
   let lowSince = 0;
   let struggling = 0;
-  let lost = false;
   /**
    * Frames submitted to the GPU queue that have not finished yet. requestAnimationFrame does not wait for
    * the GPU: when a frame takes the GPU longer than the display interval, every tick would queue one more
    * full frame and the backlog grows without bound until the browser declares the page hung. Ticks are
    * skipped while {@link MAX_IN_FLIGHT} frames are pending, so the CPU never runs ahead of the GPU.
    */
-  let inFlight = 0;
-  let inFlightSince = 0;
-  let gpuMaxMs = 0;
-  let gapMs = 0;
   if (opts.gpu) {
-    device.lost.then(() => {
-      lost = true;
+    const extDev = device;
+    extDev.lost.then((l) => {
+      if (extDev !== device) return;
+      notifyLost({ reason: String(l?.reason ?? 'unknown'), message: l?.message ?? '' });
     });
   }
 
@@ -226,9 +269,14 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
     if (inFlight >= MAX_IN_FLIGHT && !lost) {
       // the GPU is still busy: skip this tick (the next rendered frame's dt covers the skipped time, so the
       // simulation and the adaptive resolution see the real frame time). A completion that never arrives
-      // (a lost device that did not report) must not freeze the loop forever.
-      if (now - inFlightSince < STALL_RESET_MS) return;
+      // (a lost device that did not report, or a very long GPU stall) must not freeze the loop forever;
+      // record the stall duration as GPU time so freeze detection attributes it to the GPU, and bump the
+      // epoch so late completions from before the reset cannot decrement newer frames' inFlight count.
+      const stalledMs = Math.max(0, performance.now() - inFlightSince);
+      if (stalledMs < STALL_RESET_MS) return;
+      gpuMaxMs = Math.max(gpuMaxMs, stalledMs);
       inFlight = 0;
+      inFlightEpoch++;
     }
     const dtRaw = last ? (now - last) / 1000 : 1 / 60;
     gapMs = last ? now - last : 0;
@@ -266,16 +314,19 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
     if (inFlight === 0) inFlightSince = performance.now();
     inFlight++;
     const dev = device;
+    const epoch = inFlightEpoch;
     const t0 = performance.now();
     dev.queue.onSubmittedWorkDone().then(
       () => {
         if (dev !== device) return;
         gpuMaxMs = Math.max(gpuMaxMs, performance.now() - t0);
-        inFlight = Math.max(0, inFlight - 1);
-        inFlightSince = performance.now();
+        if (epoch === inFlightEpoch) {
+          inFlight = Math.max(0, inFlight - 1);
+          inFlightSince = performance.now();
+        }
       },
       () => {
-        if (dev === device) inFlight = 0;
+        if (dev === device && epoch === inFlightEpoch) inFlight = 0;
       },
     );
   }
@@ -290,18 +341,29 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
     if (!draw || lost) return;
     renderer.time = elapsed;
     renderer.dt = dt;
-    renderer.beginFrame();
-    post.newFrame();
-    scene.updateMatrixWorld();
-    camera.updateMatrixWorld();
-    renderer.prepareShadows(scene, camera);
-    for (const cb of beforeCbs) cb(renderer, scene, camera);
-    renderer.render(scene, camera, { target: hdr, opaqueCopy: true, ao: true });
-    post.time = elapsed;
-    const tex = context.getCurrentTexture();
-    post.render(renderer.encoder, hdr.gpuColor[0], tex.createView(), format);
-    renderer.endFrame();
-    track();
+    try {
+      renderer.beginFrame();
+      post.newFrame();
+      scene.updateMatrixWorld();
+      camera.updateMatrixWorld();
+      renderer.prepareShadows(scene, camera);
+      for (const cb of beforeCbs) cb(renderer, scene, camera);
+      renderer.render(scene, camera, { target: hdr, opaqueCopy: true, ao: true });
+      post.time = elapsed;
+      const tex = context.getCurrentTexture();
+      post.render(renderer.encoder, hdr.gpuColor[0], tex.createView(), format);
+      renderer.endFrame();
+      track();
+    } catch (err) {
+      renderer.abortFrame();
+      if (isDeviceLostError(err)) {
+        // Hidden/minimized tabs can fail getCurrentTexture() transiently without the device being dead.
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        notifyLost({ reason: 'unknown', message: String((err as Error)?.message ?? err) });
+        return;
+      }
+      throw err;
+    }
     lastFrameMs = performance.now() - t0;
   }
 
@@ -426,11 +488,15 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
       hdr = makeHDR(1, 1);
       lost = false;
       inFlight = 0;
+      inFlightEpoch++;
+      gpuMaxMs = 0;
       applyQuality();
       resize(cssW, cssH);
     },
+    handleGPUError,
     dispose() {
       engine.stop();
+      deviceGen++;
       frameCbs.clear();
       beforeCbs.clear();
       hdr.dispose();

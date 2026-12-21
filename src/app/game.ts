@@ -95,7 +95,7 @@ const RAISE_HOLD_S = 6;
 /** Settling time after a quality change before a raise is considered. */
 const RAISE_AFTER_MS = 8000;
 /** A drop this soon after a raise means the raise failed: the bar for that level goes up 25% per recent failure, and two block it. */
-const RAISE_FAIL_MS = 60000;
+const RAISE_FAIL_MS = 180000;
 /** Typical fps(level below) ÷ fps(level): what a raise is expected to cost until a drop on this device measured it. */
 /** A failed raise stops counting after this long (the load that caused it has usually passed). */
 const FAIL_MEMORY_MS = 5 * 60000;
@@ -105,6 +105,12 @@ function failCount(lv: QualityLevel): number {
   const list = (tuning.fails[lv] ?? []).filter((t) => now - t < FAIL_MEMORY_MS);
   tuning.fails[lv] = list;
   return list.length;
+}
+
+function isFrozenLevel(lv: QualityLevel): boolean {
+  const idx = LEVELS.indexOf(lv);
+  for (const f of tuning.frozen) if (LEVELS.indexOf(f) <= idx) return true;
+  return false;
 }
 
 const DEFAULT_GAIN: Record<QualityLevel, number> = { low: 1, medium: 1.3, high: 1.4, ultra: 1.6 };
@@ -117,6 +123,8 @@ const tuning = {
   gain: {} as Partial<Record<QualityLevel, number>>,
   /** When raises to each level failed (performance.now()); they count for {@link FAIL_MEMORY_MS}. */
   fails: {} as Partial<Record<QualityLevel, number[]>>,
+  /** Levels that caused a GPU freeze or device loss in this page load (cleared only when quality is changed in Settings). */
+  frozen: new Set<QualityLevel>(),
   lastRaise: null as { to: QualityLevel; at: number } | null,
   /** Just dropped from this level at this frame rate: 5 s in, the lower level's rate gives the gain. */
   drop: null as { from: QualityLevel; fps: number; at: number } | null,
@@ -130,8 +138,10 @@ function resolveQuality(level: Settings['quality'], renderer: Renderer, cap: Qua
 
 /** A gap this long between two rendered frames while the battle runs in a visible tab is a freeze. */
 const FREEZE_MS = 1000;
-/** After loading a stage or changing quality, pipelines compile / buffers grow: freezes then are not the GPU being too slow. */
+/** After loading a stage or changing quality, pipelines compile / buffers grow: brief freezes then are not the GPU being too slow. */
 const QUALITY_GRACE_MS = 20000;
+/** A GPU stall this long always steps quality down, even inside the post-load grace window. */
+const SEVERE_FREEZE_MS = 3000;
 /** Freeze reports per page load. */
 const MAX_FREEZE_REPORTS = 6;
 export interface GameAppOptions {
@@ -304,16 +314,52 @@ export class GameApp {
     const deepStage = this.deepLinkStage();
     const firstEnv: EnvPresetId = deepStage ? (STAGES[deepStage - 1]?.env ?? 'golden') : 'golden';
     this.audio = createAudio(settings);
-    if (!(await this.buildWorld(firstEnv, true))) return;
+    this.attachRuntime();
+
+    if (!(await this.buildWorld(firstEnv, true))) {
+      if (this.disposed) return;
+      // GPU device was lost during initial boot: leave 'loading' and mark ready so restoreDevice() can rebuild.
+      this.gpuPreset = firstEnv;
+      this.state = 'menu';
+      this.ready = true;
+      this.afterLoad();
+      return;
+    }
 
     // pre-build the models used by the attract battle
     await this.prebuild(ATTRACT_UNITS, 0.6, 0.85);
     if (this.disposed) return;
+    if (this.gpuLost) {
+      this.gpuPreset = firstEnv;
+      this.state = 'menu';
+      this.ready = true;
+      this.afterLoad();
+      return;
+    }
 
     this.menus.showLoading(0.88, t('menu.loadingShaders'));
     await this.warmShaders();
     if (this.disposed) return;
 
+    this.ready = true;
+    if (!this.gpuLost) this.engine.start();
+
+    this.menus.showLoading(1, t('menu.ready'));
+    await sleep(120);
+    if (this.disposed) return;
+    if (this.gpuLost) {
+      this.state = 'menu';
+      this.afterLoad();
+      return;
+    }
+    if (deepStage) await this.startStage(deepStage);
+    else {
+      this.enterMenu();
+      this.afterLoad();
+    }
+  }
+
+  private attachRuntime(): void {
     // input
     this.input = new InputController(this.canvas, this.rig, (x, y) => landscape.toLocal(x, y), {
       enabled: () => this.state === 'playing' && !this.paused && !this.menus.visible,
@@ -337,17 +383,6 @@ export class GameApp {
 
     this.bindPlatform();
     this.engine.onFrame((f) => this.frame(f));
-    this.ready = true;
-    if (!this.gpuLost) this.engine.start();
-
-    this.menus.showLoading(1, t('menu.ready'));
-    await sleep(120);
-    if (this.disposed) return;
-    if (deepStage) await this.startStage(deepStage);
-    else {
-      this.enterMenu();
-      this.afterLoad();
-    }
   }
 
   /**
@@ -373,50 +408,57 @@ export class GameApp {
     };
     const deps = () => ({ renderer: this.engine.renderer, scene: this.engine.scene, camera: this.engine.camera, quality: this.engine.quality });
 
-    step(0.12, 'menu.loadingOcean');
-    this.env = createEnvironment(deps(), preset);
-    this.offEnvHook = this.engine.onBeforeRender((r, s, c) => this.env.beforeRender(r, s, c));
-    this.applyEnvLook();
-    await yieldFrame();
-    if (!alive()) return false;
+    try {
+      step(0.12, 'menu.loadingOcean');
+      this.env = createEnvironment(deps(), preset);
+      this.offEnvHook = this.engine.onBeforeRender((r, s, c) => this.env.beforeRender(r, s, c));
+      this.applyEnvLook();
+      await yieldFrame();
+      if (!alive()) return false;
 
-    step(0.3, 'menu.loadingFleet');
-    this.lib = createModelLibrary(deps());
-    this.units = createUnitRenderer(deps(), this.lib, this.env);
-    this.engine.scene.add(this.units.group);
-    this.builtModels.clear();
-    await yieldFrame();
-    if (!alive()) return false;
+      step(0.3, 'menu.loadingFleet');
+      this.lib = createModelLibrary(deps());
+      this.units = createUnitRenderer(deps(), this.lib, this.env);
+      this.engine.scene.add(this.units.group);
+      this.builtModels.clear();
+      await yieldFrame();
+      if (!alive()) return false;
 
-    step(0.45, 'menu.loadingFortress');
-    // Rust/WebAssembly terrain generator (never rejects: falls back to the TypeScript generator)
-    await prepareFortressAssets();
-    if (!alive()) return false;
-    this.forts = [createFortress(deps(), 0), createFortress(deps(), 1)];
-    for (const f of this.forts) {
-      f.useEnvironment(this.env);
-      this.engine.scene.add(f.group);
+      step(0.45, 'menu.loadingFortress');
+      // Rust/WebAssembly terrain generator (never rejects: falls back to the TypeScript generator)
+      await prepareFortressAssets();
+      if (!alive()) return false;
+      this.forts = [createFortress(deps(), 0), createFortress(deps(), 1)];
+      for (const f of this.forts) {
+        f.useEnvironment(this.env);
+        this.engine.scene.add(f.group);
+      }
+      await yieldFrame();
+      if (!alive()) return false;
+      this.scenery = createScenery(deps());
+      this.scenery.useEnvironment(this.env);
+      this.engine.scene.add(this.scenery.group);
+      // Refine distant terrain and bake its skyline behind the loading screen instead of on frame 1.
+      this.env.update({ time: 0, dt: 0, camera: this.engine.camera });
+
+      step(0.6, 'menu.loadingFx');
+      this.fx = createFx(deps(), this.env);
+      this.engine.scene.add(this.fx.group);
+      this.world = new WorldView({
+        env: this.env,
+        units: this.units,
+        fx: this.fx,
+        forts: this.forts,
+        audio: this.audio,
+        rig: this.rig,
+        settings: () => settings.get(),
+      });
+      await yieldFrame();
+      return alive();
+    } catch (err) {
+      if (this.engine.handleGPUError(err)) return false;
+      throw err;
     }
-    await yieldFrame();
-    if (!alive()) return false;
-    this.scenery = createScenery(deps());
-    this.scenery.useEnvironment(this.env);
-    this.engine.scene.add(this.scenery.group);
-
-    step(0.6, 'menu.loadingFx');
-    this.fx = createFx(deps(), this.env);
-    this.engine.scene.add(this.fx.group);
-    this.world = new WorldView({
-      env: this.env,
-      units: this.units,
-      fx: this.fx,
-      forts: this.forts,
-      audio: this.audio,
-      rig: this.rig,
-      settings: () => settings.get(),
-    });
-    await yieldFrame();
-    return alive();
   }
 
   /** Dispose the 3D world built by buildWorld() (also safe on a partially built one). */
@@ -525,6 +567,7 @@ export class GameApp {
       if (changed.includes('quality')) {
         tuning.cap = null;
         tuning.fails = {};
+        tuning.frozen.clear();
         tuning.lastRaise = null;
         tuning.drop = null;
         // picking "auto" again starts over from this device's first guess
@@ -558,9 +601,16 @@ export class GameApp {
     const auto = settings.get().quality === 'auto';
     const now = performance.now();
     const lr = tuning.lastRaise;
-    if (lr && lr.to === from && now - lr.at < RAISE_FAIL_MS) (tuning.fails[from] ??= []).push(now);
+    if (reason === 'freeze') {
+      // A level that stalled the GPU must not be auto-raised back into during this page load; pre-freeze
+      // FPS also does not reflect the cost of the hang, so skip the steady-state gain measurement.
+      tuning.frozen.add(from);
+      tuning.drop = null;
+    } else {
+      if (lr && lr.to === from && now - lr.at < RAISE_FAIL_MS) (tuning.fails[from] ??= []).push(now);
+      tuning.drop = { from, fps: this.engine.fps, at: now };
+    }
     tuning.lastRaise = null;
-    tuning.drop = { from, fps: this.engine.fps, at: now };
     if (auto) storeAutoLevel(to);
     else tuning.cap = to;
     this.slowFor = 0;
@@ -609,10 +659,15 @@ export class GameApp {
     this.warmTwins();
     // while the GL context is lost the world is rebuilt from engine.quality on restore
     if (this.gpuLost || !this.env) return;
-    this.env.setQuality(q);
-    this.fx.setQuality(q);
-    this.units.setLod(q.modelLod);
-    this.resize();
+    try {
+      this.env.setQuality(q);
+      this.fx.setQuality(q);
+      this.units.setLod(q.modelLod);
+      this.resize();
+    } catch (err) {
+      if (this.engine.handleGPUError(err)) return;
+      throw err;
+    }
   }
 
   private resize(): void {
@@ -801,7 +856,7 @@ export class GameApp {
 
   async startStage(stageId: number, o?: { skirmish?: { env: EnvPresetId; difficulty: number; infinite?: boolean }; playerAI?: number; seed?: number }): Promise<void> {
     // (no world while it is being rebuilt after a context loss — the notice blocks the UI meanwhile)
-    if (this.disposed || !this.env) return;
+    if (this.disposed || this.gpuLost || !this.env) return;
     this.audio.unlock();
     this.audio.stopResultTrack();
     if (settings.get().autoFullscreen && !isFullscreen()) enterGameMode().catch(() => {});
@@ -809,18 +864,34 @@ export class GameApp {
     const def = this.skirmish
       ? makeSkirmish(this.skirmish.env, this.skirmish.difficulty)
       : (STAGE_DEFS.find((s) => s.id === stageId) ?? STAGE_DEFS[0]);
+    const prevState: State = this.state === 'loading' ? 'menu' : this.state;
+    const abortLoad = (): boolean => {
+      if (this.disposed) return true;
+      if (!this.gpuLost && this.env) return false;
+      this.state = prevState;
+      this.afterLoad();
+      return true;
+    };
     this.state = 'loading';
     this.menus.showLoading(0.05, t('menu.loadingStage'));
     await yieldFrame();
-    if (this.disposed) return;
+    if (abortLoad()) return;
     if (this.env.preset !== def.env) {
-      this.env.setPreset(def.env);
+      try {
+        this.env.setPreset(def.env);
+      } catch (err) {
+        if (this.engine.handleGPUError(err)) {
+          abortLoad();
+          return;
+        }
+        throw err;
+      }
       this.applyEnvLook();
     }
     const roster = new Set<UnitTypeId>(def.enemyRoster);
     for (const u of UNIT_IDS) roster.add(u);
     await this.prebuild([...roster], 0.1, 0.9);
-    if (this.disposed) return;
+    if (abortLoad()) return;
 
     this.sim = createSimulation(def, { seed: (o?.seed ?? def.id * 7919 + Math.floor(performance.now())) >>> 0, playerAI: o?.playerAI, seabed: seabedHeightAt });
     this.stage = def;
@@ -838,20 +909,21 @@ export class GameApp {
     this.resultShown = false;
     this.resultAt = 0;
     this.speed = settings.get().speed;
-    // each stage tries the chosen level again, unless raising it already failed twice on this page
+    // each stage tries the chosen level again, unless raising it already failed twice or froze the GPU
     const chosen = settings.get().quality;
-    if (chosen !== 'auto' && tuning.cap && failCount(chosen) < 2) {
+    if (chosen !== 'auto' && tuning.cap && failCount(chosen) < 2 && !isFrozenLevel(chosen)) {
       tuning.cap = null;
       tuning.drop = null;
       tuning.lastRaise = { to: chosen, at: performance.now() };
       this.applyQuality();
+      if (abortLoad()) return;
     }
     this.slowFor = 0;
     this.raiseHold = 0;
     this.gpuFreezes = [];
     // a new sea / sky preset brings new materials: build their pipelines behind the loading screen
     await this.warmShaders();
-    if (this.disposed || !this.sim || this.stage !== def) return;
+    if (abortLoad() || !this.sim || this.stage !== def) return;
 
     this.hud?.dispose();
     this.hud = createHud(this.hudLayer, {
@@ -1047,7 +1119,7 @@ export class GameApp {
       this.pendingFreeze = null;
       pend.gpuMs = Math.max(pend.gpuMs, gpuMs);
       const gpu = pend.gpuMs >= FREEZE_MS * 0.8;
-      if (this.freezeReports < MAX_FREEZE_REPORTS) {
+      if ((gpu || this.state === 'playing') && this.freezeReports < MAX_FREEZE_REPORTS) {
         this.freezeReports++;
         const st = this.engine.stats();
         telemetry.report('perf', `freeze ${gpu ? 'gpu' : 'main'} ${Math.round(pend.ms)}ms`, {
@@ -1061,11 +1133,12 @@ export class GameApp {
           units: this.sim?.units.length,
           speed: this.speed,
           t: Math.round(this.sim?.time ?? 0),
+          state: this.state,
           recent: this.recentEvents.join(' '),
         });
       }
       const now = performance.now();
-      if (gpu && now - this.qualityAt > QUALITY_GRACE_MS) {
+      if (gpu && (now - this.qualityAt > QUALITY_GRACE_MS || pend.gpuMs >= SEVERE_FREEZE_MS)) {
         // "auto" gives up a level on one GPU freeze, a chosen level on two within a minute
         this.gpuFreezes = this.gpuFreezes.filter((t) => now - t < 60000);
         this.gpuFreezes.push(now);
@@ -1078,7 +1151,7 @@ export class GameApp {
     const now = performance.now();
     if (
       gapMs > FREEZE_MS &&
-      this.state === 'playing' &&
+      (this.state === 'playing' || this.state === 'menu') &&
       !this.paused &&
       document.visibilityState === 'visible' &&
       now - this.visibleAt > gapMs + 500 &&
@@ -1096,8 +1169,9 @@ export class GameApp {
   private watchQuality(): void {
     if (this.opts.capture || this.gpuLost) return;
     const e = this.engine;
-    const active = this.state === 'playing' && !this.paused && document.visibilityState === 'visible';
-    if (!active) {
+    const playing = this.state === 'playing' && !this.paused && document.visibilityState === 'visible';
+    const visible = (this.state === 'playing' || this.state === 'menu') && !this.paused && document.visibilityState === 'visible';
+    if (!visible) {
       this.slowFor = 0;
       this.raiseHold = 0;
       return;
@@ -1117,11 +1191,24 @@ export class GameApp {
       this.stepDown('slow');
       return;
     }
+    if (!playing) {
+      this.raiseHold = 0;
+      return;
+    }
     const ceiling: QualityLevel = q === 'auto' ? 'ultra' : q;
     const next = LEVELS[LEVELS.indexOf(lv) + 1];
     const fails = next ? failCount(next) : 0;
     // resolution comes back first: a level up at a reduced resolution would look worse, not better
-    if (!next || LEVELS.indexOf(next) > LEVELS.indexOf(ceiling) || fails >= 2 || tuning.drop || e.scale < 0.999 || now - this.qualityAt < RAISE_AFTER_MS || e.renderer.pendingPipelineCount > 0) {
+    if (
+      !next ||
+      LEVELS.indexOf(next) > LEVELS.indexOf(ceiling) ||
+      fails >= 2 ||
+      isFrozenLevel(next) ||
+      tuning.drop ||
+      e.scale < 0.999 ||
+      now - this.qualityAt < RAISE_AFTER_MS ||
+      e.renderer.pendingPipelineCount > 0
+    ) {
       this.raiseHold = 0;
       return;
     }
@@ -1131,7 +1218,7 @@ export class GameApp {
   }
 
   private frame(f: { time: number; dt: number; gapMs: number; camera: PerspectiveCamera }): void {
-    if (this.disposed) return;
+    if (this.disposed || this.gpuLost || !this.env) return;
     // drawing-buffer size (adaptive resolution changes it) for the env's screen-sized passes
     this.env?.setViewSize(this.engine.canvas.width, this.engine.canvas.height);
     const sim = this.sim;
@@ -1340,6 +1427,23 @@ export class GameApp {
   private onDeviceLost(info: { reason: string; message: string }): void {
     if (this.disposed) return;
     telemetry.gpuLost(info, { state: this.state, ready: this.ready });
+    // Step down one level before rebuilding so an overloaded GPU (Windows TDR / mobile memory kill)
+    // recovers at a lighter setting instead of immediately repeating the device loss.
+    if (info.reason !== 'destroyed' && !this.opts.capture && this.engine) {
+      const from = this.engine.quality.level as QualityLevel;
+      tuning.frozen.add(from);
+      const i = LEVELS.indexOf(from);
+      if (i > 0) {
+        const to = LEVELS[i - 1];
+        const auto = settings.get().quality === 'auto';
+        if (auto) storeAutoLevel(to);
+        else tuning.cap = to;
+        tuning.lastRaise = null;
+        tuning.drop = null;
+        this.engine.setQuality(QUALITY_PRESETS[to]);
+        telemetry.report('perf', `${auto ? 'auto' : 'chosen'} quality ${from} -> ${to} (gpu_lost)`, { state: this.state });
+      }
+    }
     this.onContextLost();
     void this.restoreDevice();
   }
@@ -1417,7 +1521,7 @@ export class GameApp {
     const alive = () => !this.disposed && gen === this.gpuGen;
     this.showGpuNotice(true);
     const preset: EnvPresetId = this.env?.preset ?? this.gpuPreset ?? this.stage?.env ?? 'golden';
-    const attract = this.state === 'menu';
+    const attract = !this.sim || this.state === 'menu';
     if (this.env) this.teardownWorld();
     this.gpuPreset = preset;
     try {
@@ -1437,6 +1541,7 @@ export class GameApp {
     this.focusTimer = 0;
     this.resize();
     this.hideGpuNotice();
+    if (!this.sim) this.enterMenu();
     this.engine.start();
     // the player resumes deliberately
     if (this.state === 'playing') this.togglePause(true);

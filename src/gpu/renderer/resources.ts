@@ -34,6 +34,7 @@ export interface InterleavedLike {
   updateRanges?: { start: number; count: number }[];
   clearUpdateRanges?: () => void;
   isInstancedInterleavedBuffer?: boolean;
+  addEventListener?: (t: string, l: () => void) => void;
 }
 
 interface BufferEntry {
@@ -81,6 +82,9 @@ struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
 
 export class Resources {
   private buffers = new WeakMap<object, BufferEntry>();
+  private disposeHooked = new WeakSet<object>();
+  private retiredBuffers: GPUBuffer[] = [];
+  private recording = false;
   private textures = new WeakMap<Source, TextureEntry>();
   private samplers = new Map<string, GPUSampler>();
   private placeholders = new Map<string, GPUTextureView>();
@@ -98,6 +102,34 @@ export class Resources {
     this.zeroBuffer = device.createBuffer({ label: 'zero-vertex', size: 64, usage: BufferUsage.VERTEX | BufferUsage.COPY_DST });
   }
 
+  /**
+   * Mark whether a command encoder is currently open. Buffers released or replaced while recording stay
+   * alive until {@link flushRetired} runs after submit (or abort) so an unsubmitted encoder never references
+   * a destroyed GPUBuffer.
+   */
+  setRecording(on: boolean): void {
+    this.recording = on;
+    if (!on) this.flushRetired();
+  }
+
+  /** Destroy any buffers deferred while a command encoder was open. */
+  flushRetired(): void {
+    if (!this.retiredBuffers.length) return;
+    for (const b of this.retiredBuffers) b.destroy();
+    this.retiredBuffers.length = 0;
+  }
+
+  private destroyBuffer(b: GPUBuffer): void {
+    if (this.recording) this.retiredBuffers.push(b);
+    else b.destroy();
+  }
+
+  private hookDispose(key: { addEventListener?: (t: string, l: () => void) => void }): void {
+    if (!key.addEventListener || this.disposeHooked.has(key)) return;
+    this.disposeHooked.add(key);
+    key.addEventListener('dispose', () => this.releaseBuffer(key));
+  }
+
   // ───────────────────────────────────────── vertex / index buffers
 
   /** GPU buffer for a (non-interleaved) attribute, its vertex format and whether it was converted. */
@@ -108,6 +140,7 @@ export class Resources {
       const data = convert(attr.array, fmt.convert);
       e = { buffer: this.createBuffer(data, BufferUsage.VERTEX, 'attr'), version: attr.version, size: data.byteLength, format: fmt };
       this.buffers.set(attr, e);
+      this.hookDispose(attr);
       attr.clearUpdateRanges?.();
       return e;
     }
@@ -125,6 +158,7 @@ export class Resources {
     if (!e) {
       e = { buffer: this.createBuffer(ib.array, BufferUsage.VERTEX, 'interleaved'), version: ib.version, size: ib.array.byteLength };
       this.buffers.set(ib, e);
+      this.hookDispose(ib);
       ib.clearUpdateRanges?.();
       return e;
     }
@@ -144,6 +178,7 @@ export class Resources {
     if (!e) {
       e = { buffer: this.createBuffer(data, BufferUsage.INDEX, 'index'), version: attr.version, size: data.byteLength, indexFormat: format };
       this.buffers.set(attr, e);
+      this.hookDispose(attr);
     } else if (e.version !== attr.version) {
       e.version = attr.version;
       this.updateBuffer(e, data, null, undefined, 1, BufferUsage.INDEX);
@@ -152,12 +187,24 @@ export class Resources {
     return { buffer: e.buffer, version: e.version, size: e.size, format: e.indexFormat ?? format };
   }
 
+  private writeAligned(buffer: GPUBuffer, data: ArrayBufferView): void {
+    const bytes = Math.floor(data.byteLength / 4) * 4;
+    if (bytes > 0) this.device.queue.writeBuffer(buffer, 0, data.buffer, data.byteOffset, bytes);
+    if (data.byteLength % 4) {
+      // tail (odd-sized uint16 index data): pad
+      const tail = new Uint8Array(4);
+      tail.set(new Uint8Array(data.buffer, data.byteOffset + bytes, data.byteLength - bytes));
+      this.device.queue.writeBuffer(buffer, bytes, tail);
+    }
+    this.uploaded += data.byteLength;
+  }
+
   private createBuffer(data: ArrayBufferView, usage: number, label: string): GPUBuffer {
     const size = Math.max(4, Math.ceil(data.byteLength / 4) * 4);
-    const buffer = this.device.createBuffer({ label, size, usage: usage | BufferUsage.COPY_DST, mappedAtCreation: true });
-    new Uint8Array(buffer.getMappedRange()).set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
-    buffer.unmap();
-    this.uploaded += data.byteLength;
+    // Avoid mappedAtCreation + getMappedRange(): on iOS Safari/WebKit a failed mapping can return a 0-byte
+    // ArrayBuffer and throw RangeError mid-pass; queue.writeBuffer avoids the synchronous shmem mapping path.
+    const buffer = this.device.createBuffer({ label, size, usage: usage | BufferUsage.COPY_DST });
+    if (data.byteLength > 0) this.writeAligned(buffer, data);
     return buffer;
   }
 
@@ -171,7 +218,7 @@ export class Resources {
   ): void {
     const data = convert(array, conv);
     if (data.byteLength > e.size || e.buffer.size < Math.ceil(data.byteLength / 4) * 4) {
-      e.buffer.destroy();
+      this.destroyBuffer(e.buffer);
       e.buffer = this.createBuffer(data, usage, 'attr');
       e.size = data.byteLength;
       return;
@@ -184,26 +231,24 @@ export class Resources {
         // writeBuffer needs 4-byte aligned offsets/sizes
         const s0 = start & ~3;
         bytes = Math.min(Math.ceil((start + bytes - s0) / 4) * 4, data.byteLength - s0);
-        if (bytes > 0) this.device.queue.writeBuffer(e.buffer, s0, data.buffer, data.byteOffset + s0, bytes);
-        this.uploaded += bytes;
+        const aligned = Math.floor(bytes / 4) * 4;
+        if (aligned > 0) this.device.queue.writeBuffer(e.buffer, s0, data.buffer, data.byteOffset + s0, aligned);
+        if (bytes > aligned) {
+          const tail = new Uint8Array(4);
+          tail.set(new Uint8Array(data.buffer, data.byteOffset + s0 + aligned, bytes - aligned));
+          this.device.queue.writeBuffer(e.buffer, s0 + aligned, tail);
+        }
+        this.uploaded += Math.max(0, bytes);
       }
       return;
     }
-    const bytes = Math.floor(data.byteLength / 4) * 4;
-    if (bytes > 0) this.device.queue.writeBuffer(e.buffer, 0, data.buffer, data.byteOffset, bytes);
-    if (data.byteLength % 4) {
-      // tail (odd-sized uint16 index data): pad
-      const tail = new Uint8Array(4);
-      tail.set(new Uint8Array(data.buffer, data.byteOffset + bytes, data.byteLength - bytes));
-      this.device.queue.writeBuffer(e.buffer, bytes, tail);
-    }
-    this.uploaded += data.byteLength;
+    this.writeAligned(e.buffer, data);
   }
 
   releaseBuffer(key: object): void {
     const e = this.buffers.get(key);
     if (e) {
-      e.buffer.destroy();
+      this.destroyBuffer(e.buffer);
       this.buffers.delete(key);
     }
   }

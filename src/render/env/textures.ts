@@ -189,7 +189,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
 const NOISE3D_WGSL = /* wgsl */ `
 ${NOISE_WGSL}
+struct NP { zOffset: u32, pad0: u32, pad1: u32, pad2: u32 }
 @group(0) @binding(0) var dst: texture_storage_3d<rgba8unorm, write>;
+@group(0) @binding(1) var<uniform> NPu: NP;
 fn pworley3(p: vec3f, per: f32) -> f32 {
   let i = floor(p);
   let f = fract(p);
@@ -221,8 +223,9 @@ fn pperlin3(p: vec3f, per: f32) -> f32 {
   return mix(mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y), mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y), u.z);
 }
 @compute @workgroup_size(4, 4, 4)
-fn main(@builtin(global_invocation_id) id: vec3u) {
+fn main(@builtin(global_invocation_id) gid: vec3u) {
   let size = textureDimensions(dst);
+  let id = vec3u(gid.x, gid.y, gid.z + NPu.zOffset);
   if (any(id >= size)) { return; }
   let p = (vec3f(id) + 0.5) / vec3f(size);
   var pf = 0.0;
@@ -247,6 +250,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   textureStore(dst, id, vec4f(pw, w2 * 0.625 + w3 * 0.25 + w4 * 0.125, w3, w4));
 }`;
 
+const NOISE3D_SLICE_DEPTH = 16;
+
 export interface EnvTextures {
   /** 2D array: layer 0 = water detail normals (rg = n.xz·0.5+0.5, b = n.y, a = height), layer 1 = foam (r lace, g/b noise). */
   detail: Texture;
@@ -260,10 +265,9 @@ export interface EnvTextures {
   dispose(): void;
 }
 
-/** Generate the textures (recorded into renderer.encoder — call renderer.flush() afterwards). */
+/** Generate the textures (flushed in small batches outside a frame to avoid GPU TDR). */
 export function createEnvTextures(renderer: Renderer, lowSpec: boolean): EnvTextures {
   const dev = renderer.device;
-  const enc = renderer.encoder;
   const passes: FullscreenPass[] = [];
   const targets: RenderTarget[] = [];
   const buffers: GPUBuffer[] = [];
@@ -272,8 +276,9 @@ export function createEnvTextures(renderer: Renderer, lowSpec: boolean): EnvText
   function gen(size: number, code: string, entry: string, name: string): Texture {
     const rt = storageTarget(size, size, 'rgba8unorm', { mips: true, repeat: true, label: name });
     const pass = new FullscreenPass(dev, renderer.resources, { name, fragment: code, entry });
-    pass.render(rt, { encoder: enc });
+    pass.render(rt, { encoder: renderer.encoder });
     renderer.generateMipmaps(rt);
+    renderer.flush();
     passes.push(pass);
     targets.push(rt);
     return rt.texture;
@@ -284,10 +289,11 @@ export function createEnvTextures(renderer: Renderer, lowSpec: boolean): EnvText
   targets.push(detailRT);
   for (const [i, code] of [waterNormalWGSL(91), FOAM_WGSL].entries()) {
     const pass = new FullscreenPass(dev, renderer.resources, { name: `env.detail${i}`, fragment: code, entry: 'fs' });
-    pass.render(detailRT, { encoder: enc, layer: i });
+    pass.render(detailRT, { encoder: renderer.encoder, layer: i });
     passes.push(pass);
   }
   renderer.generateMipmaps(detailRT);
+  renderer.flush();
   const weather = gen(ts, WEATHER_WGSL, 'fs', 'env.weather');
   const sand = gen(512, SAND_WGSL, 'albedo', 'env.sand');
   const sandNormal = gen(512, SAND_WGSL, 'normal', 'env.sandNormal');
@@ -297,26 +303,29 @@ export function createEnvTextures(renderer: Renderer, lowSpec: boolean): EnvText
   const n = lowSpec ? 384 : 640;
   const accum = dev.createBuffer({ label: 'env.causticAccum', size: csize * csize * 4, usage: BufferUsage.STORAGE | BufferUsage.COPY_DST });
   buffers.push(accum);
-  enc.clearBuffer(accum);
+  const causticEnc = renderer.encoder;
+  causticEnc.clearBuffer(accum);
   const cp = new Params(dev, 'CP', { n: { value: n }, depth: { value: 1 }, size: { value: csize }, pad: { value: 0 } });
   cp.upload();
   params.push(cp);
   const splat: ComputeKernel = kernel(renderer, CAUSTIC_SPLAT_WGSL, 'main', 'env.causticSplat');
-  splat.dispatch(enc, [
+  splat.dispatch(causticEnc, [
     { binding: 0, resource: { buffer: accum } },
     { binding: 1, resource: { buffer: cp.buffer } },
   ], [Math.ceil(n / 8), Math.ceil(n / 8)]);
   const caustRT = storageTarget(csize, csize, 'rgba8unorm', { mips: true, repeat: true, label: 'env.caustics' });
   targets.push(caustRT);
   const finish = kernel(renderer, CAUSTIC_FINISH_WGSL, 'main', 'env.causticFinish');
-  finish.dispatch(enc, [
+  finish.dispatch(causticEnc, [
     { binding: 0, resource: { buffer: accum } },
     { binding: 1, resource: { buffer: cp.buffer } },
     { binding: 2, resource: storageView(caustRT, dev) },
   ], [csize / 8, csize / 8]);
   renderer.generateMipmaps(caustRT);
+  renderer.flush();
 
   let noise: { texture: GPUTexture; tex: Texture } | null = null;
+  let noiseKernel: ComputeKernel | null = null;
   const out: EnvTextures = {
     detail: detailRT.texture,
     caustics: caustRT.texture,
@@ -328,8 +337,26 @@ export function createEnvTextures(renderer: Renderer, lowSpec: boolean): EnvText
       if (noise && noise.texture.width === size) return noise.tex;
       noise?.texture.destroy();
       noise = storage3D(dev, size, 'rgba8unorm', 'env.cloudNoise3D');
-      const k = kernel(renderer, NOISE3D_WGSL, 'main', 'env.noise3D');
-      k.dispatch(renderer.encoder, [{ binding: 0, resource: noise.texture.createView({ dimension: '3d' }) }], [size / 4, size / 4, size / 4]);
+      noiseKernel ??= kernel(renderer, NOISE3D_WGSL, 'main', 'env.noise3D');
+      const view = noise.texture.createView({ dimension: '3d' });
+      const wgXY = Math.ceil(size / 4);
+      // Dispatch Z-slices in small batches (flushed separately outside a frame) so a 128³ bake never
+      // exceeds the 2 s Windows D3D12 TDR timeout on integrated GPUs.
+      for (let z = 0; z < size; z += NOISE3D_SLICE_DEPTH) {
+        const depth = Math.min(NOISE3D_SLICE_DEPTH, size - z);
+        const ubo = dev.createBuffer({ label: `env.noise3D.z${z}`, size: 16, usage: BufferUsage.UNIFORM | BufferUsage.COPY_DST });
+        dev.queue.writeBuffer(ubo, 0, new Uint32Array([z, 0, 0, 0]));
+        buffers.push(ubo);
+        noiseKernel.dispatch(
+          renderer.encoder,
+          [
+            { binding: 0, resource: view },
+            { binding: 1, resource: { buffer: ubo } },
+          ],
+          [wgXY, wgXY, Math.ceil(depth / 4)],
+        );
+        renderer.flush();
+      }
       out.noise3D = noise.tex;
       return noise.tex;
     },

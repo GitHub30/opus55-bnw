@@ -339,7 +339,6 @@ export function acquireTextures(renderer: Renderer, sizes: TextureSizes): Fortre
     return hit.tex;
   }
   const dev = renderer.device;
-  const encoder = renderer.encoder;
   const targets: RenderTarget[] = [];
   const passes: FullscreenPass[] = [];
   const out = {} as FortressTextures;
@@ -362,16 +361,17 @@ export function acquireTextures(renderer: Renderer, sizes: TextureSizes): Fortre
       },
       fragment: COMMON + PASS_B,
     });
-    passA.render(rtA, { encoder });
-    passB.render(rtB, { encoder });
+    // Flush each heavy procedural surface separately outside a frame so 2048² noise passes never exceed GPU TDR.
+    passA.render(rtA, { encoder: renderer.encoder });
+    renderer.flush();
+    passB.render(rtB, { encoder: renderer.encoder });
     renderer.generateMipmaps(rtA);
     renderer.generateMipmaps(rtB);
+    renderer.flush();
     out[name] = { a: rtA.texture, b: rtB.texture };
     targets.push(rtA, rtB);
     passes.push(passA, passB);
   }
-  // outside a frame (loading): submit now; inside one, the work goes out with the frame
-  renderer.flush();
   perR.set(key(sizes), { tex: out, refs: 1, targets, passes });
   return out;
 }

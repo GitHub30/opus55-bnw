@@ -607,16 +607,24 @@ export class Ocean {
   setSpec(spec: OceanGridSpec): void {
     if (spec.cols === this.spec.cols && spec.rows === this.spec.rows) return;
     this.spec = spec;
-    this.mesh.geometry.dispose();
+    disposeOwnedGeometry(this.mesh.geometry);
     this.mesh.geometry = buildGrid(spec);
-    this.edge.geometry.dispose();
+    disposeOwnedGeometry(this.edge.geometry);
     this.edge.geometry = buildEdge(spec.cols);
   }
 
   dispose(): void {
-    this.mesh.geometry.dispose();
-    this.edge.geometry.dispose();
+    disposeOwnedGeometry(this.mesh.geometry);
+    disposeOwnedGeometry(this.edge.geometry);
     this.material.dispose();
     this.edgeMaterial.dispose();
   }
+}
+
+function disposeOwnedGeometry(g: BufferGeometry): void {
+  g.getIndex()?.dispose();
+  for (const attr of Object.values(g.attributes)) {
+    if ('dispose' in attr && typeof attr.dispose === 'function') attr.dispose();
+  }
+  g.dispose();
 }
