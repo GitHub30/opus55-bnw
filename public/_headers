@@ -1,0 +1,3 @@
+/*
+  Reporting-Endpoints: crash-reporting="https://steelwake-ranking.6j.workers.dev/v1/reports", default="https://steelwake-ranking.6j.workers.dev/v1/reports"
+  Document-Policy: include-js-call-stacks-in-crash-reports

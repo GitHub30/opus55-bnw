@@ -79,7 +79,7 @@ function consumeStageParam(): void {
 function showFatal(root: HTMLElement, err: unknown, leave: () => void): void {
   root.hidden = false;
   root.querySelector('.sw-fatal')?.remove();
-  const noGpu = /webgpu/i.test(String((err as Error)?.message || err));
+  const noGpu = /webgpu|webgl/i.test(String((err as Error)?.message || err));
   const box = document.createElement('div');
   box.className = 'sw-fatal';
   box.setAttribute('role', 'alertdialog');

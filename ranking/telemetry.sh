@@ -106,7 +106,7 @@ def browser(ua):
     return f'{name} / {os_}'
 
 
-ERROR_KINDS = ('error', 'unhandledrejection', 'resource', 'chunk_load', 'boot_fail', 'gpu_error', 'gpu_lost', 'webgl_lost', 'sw_error', 'warn')
+ERROR_KINDS = ('error', 'unhandledrejection', 'resource', 'chunk_load', 'boot_fail', 'gpu_error', 'gpu_lost', 'webgl_lost', 'sw_error', 'loaf', 'report', 'crash_report', 'warn')
 
 
 def summary(hours):

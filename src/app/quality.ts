@@ -56,12 +56,16 @@ export function classifyAutoQuality(p: DeviceProfile): QualityLevel {
  * its supersampling budget) then trades resolution for frame rate where needed. The player can still pick
  * any level in Settings.
  */
-export function autoQuality(renderer: Renderer): QualityLevel {
+export function autoQualityFromGpu(gpu: string): QualityLevel {
   return classifyAutoQuality({
-    gpu: gpuName(renderer),
+    gpu,
     coarse: matchMedia('(pointer: coarse)').matches,
     small: Math.max(screen.width, screen.height) < 1100,
     cores: navigator.hardwareConcurrency || 4,
     mem: (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8,
   });
+}
+
+export function autoQuality(renderer: Renderer): QualityLevel {
+  return autoQualityFromGpu(gpuName(renderer));
 }

@@ -7,19 +7,23 @@
  *   POST /v1/name    {cid,key,name}
  *   POST /v1/t       {s,app,page,lang,ua,uach,device,events:[{kind,seq,ts,message,stack,src,extra}]}
  *                    diagnostics batch (src/app/telemetry.ts) → 204; Content-Type text/plain or JSON
+ *   POST /v1/reports [{age,type,url,user_agent,body:{reason,stack,crash_report_api,...}}]
+ *                    W3C Reporting API / CrashReport endpoint (application/reports+json) → 204
  *
  * Boards: c1…c12 (campaign stages), s0…s4 (skirmish difficulties).
  * A player is a random client id (public inside the game only, never returned) plus a secret key whose
  * SHA-256 is stored on first use; later writes must present the same key, so nobody can post under
  * (or rename) someone else's entry. No IP addresses are stored, only a salted daily hash for rate limits.
  *
- * Diagnostics (table `telemetry`): errors, crashes, device / browser / GPU details and frame-rate samples,
- * keyed by a random per-page-load session id (unrelated to the ranking client id). Write-only: there is no
- * read endpoint (query with ranking/telemetry.sh). Every field is validated and clipped here; rows older
- * than 90 days are deleted by the daily cron trigger (scheduled handler, set up by deploy.sh).
+ * Diagnostics (table `telemetry`): errors, crashes, LoAF hangs, Reporting API reports, device / browser /
+ * GPU details and frame-rate samples, keyed by a random per-page-load session id (unrelated to the ranking
+ * client id). Write-only: there is no read endpoint (query with ranking/telemetry.sh). Every field is
+ * validated and clipped here; rows older than 90 days are deleted by the daily cron trigger (scheduled
+ * handler, set up by deploy.sh).
  */
 
 const ORIGINS = [/^https:\/\/github30\.github\.io$/, /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/];
+const REPORT_ORIGINS = [...ORIGINS, /^https:\/\/steelwake[\w-]*\.(pages\.dev|workers\.dev)$/];
 const BOARD_RE = /^(c([1-9]|1[0-2])|s[0-4])$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const KEY_RE = /^[0-9a-f]{64}$/;
@@ -44,6 +48,9 @@ const TM_KINDS = new Set([
   'gpu_error',
   'sw_error',
   'perf',
+  'loaf',
+  'report',
+  'crash_report',
   'unclean_exit',
   'warn',
 ]);
@@ -60,6 +67,7 @@ export default {
       const path = url.pathname.replace(/\/+$/, '');
       if (req.method === 'GET' && path === '/v1/health') return json({ ok: true }, 200, cors);
       if (path === '/v1/t') return await telemetry(req, env, ctx, origin, cors);
+      if (path === '/v1/reports') return await reportsEndpoint(req, env, ctx, origin, cors);
       const m = path.match(/^\/v1\/board\/([a-z0-9]+)$/);
       if (req.method === 'GET' && m) {
         const board = m[1];
@@ -230,6 +238,186 @@ async function tmStore(db, b, ipHash, now) {
         ins.bind(now, e.client_ts, b.session, e.seq, e.kind, e.message, e.stack, e.src, b.app, b.page, b.lang, b.ua, b.uach, b.device, e.extra, b.country, ipHash),
       ),
   );
+}
+
+/**
+ * POST /v1/reports — W3C Reporting API v1 endpoint (`Content-Type: application/reports+json` or JSON).
+ * Receives out-of-process browser CrashReports (including `body.crash_report_api` from `window.crashReport`
+ * and `body.stack` from `Document-Policy: include-js-call-stacks-in-crash-reports`) plus interventions,
+ * deprecations, CSP and COEP reports. Browser crash reports frequently omit `Origin` (or send `Origin: null`),
+ * so every report's `url` origin is validated against REPORT_ORIGINS instead of requiring an Origin header.
+ */
+async function reportsEndpoint(req, env, ctx, origin, cors) {
+  if (req.method !== 'POST') return json({ error: 'method' }, 405, { ...cors, Allow: 'POST, OPTIONS' });
+  const rCors = REPORT_ORIGINS.some((r) => r.test(origin)) ? { ...cors, 'Access-Control-Allow-Origin': origin } : cors;
+  if (origin && origin !== 'null' && !REPORT_ORIGINS.some((r) => r.test(origin))) return json({ error: 'origin' }, 403, rCors);
+  const type = (req.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+  if (type && type !== 'application/reports+json' && type !== 'application/json' && type !== 'text/plain') {
+    return json({ error: 'content_type' }, 415, rCors);
+  }
+  const text = await readLimited(req, TM_MAX_BODY);
+  if (text === null) return json({ error: 'too_large' }, 413, rCors);
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return json({ error: 'bad_json' }, 400, rCors);
+  }
+  const now = Date.now();
+  const ipHash = await dailyIpHash(req);
+  const parsed = parseReportingBatch(body, req, ipHash, now);
+  if (parsed === null) return json({ error: 'bad_reports' }, 400, rCors);
+  if (parsed.rejected && !parsed.rows.length) return json({ error: 'origin' }, 403, rCors);
+  if (parsed.rows.length) {
+    ctx.waitUntil(
+      tmStoreReports(env.DB, parsed.rows, ipHash, now).catch((e) => console.error('reports insert', String((e && e.message) || e))),
+    );
+  }
+  return new Response(null, { status: 204, headers: { ...rCors, 'Cache-Control': 'no-store' } });
+}
+
+/**
+ * Parse and validate a W3C Reporting API payload (array of reports or a single report object).
+ * Exported so unit tests can verify validation, CrashReportContext extraction, and origin checks.
+ */
+export function parseReportingBatch(payload, req, ipHash, now) {
+  const list = Array.isArray(payload) ? payload : payload && typeof payload === 'object' ? [payload] : null;
+  if (!list || list.length === 0 || list.length > TM_MAX_EVENTS) return null;
+  const country = req.cf && typeof req.cf.country === 'string' && /^[A-Z0-9]{2}$/.test(req.cf.country) ? req.cf.country : null;
+  const reqUa = req.headers.get('User-Agent') || '';
+  const uach = jsonBlob(lowEntropyHints(req));
+  const fallbackSession = 'rep_' + String(ipHash || 'anon').slice(0, 12) + '_' + Math.floor(now / 3600e3).toString(36);
+  const rows = [];
+  let rejected = 0;
+
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(typeof item.url === 'string' ? item.url : '');
+    } catch {
+      rejected++;
+      continue;
+    }
+    if (!REPORT_ORIGINS.some((r) => r.test(parsedUrl.origin))) {
+      rejected++;
+      continue;
+    }
+    const rType = clip(item.type, 40) || 'unknown';
+    const kind = rType === 'crash' ? 'crash_report' : 'report';
+    const rb = item.body && typeof item.body === 'object' && !Array.isArray(item.body) ? item.body : {};
+    const cra = rb.crash_report_api && typeof rb.crash_report_api === 'object' && !Array.isArray(rb.crash_report_api) ? rb.crash_report_api : null;
+
+    const session = cra && typeof cra.session === 'string' && TM_SESSION_RE.test(cra.session) ? cra.session : fallbackSession;
+    const app = cra && typeof cra.app === 'string' ? clip(cra.app.replace(/[^\w.+-]/g, ''), 40) : null;
+    const page = clip(parsedUrl.pathname, 200);
+    const ua = clip(reqUa || (typeof item.user_agent === 'string' ? item.user_agent : ''), 512);
+    const age = typeof item.age === 'number' && Number.isFinite(item.age) && item.age >= 0 && item.age < 7 * 86400e3 ? Math.round(item.age) : null;
+    const client_ts = age !== null ? Math.round(now - age) : now;
+    const stack = clip(rb.stack, 4000);
+
+    let message;
+    if (rType === 'crash') {
+      const reason = clip(rb.reason, 40);
+      const vis = clip(rb.visibility_state, 20);
+      const phase = clip(cra?.phase ?? cra?.state, 40);
+      const renderer = clip(cra?.renderer, 20);
+      const lastLoaf = clip(cra?.lastLoaf, 120);
+      const parts = [
+        `CrashReport${reason ? ` (${reason})` : ''}`,
+        vis,
+        phase,
+        renderer,
+        lastLoaf ? `loaf: ${lastLoaf}` : null,
+      ].filter(Boolean);
+      message = clip(parts.join(' · '), 600);
+    } else {
+      const id = clip(rb.id ?? rb.effectiveDirective ?? rb.featureId ?? rb.reason, 80);
+      const detail = clip(rb.message ?? rb.blockedURL ?? rb.reason, 400);
+      message = clip(`[${rType}]${id ? ` ${id}:` : ''}${detail ? ` ${detail}` : ''}`, 600);
+    }
+
+    let src = page;
+    if (typeof rb.sourceFile === 'string' && rb.sourceFile) {
+      let sf = rb.sourceFile;
+      try {
+        const u = new URL(sf, parsedUrl.origin);
+        sf = u.origin === parsedUrl.origin ? u.pathname : u.origin + u.pathname;
+      } catch {
+        /* keep */
+      }
+      const line = typeof rb.lineNumber === 'number' && Number.isFinite(rb.lineNumber) ? `:${Math.round(rb.lineNumber)}` : '';
+      const col = typeof rb.columnNumber === 'number' && Number.isFinite(rb.columnNumber) ? `:${Math.round(rb.columnNumber)}` : '';
+      src = clip(`${sf}${line}${col}`, 300);
+    }
+
+    const bodyRest = {};
+    for (const [k, v] of Object.entries(rb)) {
+      if (k === 'stack' || k === 'crash_report_api') continue;
+      bodyRest[k] = v;
+    }
+
+    const device =
+      cra && (cra.gpu || cra.renderer)
+        ? jsonBlob({
+            renderer: cra.renderer,
+            adapter: cra.gpu ? { description: cra.gpu } : undefined,
+          })
+        : null;
+
+    const extra = jsonBlob({
+      reportType: rType,
+      age,
+      reason: rb.reason,
+      is_top_level: rb.is_top_level,
+      visibility_state: rb.visibility_state,
+      crash_report_api: cra,
+      body: Object.keys(bodyRest).length ? bodyRest : undefined,
+    });
+
+    rows.push({
+      session,
+      client_ts,
+      kind,
+      message,
+      stack,
+      src,
+      app,
+      page,
+      ua,
+      uach,
+      device,
+      extra,
+      country,
+    });
+  }
+  return { rows, rejected };
+}
+
+async function tmStoreReports(db, rows, ipHash, now) {
+  const ip = await db.prepare('SELECT COUNT(*) AS n FROM telemetry WHERE ip_hash = ? AND ts > ?').bind(ipHash, now - 3600e3).first();
+  let ipRoom = TM_PER_IP_HOUR - (ip?.n || 0);
+  if (ipRoom <= 0) return;
+
+  const sessions = [...new Set(rows.map((r) => r.session))];
+  const sesCounts = new Map();
+  const sesRes = await db.batch(sessions.map((s) => db.prepare('SELECT COUNT(*) AS n FROM telemetry WHERE session = ?').bind(s)));
+  for (let i = 0; i < sessions.length; i++) sesCounts.set(sessions[i], sesRes[i].results[0]?.n || 0);
+
+  const ins = db.prepare(
+    `INSERT INTO telemetry (ts, client_ts, session, seq, kind, message, stack, src, app_version, page, lang, ua, uach, device, extra, country, ip_hash)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const stmts = [];
+  for (const r of rows) {
+    if (ipRoom <= 0) break;
+    const sc = sesCounts.get(r.session) || 0;
+    if (sc >= TM_PER_SESSION) continue;
+    sesCounts.set(r.session, sc + 1);
+    ipRoom--;
+    stmts.push(ins.bind(now, r.client_ts, r.session, null, r.kind, r.message, r.stack, r.src, r.app, r.page, null, r.ua, r.uach, r.device, r.extra, r.country, ipHash));
+  }
+  if (stmts.length) await db.batch(stmts);
 }
 
 /** Chromium's low-entropy client hints (sent on every request) — used when the page sent no uach. */

@@ -12,11 +12,15 @@
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
+    "@types/three": "^0.187.0",
     "lighthouse": "^13.8.0",
     "node-html-parser": "^9.0.22",
     "sharp": "^0.35.6",
     "tsx": "^4.23.16",
     "typescript": "^7.0.2",
     "vite": "^8.4.4"
+  },
+  "dependencies": {
+    "three": "^0.187.0"
   }
 }

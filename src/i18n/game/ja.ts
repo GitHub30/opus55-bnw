@@ -270,7 +270,7 @@ export default {
   'menu.loadingShaders': 'シェーダーをコンパイル中…',
   'menu.loadingStage': '艦隊を展開中…',
   'menu.ready': '準備完了',
-  'menu.noWebgpu': 'お使いの端末またはブラウザは WebGPU に対応していません。最新の Chrome / Edge、Safari 26 以降、または Firefox 141 以降でお試しください。',
+  'menu.noWebgpu': 'お使いの端末またはブラウザは WebGPU / WebGL2 に対応していません。ハードウェアアクセラレーションを有効にするか、対応ブラウザでお試しください。',
   'menu.versus': 'アズール艦隊 vs エンバー・アルマダ',
 
   // ── 遊び方

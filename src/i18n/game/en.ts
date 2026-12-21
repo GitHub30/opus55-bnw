@@ -271,7 +271,7 @@ export default {
   'menu.loadingShaders': 'Compiling shaders…',
   'menu.loadingStage': 'Deploying the fleet…',
   'menu.ready': 'Ready',
-  'menu.noWebgpu': 'This device or browser does not support WebGPU. Please use a recent Chrome or Edge, Safari 26 or later, or Firefox 141 or later.',
+  'menu.noWebgpu': 'This device or browser does not support WebGPU or WebGL2. Please enable hardware acceleration or use a modern browser.',
   'menu.versus': 'Azure Fleet vs Ember Armada',
 
   // ── how to play

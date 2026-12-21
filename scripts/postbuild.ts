@@ -344,7 +344,7 @@ function jsonLd(code: Lang, doc: HTMLElement, facts: GameFacts): unknown {
         operatingSystem: 'Windows, macOS, Linux, ChromeOS, Android, iOS, iPadOS',
         applicationCategory: 'GameApplication',
         applicationSubCategory: 'Strategy game',
-        browserRequirements: 'Requires JavaScript and WebGPU',
+        browserRequirements: 'Requires JavaScript and WebGPU or WebGL2',
         playMode: 'SinglePlayer',
         numberOfPlayers: { '@type': 'QuantitativeValue', minValue: 1, maxValue: 1 },
         inLanguage: allLangs,
@@ -563,7 +563,7 @@ function llmsTxt(facts: GameFacts): string {
 STEELWAKE is an original game: its name, the fictional factions (${FACTIONS[0].name} and ${FACTIONS[1].name}), units, stages and art are its own designs. ${FLAGS_FACT} Key facts:
 
 - Price: free — no ads, no in-app purchases, no account.
-- Runs in: modern browsers with WebGPU (recent Chrome/Edge, Safari 26+, Firefox 141+) on desktop, tablet and phone; installable as an app (PWA), full-screen landscape, works offline.
+- Runs in: modern browsers with WebGPU (recent Chrome/Edge, Safari 26+, Firefox 141+) with automatic WebGL2 fallback on desktop, tablet and phone; installable as an app (PWA), full-screen landscape, works offline.
 - Genre: real-time naval lane strategy / siege, single player; ${STAGES.length} campaign stages plus skirmish.
 - Online ranking: every finished battle (victory or defeat) is registered automatically on a world ranking for its campaign stage or skirmish difficulty, under a commander name the player picks.
 - Languages: English, Japanese, Simplified Chinese, Korean, Vietnamese (follows the browser language).
@@ -613,8 +613,8 @@ STEELWAKE is an original real-time naval siege strategy game in photoreal 3D. Th
 - Languages: ${LANGS.map((l) => `${l.native} (${SITE_URL}${l.path})`).join(', ')}
 - Version: ${VERSION}
 - Price: free — no ads, no in-app purchases, no account
-- Platforms: Windows, macOS, Linux, ChromeOS, Android, iPhone and iPad in browsers with WebGPU; installable web app (full-screen, landscape) that works offline
-- Built with: its own WebGPU engine (WGSL shaders), Rust compiled to WebAssembly for terrain generation, TypeScript, Vite; hosted on GitHub Pages
+- Platforms: Windows, macOS, Linux, ChromeOS, Android, iPhone and iPad in browsers with WebGPU or WebGL2; installable web app (full-screen, landscape) that works offline
+- Built with: its own WebGPU engine (WGSL shaders) with lazy-loaded WebGL2 fallback, Rust compiled to WebAssembly for terrain generation, TypeScript, Vite; hosted on GitHub Pages
 
 ## Overview
 
@@ -851,7 +851,7 @@ ${LANGS.map((l) => `<li><a href="${base}${l.path}" lang="${l.htmlLang}" hreflang
 
 /** Files that are not needed offline (store / crawler assets and fallback image formats). */
 function precacheable(rel: string): boolean {
-  if (/^(sw\.js|404\.html|sitemap\.xml|robots\.txt|llms(-full)?\.txt|\.nojekyll|THIRD-PARTY-LICENSES\.txt)$/.test(rel)) return false;
+  if (/^(sw\.js|404\.html|sitemap\.xml|robots\.txt|llms(-full)?\.txt|\.nojekyll|_headers|THIRD-PARTY-LICENSES\.txt)$/.test(rel)) return false;
   if (/^(og|screenshots|press)\//.test(rel)) return false; // press/: article images (Qiita), not used by the game
   // Result tracks (several MB each): streamed with Range requests, never stored by the service worker.
   if (/^audio\//.test(rel)) return false;
