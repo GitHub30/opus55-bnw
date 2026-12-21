@@ -129,17 +129,19 @@ fn shadowCascadeSample(ci: i32, worldPos: vec3f, fragCoord: vec2f) -> f32 {
   // reversed-Z light depth: lit when our depth >= stored depth (minus bias)
   let refZ = ndc.z + frame.shadowParams.x;
   let texel = frame.shadowParams.z;
-  // softer for far cascades in texel units (their texels are larger in world space already)
-  let radius = frame.shadowParams2.x * texel * select(1.0, 0.6, ci > 1);
+  // Cascade-adaptive PCF: full 12-tap on hero cascade 0, 8-tap mid-range, 4-tap distant cascades
+  let taps = select(select(12, 8, ci == 1), 4, ci > 1);
+  let radius = frame.shadowParams2.x * texel * select(select(1.0, 0.78, ci == 1), 0.55, ci > 1);
   let a = ign(fragCoord) * 6.2831853;
   let cs = vec2f(cos(a), sin(a));
   var sum = 0.0;
   for (var i = 0; i < 12; i++) {
+    if (i >= taps) { break; }
     let p = POISSON[i];
     let o = vec2f(p.x * cs.x - p.y * cs.y, p.x * cs.y + p.y * cs.x) * radius;
     sum += textureSampleCompareLevel(shadowMap, shadowSamp, uv + o, ci, refZ);
   }
-  return sum / 12.0;
+  return sum / f32(taps);
 }
 
 /** 1 = fully lit by the sun, 0 = in shadow. worldNormal is used for the normal-offset bias. */
@@ -219,6 +221,11 @@ fn shadeSurface(s: Surface, worldPos: vec3f, fragCoord: vec2f) -> vec3f {
   let f90 = mix(s.specularIntensity, 1.0, s.metalness);
   let roughness = s.roughness;
 
+  // Split-sum DFG lookup shared by both direct multi-scattering energy compensation and IBL
+  let fab = envDFG(dotNV, roughness);
+  let Ess = fab.x + fab.y;
+  let msDirect = vec3f(1.0) + f0 * (1.0 / max(Ess, 0.12) - 1.0);
+
   var directDiffuse = vec3f(0.0);
   var directSpecular = vec3f(0.0);
   var ccSpecular = vec3f(0.0);
@@ -230,10 +237,13 @@ fn shadeSurface(s: Surface, worldPos: vec3f, fragCoord: vec2f) -> vec3f {
     let dotNL = saturate(dot(N, L));
     if (dotNL > 0.0) {
       let sh = sunShadow(worldPos, s.geomNormal, fragCoord);
-      let radiance = frame.sunColor.rgb * envSunVisibility(worldPos) * sh;
+      // Lagarde micro-shadowing: recessed weld seams, deck crevices, and strata cavities cast fine directional shadow
+      let microAperture = saturate(2.0 * s.ao - 1.0 + dotNL);
+      let microSh = mix(1.0, microAperture * microAperture, 0.5);
+      let radiance = frame.sunColor.rgb * envSunVisibility(worldPos) * sh * microSh;
       let irr = radiance * dotNL;
       directDiffuse += irr * diffuseColor * RECIPROCAL_PI;
-      directSpecular += irr * BRDF_GGX(L, V, N, f0, f90, roughness);
+      directSpecular += irr * BRDF_GGX(L, V, N, f0, f90, roughness) * msDirect;
       if (s.sheenRoughness < 1.0 || any(s.sheenColor > vec3f(0.0))) {
         directSpecular += irr * BRDF_Sheen(L, V, N, s.sheenColor, s.sheenRoughness);
       }
@@ -257,7 +267,7 @@ fn shadeSurface(s: Surface, worldPos: vec3f, fragCoord: vec2f) -> vec3f {
     if (dotNL <= 0.0) { continue; }
     let irr = pl.color.rgb * (pointAttenuation(dist, pl.posRange.w, pl.color.w) * dotNL);
     directDiffuse += irr * diffuseColor * RECIPROCAL_PI;
-    directSpecular += irr * BRDF_GGX(L, V, N, f0, f90, roughness);
+    directSpecular += irr * BRDF_GGX(L, V, N, f0, f90, roughness) * msDirect;
   }
 
   // ── indirect: SH irradiance + hemisphere/ambient + prefiltered specular with multi-scattering
@@ -270,9 +280,7 @@ fn shadeSurface(s: Surface, worldPos: vec3f, fragCoord: vec2f) -> vec3f {
   let horizon = saturate(1.0 + 1.1 * dot(R, s.geomNormal));
   let radiance = envRadiance(R, roughness) * iblI * horizon * horizon;
 
-  let fab = envDFG(dotNV, roughness);
   let singleScatter = f0 * fab.x + vec3f(f90 * fab.y);
-  let Ess = fab.x + fab.y;
   let Ems = 1.0 - Ess;
   let Favg = f0 + (1.0 - f0) * 0.047619;
   let Fms = singleScatter * Favg / (1.0 - Ems * Favg);

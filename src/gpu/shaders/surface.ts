@@ -147,9 +147,6 @@ fn buildSurface(in: VOut, front: bool) -> Surface {
 #else
   geomN = geomN * faceSign;
 #endif
-  // specular anti-aliasing: widen roughness where the normal varies quickly across the pixel
-  let dxy = max(abs(dpdx(geomN)), abs(dpdy(geomN)));
-  let geometryRoughness = max(max(dxy.x, dxy.y), dxy.z);
   var rough = material.params.x;
   var metal = material.params.y;
 #ifdef USE_ROUGHNESS_MAP
@@ -168,13 +165,23 @@ fn buildSurface(in: VOut, front: bool) -> Surface {
   mapN = vec3f(mapN.xy * material.params2.xy, mapN.z);
   N = perturbNormal(in.worldPos, geomN, in.uv, mapN, faceSign);
 #endif
+  // Kaplanyan-Hill / Filament specular AA: filter both geometric and normal-map variance in squared-roughness
+  // space so close-up plating stays razor-sharp while distant masts, rivets, and deck grain never shimmer.
+  let dNdx = dpdx(N);
+  let dNdy = dpdy(N);
+  let normalVar = min(2.0 * (dot(dNdx, dNdx) + dot(dNdy, dNdy)), 0.18);
+  let dGdx = dpdx(geomN);
+  let dGdy = dpdy(geomN);
+  let geomVar = min(2.0 * (dot(dGdx, dGdx) + dot(dGdy, dGdy)), 0.18);
+  let baseR = max(rough, 0.045);
+  let baseCC = max(material.params3.x, 0.045);
   s.normal = N;
   s.geomNormal = geomN;
-  s.roughness = min(max(rough, 0.0525) + geometryRoughness, 1.0);
+  s.roughness = clamp(sqrt(baseR * baseR + normalVar), 0.045, 1.0);
   s.metalness = saturate(metal);
   s.envIntensity = material.params2.z;
   s.clearcoat = material.params2.w;
-  s.clearcoatRoughness = min(max(material.params3.x, 0.0525) + geometryRoughness, 1.0);
+  s.clearcoatRoughness = clamp(sqrt(baseCC * baseCC + geomVar), 0.045, 1.0);
   s.sheenColor = material.sheenColor.rgb;
   s.sheenRoughness = material.params3.y;
   s.specularIntensity = material.params3.z;

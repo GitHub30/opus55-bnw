@@ -23,6 +23,8 @@ import { buildEmber } from './ember';
 import { rng, smoothstep } from './noise';
 import { NightProbe } from './night';
 import { lastHeadlandBackend } from './headland';
+import { azureCuts, azureFlats } from './headlandCore';
+import { startHeadlandPrebuild } from './headlandWorker';
 import { initWasm } from '../../wasm';
 
 const EXTRAS: Partial<Record<MatKey, ExtraAttr[]>> = {
@@ -36,11 +38,18 @@ const NO_SHADOW = new Set<MatKey>(['lights', 'beams', 'glass', 'kelp']);
 
 /**
  * Async part of the fortress setup, awaited by the integration during loading, BEFORE createFortress():
- * loads the Rust/WebAssembly terrain generator (src/wasm) so the team 0 headland is built in WASM
- * (~3-5x faster than the TypeScript generator). Never rejects: on failure createFortress() silently uses
- * the TypeScript generator. createFortress() itself stays synchronous.
+ * builds the team 0 headland in a Web Worker using the Rust/WebAssembly generator (falling back to TS
+ * inside the worker, or to main-thread WASM/TS when Workers are unavailable). Never rejects.
  */
-export async function prepareFortressAssets(): Promise<void> {
+export async function prepareFortressAssets(lod?: 0 | 1 | 2): Promise<void> {
+  if (lod !== undefined && typeof Worker !== 'undefined') {
+    try {
+      const prebuilt = await startHeadlandPrebuild({ lod, flats: azureFlats(), cuts: azureCuts() });
+      if (prebuilt) return;
+    } catch {
+      /* fall through to main-thread WASM init */
+    }
+  }
   try {
     await initWasm();
   } catch (e) {

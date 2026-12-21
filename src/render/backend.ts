@@ -42,6 +42,8 @@ export interface RenderEngineOptions {
 export interface AppEnvironment extends Environment {
   /** Resize screen-sized passes to the current drawing-buffer dimensions (WebGPU). */
   setViewSize(width: number, height: number): void;
+  /** Resolve once any off-thread distant terrain refinement has completed. */
+  waitReady?(): Promise<void>;
 }
 
 export interface AppUnitRenderer extends UnitRenderer {
@@ -228,8 +230,10 @@ export const webgpuBackend: RenderBackend = {
         return engine.recover();
       },
       async compile(giveUp) {
-        void engine.post.warm(engine.gpu.preferredFormat);
-        const p = engine.renderer.compile(engine.scene, engine.camera, engine.hdr);
+        const p = Promise.all([
+          engine.post.warm(engine.gpu.preferredFormat),
+          engine.renderer.compile(engine.scene, engine.camera, engine.hdr),
+        ]).then(() => undefined);
         if (giveUp) await Promise.race([p, giveUp]);
         else await p;
       },
@@ -253,7 +257,7 @@ export const webgpuBackend: RenderBackend = {
         return units;
       },
       prepareFortressAssets() {
-        return prepareFortressAssets();
+        return prepareFortressAssets(engine.quality.modelLod);
       },
       createFortress(team, env) {
         const f = createFortress(deps(), team);

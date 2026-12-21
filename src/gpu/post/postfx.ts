@@ -31,6 +31,8 @@ export interface PostSettings {
   /** Mild saturation/contrast adjustment after tone mapping (1 = none). */
   saturation: number;
   contrast: number;
+  /** Fused Robust Contrast-Adaptive Sharpening (0..0.5, applied ring-free in the LDR pass). */
+  sharpen: number;
 }
 
 const COMMON = /* wgsl */ `
@@ -40,7 +42,7 @@ struct Post {
   texel: vec2f, radius: f32, time: f32,
   vignette: f32, grain: f32, aberration: f32, toneMap: f32,
   resolution: vec2f, keepAlpha: f32, saturation: f32,
-  contrast: f32, bloomOn: f32, pad0: f32, pad1: f32,
+  contrast: f32, bloomOn: f32, sharpen: f32, pad1: f32,
 }
 @group(0) @binding(0) var<uniform> P: Post;
 @group(0) @binding(1) var src: texture_2d<f32>;
@@ -181,6 +183,7 @@ fn srgbEncode(c: vec3f) -> vec3f {
   return select(hi, lo, c <= vec3f(0.0031308));
 }
 fn hash(p: vec2f) -> f32 { var q = fract(p * vec2f(443.897, 441.423)); q += dot(q, q.yx + 19.19); return fract((q.x + q.y) * q.x); }
+fn postIgn(p: vec2f) -> f32 { return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715)))); }
 
 @fragment fn composite(in: FSIn) -> @location(0) vec4f {
   let uv = in.uv;
@@ -197,6 +200,28 @@ fn hash(p: vec2f) -> f32 { var q = fract(p * vec2f(443.897, 441.423)); q += dot(
     let s = textureSampleLevel(src, samp, uv, 0.0);
     hdr = s.rgb;
     alpha = s.a;
+  }
+  if (P.sharpen > 0.001) {
+    let t = P.texel;
+    let cM = sane(hdr) * P.exposure;
+    let cN = sane(textureSampleLevel(src, samp, uv + vec2f(0.0, -t.y), 0.0).rgb) * P.exposure;
+    let cS = sane(textureSampleLevel(src, samp, uv + vec2f(0.0, t.y), 0.0).rgb) * P.exposure;
+    let cW = sane(textureSampleLevel(src, samp, uv + vec2f(-t.x, 0.0), 0.0).rgb) * P.exposure;
+    let cE = sane(textureSampleLevel(src, samp, uv + vec2f(t.x, 0.0), 0.0).rgb) * P.exposure;
+    let lM = lum(cM);
+    let pM = lM / (1.0 + lM);
+    let lN = lum(cN); let pN = lN / (1.0 + lN);
+    let lS = lum(cS); let pS = lS / (1.0 + lS);
+    let lW = lum(cW); let pW = lW / (1.0 + lW);
+    let lE = lum(cE); let pE = lE / (1.0 + lE);
+    let mn = min(pM, min(min(pN, pS), min(pW, pE)));
+    let mx = max(pM, max(max(pN, pS), max(pW, pE)));
+    let amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0));
+    let w = amp * (-0.18 * P.sharpen);
+    let pSharp = clamp((pM + (pN + pS + pW + pE) * w) / (1.0 + 4.0 * w), 0.0, 0.999);
+    let lSharp = pSharp / (1.0 - pSharp);
+    let gain = select(1.0, clamp(lSharp / lM, 0.72, 1.38), lM > 1e-4 && amp > 1e-4);
+    hdr *= gain;
   }
   if (P.bloomOn > 0.5) {
     hdr += textureSampleLevel(bloomTex, samp, uv, 0.0).rgb * P.bloomStrength;
@@ -219,11 +244,14 @@ fn hash(p: vec2f) -> f32 { var q = fract(p * vec2f(443.897, 441.423)); q += dot(
     c *= mix(1.0 - P.vignette, 1.0, v);
   }
   var o = srgbEncode(c);
+  let px = uv * P.resolution;
   if (P.grain > 0.0) {
-    let n = hash(uv * P.resolution + fract(P.time * 13.7) * 91.0) - 0.5;
+    let n = hash(px + fract(P.time * 13.7) * 91.0) - 0.5;
     o += n * P.grain * (1.0 - lum(o) * 0.7);
   }
-  o = clamp(o, vec3f(0.0), vec3f(1.0));
+  // Triangular-PDF IGN dithering eliminates 8-bit banding across smooth sunset skies and deep water gradients
+  let tri = (postIgn(px) + postIgn(px + vec2f(17.3, 31.1)) - 1.0) * (0.75 / 255.0);
+  o = clamp(o + tri, vec3f(0.0), vec3f(1.0));
   // alpha: scene alpha (thumbnails) or luma for FXAA
   let a = select(dot(o, vec3f(0.299, 0.587, 0.114)), alpha, P.keepAlpha > 0.5);
   return vec4f(o, a);
@@ -236,23 +264,92 @@ ${COMMON}
   let rcp = P.texel;
   let uv = in.uv;
   let rgbM = textureSampleLevel(src, samp, uv, 0.0);
-  let lumaM = rgbM.a;
-  let lumaNW = textureSampleLevel(src, samp, uv + vec2f(-1.0, -1.0) * rcp, 0.0).a;
-  let lumaNE = textureSampleLevel(src, samp, uv + vec2f(1.0, -1.0) * rcp, 0.0).a;
-  let lumaSW = textureSampleLevel(src, samp, uv + vec2f(-1.0, 1.0) * rcp, 0.0).a;
-  let lumaSE = textureSampleLevel(src, samp, uv + vec2f(1.0, 1.0) * rcp, 0.0).a;
-  let lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
-  let lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
-  if (lumaMax - lumaMin < max(0.0312, lumaMax * 0.125)) { return vec4f(rgbM.rgb, 1.0); }
-  var dir = vec2f(-((lumaNW + lumaNE) - (lumaSW + lumaSE)), ((lumaNW + lumaSW) - (lumaNE + lumaSE)));
-  let dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * 0.125), 1.0 / 128.0);
-  let rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
-  dir = clamp(dir * rcpDirMin, vec2f(-8.0), vec2f(8.0)) * rcp;
-  let rgbA = 0.5 * (textureSampleLevel(src, samp, uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb + textureSampleLevel(src, samp, uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb);
-  let rgbB = rgbA * 0.5 + 0.25 * (textureSampleLevel(src, samp, uv + dir * -0.5, 0.0).rgb + textureSampleLevel(src, samp, uv + dir * 0.5, 0.0).rgb);
-  let lumaB = dot(rgbB, vec3f(0.299, 0.587, 0.114));
-  if (lumaB < lumaMin || lumaB > lumaMax) { return vec4f(rgbA, 1.0); }
-  return vec4f(rgbB, 1.0);
+  let sN = textureSampleLevel(src, samp, uv + vec2f(0.0, -rcp.y), 0.0);
+  let sS = textureSampleLevel(src, samp, uv + vec2f(0.0, rcp.y), 0.0);
+  let sW = textureSampleLevel(src, samp, uv + vec2f(-rcp.x, 0.0), 0.0);
+  let sE = textureSampleLevel(src, samp, uv + vec2f(rcp.x, 0.0), 0.0);
+  let lM = rgbM.a;
+  let lN = sN.a;
+  let lS = sS.a;
+  let lW = sW.a;
+  let lE = sE.a;
+  let lMin = min(lM, min(min(lN, lS), min(lW, lE)));
+  let lMax = max(lM, max(max(lN, lS), max(lW, lE)));
+  let lRange = lMax - lMin;
+
+  var outCol = rgbM.rgb;
+  let edgeThresh = max(0.0312, lMax * 0.125);
+  if (lRange >= edgeThresh) {
+    let lNW = textureSampleLevel(src, samp, uv + vec2f(-rcp.x, -rcp.y), 0.0).a;
+    let lNE = textureSampleLevel(src, samp, uv + vec2f(rcp.x, -rcp.y), 0.0).a;
+    let lSW = textureSampleLevel(src, samp, uv + vec2f(-rcp.x, rcp.y), 0.0).a;
+    let lSE = textureSampleLevel(src, samp, uv + vec2f(rcp.x, rcp.y), 0.0).a;
+    let lNS = lN + lS;
+    let lWE = lW + lE;
+    let subAvg = (2.0 * (lNS + lWE) + lNW + lNE + lSW + lSE) * (1.0 / 12.0);
+    var subBlend = clamp(abs(subAvg - lM) / lRange, 0.0, 1.0);
+    subBlend = smoothstep(0.0, 1.0, subBlend);
+    subBlend = subBlend * subBlend * 0.75;
+
+    let edgeH = abs(-2.0 * lW + lNW + lSW) + abs(-2.0 * lM + lN + lS) * 2.0 + abs(-2.0 * lE + lNE + lSE);
+    let edgeV = abs(-2.0 * lN + lNW + lNE) + abs(-2.0 * lM + lW + lE) * 2.0 + abs(-2.0 * lS + lSW + lSE);
+    let isHoriz = edgeH >= edgeV;
+    let l1 = select(lW, lN, isHoriz);
+    let l2 = select(lE, lS, isHoriz);
+    let g1 = abs(l1 - lM);
+    let g2 = abs(l2 - lM);
+    let stepSign = select(1.0, -1.0, g1 >= g2);
+    let stepLen = select(rcp.x, rcp.y, isHoriz) * stepSign;
+    let gradScaled = 0.25 * max(g1, g2);
+    let lLocalAvg = 0.5 * (select(l2, l1, g1 >= g2) + lM);
+
+    var curUV = uv;
+    if (isHoriz) { curUV.y += stepLen * 0.5; } else { curUV.x += stepLen * 0.5; }
+    let offset = select(vec2f(0.0, rcp.y), vec2f(rcp.x, 0.0), isHoriz);
+    var uv1 = curUV - offset;
+    var uv2 = curUV + offset;
+    var lEnd1 = textureSampleLevel(src, samp, uv1, 0.0).a - lLocalAvg;
+    var lEnd2 = textureSampleLevel(src, samp, uv2, 0.0).a - lLocalAvg;
+    var reached1 = abs(lEnd1) >= gradScaled;
+    var reached2 = abs(lEnd2) >= gradScaled;
+    var STEPS = array<f32, 4>(1.5, 2.0, 2.0, 4.0);
+    for (var i = 0; i < 4; i++) {
+      if (reached1 && reached2) { break; }
+      if (!reached1) {
+        uv1 -= offset * STEPS[i];
+        lEnd1 = textureSampleLevel(src, samp, uv1, 0.0).a - lLocalAvg;
+        reached1 = abs(lEnd1) >= gradScaled;
+      }
+      if (!reached2) {
+        uv2 += offset * STEPS[i];
+        lEnd2 = textureSampleLevel(src, samp, uv2, 0.0).a - lLocalAvg;
+        reached2 = abs(lEnd2) >= gradScaled;
+      }
+    }
+    let d1 = select(uv.y - uv1.y, uv.x - uv1.x, isHoriz);
+    let d2 = select(uv2.y - uv.y, uv2.x - uv.x, isHoriz);
+    let distMin = min(d1, d2);
+    let span = max(d1 + d2, 1e-5);
+    let isSmaller = lM < lLocalAvg;
+    let goodSpan = select((lEnd2 < 0.0) != isSmaller, (lEnd1 < 0.0) != isSmaller, d1 < d2);
+    let edgeBlend = select(0.0, 0.5 - distMin / span, goodSpan);
+    let finalBlend = max(edgeBlend, subBlend);
+    var sampleUV = uv;
+    if (isHoriz) { sampleUV.y += finalBlend * stepLen; } else { sampleUV.x += finalBlend * stepLen; }
+    outCol = textureSampleLevel(src, samp, sampleUV, 0.0).rgb;
+  }
+
+  // Fused Robust Contrast-Adaptive Sharpening (RCAS): restores crisp warship/horizon micro-detail
+  // ring-free in LDR space with zero extra render passes (suppressed along already-antialiased edges).
+  if (P.sharpen > 0.001) {
+    let minC = min(outCol, min(min(sN.rgb, sS.rgb), min(sW.rgb, sE.rgb)));
+    let maxC = max(outCol, max(max(sN.rgb, sS.rgb), max(sW.rgb, sE.rgb)));
+    let amp = sqrt(clamp(min(minC, vec3f(1.0) - maxC) / max(maxC, vec3f(1e-4)), vec3f(0.0), vec3f(1.0)));
+    let w = amp * (-0.16 * P.sharpen);
+    let crossSum = sN.rgb + sS.rgb + sW.rgb + sE.rgb;
+    outCol = clamp((outCol + crossSum * w) / (vec3f(1.0) + 4.0 * w), vec3f(0.0), vec3f(1.0));
+  }
+  return vec4f(outCol, 1.0);
 }
 `;
 
@@ -275,17 +372,24 @@ export class PostFX {
     keepAlpha: false,
     saturation: 1,
     contrast: 1,
+    sharpen: 0.2,
   };
   time = 0;
   private ubos: GPUBuffer[] = [];
   private uboUsed = 0;
+  private uboData = new Float32Array(20);
   private pipes = new Map<string, GPURenderPipeline>();
   private layout: GPUBindGroupLayout;
   private pipelineLayout: GPUPipelineLayout;
   private modules: Record<string, GPUShaderModule>;
   private sampler: GPUSampler;
   private bloomTex: GPUTexture | null = null;
+  private bloomMipViews: GPUTextureView[] = [];
   private ldrTex: GPUTexture | null = null;
+  private ldrView: GPUTextureView | null = null;
+  private hdrTex: GPUTexture | null = null;
+  private hdrView: GPUTextureView | null = null;
+  private bgSlots: ({ ubo: GPUBuffer; src: GPUTextureView; bloom: GPUTextureView; bg: GPUBindGroup } | undefined)[] = [];
   private bloomFormat: GPUTextureFormat;
   private black: GPUTextureView;
 
@@ -365,32 +469,52 @@ export class PostFX {
     };
   }
 
-  private ubo(texelW: number, texelH: number, resW: number, resH: number): GPUBuffer {
-    if (this.uboUsed >= this.ubos.length) this.ubos.push(this.device.createBuffer({ size: 80, usage: 0x40 | 0x8 }));
-    const b = this.ubos[this.uboUsed++];
+  private ubo(texelW: number, texelH: number, resW: number, resH: number, sharpen = 0): { slot: number; buf: GPUBuffer } {
+    const slot = this.uboUsed++;
+    if (slot >= this.ubos.length) this.ubos.push(this.device.createBuffer({ size: 80, usage: 0x40 | 0x8 }));
+    const b = this.ubos[slot];
     const s = this.settings;
     const tm = s.toneMapping === 'none' ? 0 : s.toneMapping === 'aces' ? 1 : s.toneMapping === 'agx' ? 2 : 3;
-    const d = new Float32Array([
-      s.exposure, s.bloomStrength, s.bloomThreshold, s.bloomKnee,
-      texelW, texelH, s.bloomRadius, this.time,
-      s.grade ? s.vignette : 0, s.grade ? s.grain : 0, s.grade ? s.aberration : 0, tm,
-      resW, resH, s.keepAlpha ? 1 : 0, s.saturation,
-      s.contrast, s.bloom ? 1 : 0, 0, 0,
-    ]);
-    this.device.queue.writeBuffer(b, 0, d);
-    return b;
+    const d = this.uboData;
+    d[0] = s.exposure;
+    d[1] = s.bloomStrength;
+    d[2] = s.bloomThreshold;
+    d[3] = s.bloomKnee;
+    d[4] = texelW;
+    d[5] = texelH;
+    d[6] = s.bloomRadius;
+    d[7] = this.time;
+    d[8] = s.grade ? s.vignette : 0;
+    d[9] = s.grade ? s.grain : 0;
+    d[10] = s.grade ? s.aberration : 0;
+    d[11] = tm;
+    d[12] = resW;
+    d[13] = resH;
+    d[14] = s.keepAlpha ? 1 : 0;
+    d[15] = s.saturation;
+    d[16] = s.contrast;
+    d[17] = s.bloom ? 1 : 0;
+    d[18] = sharpen;
+    d[19] = 0;
+    this.device.queue.writeBuffer(b, 0, d.buffer, 0, 80);
+    return { slot, buf: b };
   }
 
-  private bg(ubo: GPUBuffer, src: GPUTextureView, bloom?: GPUTextureView): GPUBindGroup {
-    return this.device.createBindGroup({
+  private bg(slot: number, ubo: GPUBuffer, src: GPUTextureView, bloom?: GPUTextureView): GPUBindGroup {
+    const bView = bloom ?? this.black;
+    const cached = this.bgSlots[slot];
+    if (cached && cached.ubo === ubo && cached.src === src && cached.bloom === bView) return cached.bg;
+    const bg = this.device.createBindGroup({
       layout: this.layout,
       entries: [
         { binding: 0, resource: { buffer: ubo } },
         { binding: 1, resource: src },
         { binding: 2, resource: this.sampler },
-        { binding: 3, resource: bloom ?? this.black },
+        { binding: 3, resource: bView },
       ],
     });
+    this.bgSlots[slot] = { ubo, src, bloom: bView, bg };
+    return bg;
   }
 
   private draw(enc: GPUCommandEncoder, pipe: GPURenderPipeline, bg: GPUBindGroup, view: GPUTextureView, load = false): void {
@@ -411,6 +535,11 @@ export class PostFX {
     const s = this.settings;
     const W = hdr.width;
     const H = hdr.height;
+    if (this.hdrTex !== hdr) {
+      this.hdrTex = hdr;
+      this.hdrView = hdr.createView();
+    }
+    const hdrView = this.hdrView!;
     let bloomView: GPUTextureView | undefined;
     if (s.bloom && s.bloomStrength > 0) {
       const bw = Math.max(1, W >> 1);
@@ -425,39 +554,58 @@ export class PostFX {
           mipLevelCount: levels,
           usage: TextureUsage.RENDER_ATTACHMENT | TextureUsage.TEXTURE_BINDING,
         });
+        this.bloomMipViews = [];
+        for (let m = 0; m < levels; m++) {
+          this.bloomMipViews.push(this.bloomTex.createView({ baseMipLevel: m, mipLevelCount: 1 }));
+        }
       }
-      const mipView = (m: number) => this.bloomTex!.createView({ baseMipLevel: m, mipLevelCount: 1 });
+      const mips = this.bloomMipViews;
       // downsample chain
-      this.draw(enc, this.pipe('down', 'first', this.bloomFormat), this.bg(this.ubo(1 / W, 1 / H, W, H), hdr.createView()), mipView(0));
+      const u0 = this.ubo(1 / W, 1 / H, W, H);
+      this.draw(enc, this.pipe('down', 'first', this.bloomFormat), this.bg(u0.slot, u0.buf, hdrView), mips[0]);
       for (let m = 1; m < levels; m++) {
         const sw = Math.max(1, bw >> (m - 1));
         const sh = Math.max(1, bh >> (m - 1));
-        this.draw(enc, this.pipe('down', 'down', this.bloomFormat), this.bg(this.ubo(1 / sw, 1 / sh, W, H), mipView(m - 1)), mipView(m));
+        const um = this.ubo(1 / sw, 1 / sh, W, H);
+        this.draw(enc, this.pipe('down', 'down', this.bloomFormat), this.bg(um.slot, um.buf, mips[m - 1]), mips[m]);
       }
       // upsample (additive into the next larger level)
       for (let m = levels - 1; m > 0; m--) {
         const sw = Math.max(1, bw >> m);
         const sh = Math.max(1, bh >> m);
-        this.draw(enc, this.pipe('down', 'up', this.bloomFormat, true), this.bg(this.ubo(1 / sw, 1 / sh, W, H), mipView(m)), mipView(m - 1), true);
+        const um = this.ubo(1 / sw, 1 / sh, W, H);
+        this.draw(enc, this.pipe('down', 'up', this.bloomFormat, true), this.bg(um.slot, um.buf, mips[m]), mips[m - 1], true);
       }
-      bloomView = mipView(0);
+      bloomView = mips[0];
     }
+    const sharpen = s.keepAlpha ? 0 : s.sharpen;
     if (s.fxaa) {
       if (!this.ldrTex || this.ldrTex.width !== W || this.ldrTex.height !== H) {
         this.ldrTex?.destroy();
         this.ldrTex = this.device.createTexture({ label: 'ldr', size: [W, H], format: 'rgba8unorm', usage: TextureUsage.RENDER_ATTACHMENT | TextureUsage.TEXTURE_BINDING });
+        this.ldrView = this.ldrTex.createView();
       }
-      const ldr = this.ldrTex.createView();
-      this.draw(enc, this.pipe('composite', 'composite', 'rgba8unorm'), this.bg(this.ubo(1 / W, 1 / H, W, H), hdr.createView(), bloomView), ldr);
-      this.draw(enc, this.pipe('fxaa', 'fxaa', outFormat), this.bg(this.ubo(1 / W, 1 / H, W, H), ldr), out);
+      const ldr = this.ldrView!;
+      const uc = this.ubo(1 / W, 1 / H, W, H, 0);
+      this.draw(enc, this.pipe('composite', 'composite', 'rgba8unorm'), this.bg(uc.slot, uc.buf, hdrView, bloomView), ldr);
+      const uf = this.ubo(1 / W, 1 / H, W, H, sharpen);
+      this.draw(enc, this.pipe('fxaa', 'fxaa', outFormat), this.bg(uf.slot, uf.buf, ldr), out);
     } else {
-      this.draw(enc, this.pipe('composite', 'composite', outFormat), this.bg(this.ubo(1 / W, 1 / H, W, H), hdr.createView(), bloomView), out);
+      const uc = this.ubo(1 / W, 1 / H, W, H, sharpen);
+      this.draw(enc, this.pipe('composite', 'composite', outFormat), this.bg(uc.slot, uc.buf, hdrView, bloomView), out);
     }
   }
 
   dispose(): void {
     this.bloomTex?.destroy();
     this.ldrTex?.destroy();
+    this.bloomTex = null;
+    this.ldrTex = null;
+    this.bloomMipViews = [];
+    this.ldrView = null;
+    this.hdrTex = null;
+    this.hdrView = null;
+    this.bgSlots.length = 0;
     for (const b of this.ubos) b.destroy();
   }
 }

@@ -219,8 +219,12 @@ fn march(dir: vec3f, jit: f32) -> vec4f {
       let sig = d * sigmaS;
       var od = clDensity(p + sun * lightStep, 1.0) * lightStep;
       od += clDensity(p + sun * (lightStep * 3.5), 1.0) * lightStep * 3.0;
-      od += clDensity(p + sun * (lightStep * 9.0), 1.0) * lightStep * 7.0;
-      od += clDensity(p + sun * (lightStep * 21.0), 1.0) * lightStep * 13.0;
+      if (od * sigmaS < 5.0) {
+        od += clDensity(p + sun * (lightStep * 9.0), 1.0) * lightStep * 7.0;
+        if (od * sigmaS < 5.5) {
+          od += clDensity(p + sun * (lightStep * 21.0), 1.0) * lightStep * 13.0;
+        }
+      }
       let tau = od * sigmaS;
       var beer = exp(-tau) * ph0 + 0.5 * exp(-tau * 0.5) * ph1 + 0.25 * exp(-tau * 0.25) * ph2;
       let powder = 1.0 - exp(-d * 6.0);

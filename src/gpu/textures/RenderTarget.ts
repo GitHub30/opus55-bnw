@@ -60,6 +60,10 @@ export class RenderTarget extends EventDispatcher {
   gpuColor: GPUTexture[] = [];
   gpuMsaa: (GPUTexture | null)[] = [];
   gpuDepth: GPUTexture | null = null;
+  private gpuMsaaViews: (GPUTextureView | null)[] = [];
+  private gpuDepthView: GPUTextureView | null = null;
+  private gpuDepthOnlyView: GPUTextureView | null = null;
+  private attachViews = new Map<string, GPUTextureView>();
   private device: GPUDevice | null = null;
 
   constructor(width = 1, height = 1, opts: RenderTargetOptions = {}) {
@@ -129,6 +133,7 @@ export class RenderTarget extends EventDispatcher {
           })
         : null,
     );
+    this.gpuMsaaViews = this.gpuMsaa.map((m) => (m ? m.createView() : null));
     if (this.depthFormat) {
       this.gpuDepth = device.createTexture({
         label: `${this.label}.depth`,
@@ -138,6 +143,8 @@ export class RenderTarget extends EventDispatcher {
         // always sampleable: the renderer copies the main view depth for soft particles / refraction
         usage: TextureUsage.RENDER_ATTACHMENT | TextureUsage.TEXTURE_BINDING,
       });
+      this.gpuDepthView = this.gpuDepth.createView();
+      this.gpuDepthOnlyView = this.gpuDepth.createView({ aspect: 'depth-only' });
     }
     this.gpuColor.forEach((t, i) => {
       this.textures[i].gpu = {
@@ -158,10 +165,31 @@ export class RenderTarget extends EventDispatcher {
     this.generation++;
   }
 
-  /** View of one color attachment for rendering (a single mip level and layer/slice). */
+  /** Cached MSAA attachment view for color slot `i`, or null when single-sampled. */
+  msaaView(i: number): GPUTextureView | null {
+    return this.gpuMsaaViews[i] ?? null;
+  }
+
+  /** Cached depth attachment view (or null when target has no depth buffer). */
+  depthView(): GPUTextureView | null {
+    return this.gpuDepthView;
+  }
+
+  /** Cached depth-only sampleable view (for depth copy pass). */
+  depthOnlyView(): GPUTextureView | null {
+    return this.gpuDepthOnlyView;
+  }
+
+  /** Cached view of one color attachment for rendering (a single mip level and layer/slice). */
   attachmentView(i: number, mip = 0, layer = 0): GPUTextureView {
-    const t = this.gpuColor[i];
-    return t.createView({ dimension: '2d', baseMipLevel: mip, mipLevelCount: 1, baseArrayLayer: this.dimension === '3d' ? 0 : layer, arrayLayerCount: 1 });
+    const k = `${i}:${mip}:${layer}`;
+    let v = this.attachViews.get(k);
+    if (!v) {
+      const t = this.gpuColor[i];
+      v = t.createView({ dimension: '2d', baseMipLevel: mip, mipLevelCount: 1, baseArrayLayer: this.dimension === '3d' ? 0 : layer, arrayLayerCount: 1 });
+      this.attachViews.set(k, v);
+    }
+    return v;
   }
 
   private destroyGPU(): void {
@@ -170,7 +198,11 @@ export class RenderTarget extends EventDispatcher {
     this.gpuDepth?.destroy();
     this.gpuColor = [];
     this.gpuMsaa = [];
+    this.gpuMsaaViews = [];
     this.gpuDepth = null;
+    this.gpuDepthView = null;
+    this.gpuDepthOnlyView = null;
+    this.attachViews.clear();
     for (const t of this.textures) t.gpu = null;
     if (this.depthTexture) this.depthTexture.gpu = null;
     this.device = null;

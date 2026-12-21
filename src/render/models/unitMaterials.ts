@@ -60,7 +60,10 @@ fn unitWeather(s: ptr<function, Surface>, wp: vec3f, lp: vec3f, fx: vec4f) {
   if (wet > 0.001) {
     let porous = saturate(((*s).roughness - 0.25) * 1.6) * (1.0 - (*s).metalness);
     (*s).albedo *= 1.0 - 0.38 * wet * porous;
-    (*s).roughness = mix((*s).roughness, min((*s).roughness, 0.2), wet * 0.85);
+    (*s).roughness = mix((*s).roughness, min((*s).roughness, 0.18), wet * 0.85);
+    // Thin seawater film adds a glossy dielectric clearcoat glint on wet steel hulls
+    (*s).clearcoat = max((*s).clearcoat, wet * 0.5);
+    (*s).clearcoatRoughness = mix((*s).clearcoatRoughness, 0.075, wet * 0.85);
   }
   // a wreck (scorch = 0.95 exactly at 0 hp, see unitRenderer) has lost power: navigation lights and lamps out
   if (scorch > 0.949) { (*s).emissive = vec3f(0.0); }
@@ -145,14 +148,17 @@ const UNIT_FRAGMENT = /* wgsl */ `
     let p0 = material.unitPalette[pe];
     let p1 = material.unitPalette[pe + 1u];
     let p2 = material.unitPalette[pe + 2u];
-    let gd = max(abs(dpdx(s.geomNormal)), abs(dpdy(s.geomNormal)));
-    let gr = max(max(gd.x, gd.y), gd.z);
+    let dGdx = dpdx(s.geomNormal);
+    let dGdy = dpdy(s.geomNormal);
+    let geomVar = min(2.0 * (dot(dGdx, dGdx) + dot(dGdy, dGdy)), 0.18);
+    let baseR = max(p0.a, 0.045);
+    let baseCC = max(p1.w, 0.045);
     s.albedo = p0.rgb;
-    s.roughness = min(max(p0.a, 0.0525) + gr, 1.0);
+    s.roughness = clamp(sqrt(baseR * baseR + geomVar), 0.045, 1.0);
     s.metalness = p1.x;
     s.envIntensity = p1.y;
     s.clearcoat = p1.z;
-    s.clearcoatRoughness = min(max(p1.w, 0.0525) + gr, 1.0);
+    s.clearcoatRoughness = clamp(sqrt(baseCC * baseCC + geomVar), 0.045, 1.0);
     s.emissive = p2.rgb;
   }
 #endif

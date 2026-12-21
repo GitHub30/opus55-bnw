@@ -165,7 +165,25 @@ export const webglBackend: RenderBackend = {
         }) as unknown as AppUnitRenderer;
       },
       async prepareFortressAssets() {
-        /* WebGL2 uses its synchronous procedural headland generator */
+        const [{ azureCuts, azureFlats }, { startHeadlandPrebuild }, { initWasm }] = await Promise.all([
+          import('../render/fortress/headlandCore'),
+          import('../render/fortress/headlandWorker'),
+          import('../wasm'),
+        ]);
+        const lod = engine.quality.modelLod;
+        if (typeof Worker !== 'undefined') {
+          try {
+            const prebuilt = await startHeadlandPrebuild({ lod, flats: azureFlats(), cuts: azureCuts() });
+            if (prebuilt) return;
+          } catch {
+            /* fall through */
+          }
+        }
+        try {
+          await initWasm();
+        } catch {
+          /* fall back to TS */
+        }
       },
       createFortress(team, env) {
         const f = createFortress(deps(), team);

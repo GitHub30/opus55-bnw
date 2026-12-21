@@ -131,6 +131,8 @@ export interface Environment {
   readonly fogShader: { uniforms: Record<string, THREE.IUniform>; glsl: string };
   /** Sky radiance environment (PMREM) — integration assigns it to scene.environment. */
   readonly envMap: THREE.Texture | null;
+  /** Resolve once off-thread distant terrain refinement completes. */
+  waitReady?(): Promise<void>;
   dispose(): void;
 }
 

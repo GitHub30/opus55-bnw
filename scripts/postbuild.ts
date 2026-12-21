@@ -161,11 +161,26 @@ function findGameChunks(entryRel: string): string[] {
     list = [...seen].map((f) => `assets/${f}`).concat(readdirSync(assets).filter((f) => f.endsWith('.css')).map((f) => `assets/${f}`));
   }
   if (!list.includes(`assets/${game}`)) list.unshift(`assets/${game}`);
-  // WebAssembly modules the game chunks load (src/wasm: `new URL('./x.wasm', import.meta.url)` becomes a
-  // hashed asset name in the chunk): prefetch them with the JS (the service worker precaches every asset).
-  for (const f of [...list]) {
-    if (!f.endsWith('.js')) continue;
-    for (const m of readFileSync(join(DIST, f), 'utf8').matchAll(/["'`/]([\w.-]+\.wasm)["'`]/g)) list.push(`assets/${m[1]}`);
+  // Emitted Web Worker entry scripts (`new URL('./...worker.ts', import.meta.url)` → `assets/<name>.worker-<hash>.js`)
+  // plus any WebAssembly modules loaded by the game chunks or workers: prefetch them with the JS.
+  const scanQueue = [...list];
+  const scanned = new Set<string>();
+  while (scanQueue.length) {
+    const f = scanQueue.shift()!;
+    if (scanned.has(f) || !f.endsWith('.js') || !existsSync(join(DIST, f))) continue;
+    scanned.add(f);
+    const code = readFileSync(join(DIST, f), 'utf8');
+    for (const m of code.matchAll(/["'`/]([\w.-]+\.worker-[\w-]+\.js)["'`]/g)) {
+      const rel = `assets/${m[1]}`;
+      if (!list.includes(rel) && existsSync(join(DIST, rel))) {
+        list.push(rel);
+        scanQueue.push(rel);
+      }
+    }
+    for (const m of code.matchAll(/["'`/]([\w.-]+\.wasm)["'`]/g)) {
+      const rel = `assets/${m[1]}`;
+      if (!list.includes(rel)) list.push(rel);
+    }
   }
   // The diagnostics chunk (src/app/telemetry.ts) is a dependency of the game, but the landing page loads it
   // only when something goes wrong: keep it out of the idle prefetch so a normal visit fetches nothing new.

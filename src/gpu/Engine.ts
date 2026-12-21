@@ -229,6 +229,7 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
     if (canvas.height !== h) canvas.height = h;
     camera.aspect = cssW / cssH;
     camera.updateProjectionMatrix();
+    post.settings.sharpen = scale < 0.96 ? Math.min(0.45, 0.22 + (1 - scale) * 0.55) : quality.level === 'low' ? 0.14 : 0.22;
     const samples = quality.msaa > 0 ? 4 : 1;
     if (hdr.samples !== samples) {
       hdr.dispose();

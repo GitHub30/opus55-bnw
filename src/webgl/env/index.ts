@@ -617,6 +617,9 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
       return patch(m);
     },
 
+    waitReady() {
+      return terrain.flush();
+    },
     dispose() {
       if (disposed) return;
       disposed = true;

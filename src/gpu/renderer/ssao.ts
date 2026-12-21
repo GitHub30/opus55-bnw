@@ -105,7 +105,9 @@ fn viewPos(px: vec2i) -> vec3f {
     let vv = dot(v, v);
     let vn = dot(v, n);
     let fall = max(r2 - vv, 0.0) / r2;
-    occ += fall * fall * max((vn - bias) / sqrt(vv + 1e-4 * r2), 0.0);
+    // Smooth depth-range thickness check suppresses dark halos around thin ship masts, guns, and aircraft wings
+    let rangeCheck = smoothstep(0.0, 1.0, radius / max(abs(v.z), 1e-4));
+    occ += fall * fall * rangeCheck * max((vn - bias) / sqrt(vv + 1e-4 * r2), 0.0);
   }
   let vis = clamp(1.0 - occ * P.a.y * (2.0 / f32(TAPS)), 0.0, 1.0);
   return vec4f(vis, z, 0.0, 1.0);
@@ -122,12 +124,12 @@ ${COMMON_WGSL}
   let stepv = vec2i(P.b.zw);
   var sum = center.x * 0.2;
   var wsum = 0.2;
-  // 9-tap gaussian weights (sigma ~ 2.5 texels) times depth similarity
+  // 9-tap gaussian weights (sigma ~ 2.5 texels) times tight bilateral depth similarity
   for (var k = 1; k <= 4; k++) {
     let g = exp(-f32(k * k) / 12.5) * 0.2;
     for (var s = -1; s <= 1; s += 2) {
       let t = textureLoad(src, clamp(c + stepv * (k * s), vec2i(0), size - 1), 0).xy;
-      let w = g * max(0.0, 1.0 - abs(t.y - z) / max(z * 0.03, 1e-3));
+      let w = g * max(0.0, 1.0 - abs(t.y - z) / max(z * 0.022, 1e-3));
       sum += t.x * w;
       wsum += w;
     }
@@ -140,13 +142,25 @@ export class SSAO {
   readonly settings: AOSettings = { enabled: false, radius: 1.0, intensity: 2.5, strength: 0.9, bias: 0.03, maxPixels: 140 };
   private device: GPUDevice;
   private layout: GPUBindGroupLayout;
-  private aoPipe: GPURenderPipeline;
-  private blurPipe: GPURenderPipeline;
+  private pipelineLayout: GPUPipelineLayout;
+  private aoModule: GPUShaderModule;
+  private blurModule: GPUShaderModule;
+  private aoPipe: GPURenderPipeline | null = null;
+  private blurPipe: GPURenderPipeline | null = null;
+  private warmJob: Promise<void> | null = null;
   private params: GPUBuffer[];
+  private scratch = new Float32Array(8);
   private raw: GPUTexture | null = null;
   private tmp: GPUTexture | null = null;
   private history: GPUTexture | null = null;
+  private rawView: GPUTextureView | null = null;
+  private tmpView: GPUTextureView | null = null;
+  private historyView: GPUTextureView | null = null;
   private placeholder: GPUTexture;
+  private placeholderView: GPUTextureView;
+  private depthTex: GPUTexture | null = null;
+  private depthView: GPUTextureView | null = null;
+  private bgCache = new WeakMap<GPUBuffer, { depth: GPUTexture; raw: GPUTexture; ao: GPUBindGroup; blurH: GPUBindGroup; blurV: GPUBindGroup }>();
   private trash: GPUTexture[] = [];
   /** True once `history` holds a result that matches its view-projection. */
   valid = false;
@@ -163,26 +177,66 @@ export class SSAO {
         { binding: 2, visibility: F, texture: { sampleType: 'unfilterable-float' } },
       ],
     });
-    const pipelineLayout = device.createPipelineLayout({ label: 'ssao', bindGroupLayouts: [this.layout] });
-    const mk = (label: string, code: string): GPURenderPipeline => {
-      const module = device.createShaderModule({ label, code });
-      return device.createRenderPipeline({
-        label,
-        layout: pipelineLayout,
-        vertex: { module, entryPoint: 'vs' },
-        fragment: { module, entryPoint: 'fs', targets: [{ format: AO_FORMAT }] },
-        primitive: { topology: 'triangle-list' },
-      });
-    };
-    this.aoPipe = mk('ssao', AO_WGSL);
-    this.blurPipe = mk('ssao-blur', BLUR_WGSL);
+    this.pipelineLayout = device.createPipelineLayout({ label: 'ssao', bindGroupLayouts: [this.layout] });
+    this.aoModule = device.createShaderModule({ label: 'ssao', code: AO_WGSL });
+    this.blurModule = device.createShaderModule({ label: 'ssao-blur', code: BLUR_WGSL });
     this.params = [0, 1, 2].map((i) => makeUniformBuffer(device, new Float32Array(8), `ssao-params-${i}`));
     this.placeholder = device.createTexture({ label: 'ssao-none', size: [1, 1], format: AO_FORMAT, usage: TextureUsage.TEXTURE_BINDING | TextureUsage.COPY_DST });
+    this.placeholderView = this.placeholder.createView();
+  }
+
+  private pipeDesc(label: string, module: GPUShaderModule): GPURenderPipelineDescriptor {
+    return {
+      label,
+      layout: this.pipelineLayout,
+      vertex: { module, entryPoint: 'vs' },
+      fragment: { module, entryPoint: 'fs', targets: [{ format: AO_FORMAT }] },
+      primitive: { topology: 'triangle-list' },
+    };
+  }
+
+  /** True once both SSAO pipelines are compiled and ready to draw. */
+  get ready(): boolean {
+    return this.aoPipe !== null && this.blurPipe !== null;
+  }
+
+  /** Compile SSAO pipelines off the GPU queue (safe to call repeatedly). */
+  warm(): Promise<void> {
+    if (this.ready) return Promise.resolve();
+    if (this.warmJob) return this.warmJob;
+    this.warmJob = Promise.all([
+      this.aoPipe
+        ? Promise.resolve()
+        : this.device
+            .createRenderPipelineAsync(this.pipeDesc('ssao', this.aoModule))
+            .then((p) => {
+              this.aoPipe ??= p;
+            })
+            .catch(() => {}),
+      this.blurPipe
+        ? Promise.resolve()
+        : this.device
+            .createRenderPipelineAsync(this.pipeDesc('ssao-blur', this.blurModule))
+            .then((p) => {
+              this.blurPipe ??= p;
+            })
+            .catch(() => {}),
+    ])
+      .then(() => undefined)
+      .finally(() => {
+        this.warmJob = null;
+      });
+    return this.warmJob;
+  }
+
+  private ensurePipes(): void {
+    if (!this.aoPipe) this.aoPipe = this.device.createRenderPipeline(this.pipeDesc('ssao', this.aoModule));
+    if (!this.blurPipe) this.blurPipe = this.device.createRenderPipeline(this.pipeDesc('ssao-blur', this.blurModule));
   }
 
   /** The texture lighting samples (a 1×1 placeholder until the first run). */
   get view(): GPUTextureView {
-    return (this.history ?? this.placeholder).createView();
+    return this.historyView ?? this.placeholderView;
   }
 
   private ensure(w: number, h: number): void {
@@ -194,40 +248,74 @@ export class SSAO {
     this.raw = mk('ssao-raw');
     this.tmp = mk('ssao-tmp');
     this.history = mk('ssao-history');
+    this.rawView = this.raw.createView();
+    this.tmpView = this.tmp.createView();
+    this.historyView = this.history.createView();
     this.valid = false;
   }
 
   /** Compute this frame's occlusion from `sceneDepth` (full-res r32float) into the history texture. */
   run(encoder: GPUCommandEncoder, frameUBO: GPUBuffer, sceneDepth: GPUTexture): void {
+    this.ensurePipes();
     for (const t of this.trash) t.destroy();
     this.trash = [];
     const w = Math.max(1, Math.ceil(sceneDepth.width / 2));
     const h = Math.max(1, Math.ceil(sceneDepth.height / 2));
     this.ensure(w, h);
+    if (this.depthTex !== sceneDepth) {
+      this.depthTex = sceneDepth;
+      this.depthView = sceneDepth.createView();
+    }
     const s = this.settings;
     const q = this.device.queue;
-    const base = [s.radius, s.intensity, s.bias, s.maxPixels];
-    q.writeBuffer(this.params[0], 0, new Float32Array([...base, w, h, 0, 0]));
-    q.writeBuffer(this.params[1], 0, new Float32Array([...base, w, h, 1, 0]));
-    q.writeBuffer(this.params[2], 0, new Float32Array([...base, w, h, 0, 1]));
-    const pass = (pipe: GPURenderPipeline, params: GPUBuffer, input: GPUTexture, out: GPUTexture, label: string): void => {
-      const bg = this.device.createBindGroup({
-        layout: this.layout,
-        entries: [
-          { binding: 0, resource: { buffer: frameUBO } },
-          { binding: 1, resource: { buffer: params } },
-          { binding: 2, resource: input.createView() },
-        ],
-      });
-      const p = encoder.beginRenderPass({ label, colorAttachments: [{ view: out.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [1, 0, 0, 1] }] });
+    const buf = this.scratch;
+    buf[0] = s.radius;
+    buf[1] = s.intensity;
+    buf[2] = s.bias;
+    buf[3] = s.maxPixels;
+    buf[4] = w;
+    buf[5] = h;
+    buf[6] = 0;
+    buf[7] = 0;
+    q.writeBuffer(this.params[0], 0, buf.buffer, 0, 32);
+    buf[6] = 1;
+    buf[7] = 0;
+    q.writeBuffer(this.params[1], 0, buf.buffer, 0, 32);
+    buf[6] = 0;
+    buf[7] = 1;
+    q.writeBuffer(this.params[2], 0, buf.buffer, 0, 32);
+
+    let bgs = this.bgCache.get(frameUBO);
+    if (!bgs || bgs.depth !== sceneDepth || bgs.raw !== this.raw) {
+      const mkBG = (params: GPUBuffer, inputView: GPUTextureView): GPUBindGroup =>
+        this.device.createBindGroup({
+          layout: this.layout,
+          entries: [
+            { binding: 0, resource: { buffer: frameUBO } },
+            { binding: 1, resource: { buffer: params } },
+            { binding: 2, resource: inputView },
+          ],
+        });
+      bgs = {
+        depth: sceneDepth,
+        raw: this.raw!,
+        ao: mkBG(this.params[0], this.depthView!),
+        blurH: mkBG(this.params[1], this.rawView!),
+        blurV: mkBG(this.params[2], this.tmpView!),
+      };
+      this.bgCache.set(frameUBO, bgs);
+    }
+
+    const pass = (pipe: GPURenderPipeline, bg: GPUBindGroup, outView: GPUTextureView, label: string): void => {
+      const p = encoder.beginRenderPass({ label, colorAttachments: [{ view: outView, loadOp: 'clear', storeOp: 'store', clearValue: [1, 0, 0, 1] }] });
       p.setPipeline(pipe);
       p.setBindGroup(0, bg);
       p.draw(3);
       p.end();
     };
-    pass(this.aoPipe, this.params[0], sceneDepth, this.raw!, 'ssao');
-    pass(this.blurPipe, this.params[1], this.raw!, this.tmp!, 'ssao-blur-h');
-    pass(this.blurPipe, this.params[2], this.tmp!, this.history!, 'ssao-blur-v');
+    pass(this.aoPipe!, bgs.ao, this.rawView!, 'ssao');
+    pass(this.blurPipe!, bgs.blurH, this.tmpView!, 'ssao-blur-h');
+    pass(this.blurPipe!, bgs.blurV, this.historyView!, 'ssao-blur-v');
     this.valid = true;
   }
 
@@ -240,6 +328,9 @@ export class SSAO {
     this.placeholder.destroy();
     for (const p of this.params) p.destroy();
     this.raw = this.tmp = this.history = null;
+    this.rawView = this.tmpView = this.historyView = null;
+    this.depthTex = null;
+    this.depthView = null;
     this.valid = false;
   }
 }

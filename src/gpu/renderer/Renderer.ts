@@ -217,11 +217,23 @@ const DEPTH_COPY_WGSL = /* wgsl */ `
 
 const _v = new Vector3();
 const _v2 = new Vector3();
+const _camPos = new Vector3();
+const _fwd = new Vector3();
+const _lz = new Vector3();
+const _lx = new Vector3();
+const _ly = new Vector3();
+const _center = new Vector3();
 const _m = new Matrix4();
 const _m2 = new Matrix4();
+const _viewM = new Matrix4();
 const _sphere = new Sphere();
 const _frustum = new Frustum();
 const _color = new Color();
+const _hemiSky = new Color(0, 0, 0);
+const _hemiGround = new Color(0, 0, 0);
+const _ambient = new Color(0, 0, 0);
+const _emptyFormats: GPUTextureFormat[] = [];
+const _emptyUnknown: unknown[] = [];
 
 let _programId = 1;
 
@@ -242,7 +254,8 @@ export class Renderer {
    * counts are built in the background (e.g. [1] lets Ultra drop MSAA, [1, 4] also lets a lower level rise).
    */
   warmSamples: number[] = [];
-  private readonly pendingPipelines = new Map<string, Promise<void>>();
+  private readonly pendingPrimary = new Map<string, Promise<void>>();
+  private readonly pendingTwins = new Map<string, Promise<void>>();
   /** Screen-space ambient occlusion (main view; render with `ao: true`). */
   get ao(): AOSettings {
     return this.ssao.settings;
@@ -290,10 +303,28 @@ export class Renderer {
   private shadowSampler: GPUSampler;
   private linearClamp: GPUSampler;
   private linearRepeat: GPUSampler;
-  private shadowState = { valid: false, count: 0, matrices: [] as Matrix4[], splits: [0, 0, 0, 0], texel: 1 / 2048 };
+  private shadowState = {
+    valid: false,
+    count: 0,
+    matrices: [new Matrix4(), new Matrix4(), new Matrix4(), new Matrix4()],
+    splits: [0, 0, 0, 0],
+    texel: 1 / 2048,
+  };
   private sceneColor: GPUTexture | null = null;
+  private sceneColorView: GPUTextureView | null = null;
   private sceneDepth: GPUTexture | null = null;
+  private sceneDepthView: GPUTextureView | null = null;
   private depthCopy = new Map<string, GPURenderPipeline>();
+  private depthCopyBG: { pipe: GPURenderPipeline; depth: GPUTexture; bg: GPUBindGroup } | null = null;
+  private frameBGs = new WeakMap<
+    GPUBuffer,
+    Map<number, { envGen: number; sh: GPUTextureView; spec: GPUTextureView; sc: GPUTextureView; sd: GPUTextureView; ao: GPUTextureView; envViews: GPUTextureView[]; bg: GPUBindGroup }>
+  >();
+  private geomAttrs = new WeakMap<object, { keys: string[]; names: Set<string>; sorted: string }>();
+  private readonly _casters: Mesh[] = [];
+  private readonly _shadowItems: DrawItem[] = [];
+  private readonly _boundScratch: (BoundTexture | null)[] = [];
+  private readonly _envViewsScratch: GPUTextureView[] = [];
   private captureModule: { pipeline: GPUComputePipeline; layout1: GPUBindGroupLayout } | null = null;
   private envDirty = true;
   private prevViewProj = new Matrix4();
@@ -499,34 +530,35 @@ export class Renderer {
     const cam = camera as Camera & { near: number; far: number; fov?: number; aspect?: number; zoom?: number; isPerspectiveCamera?: boolean };
     const near = cam.near;
     const far = Math.min(cam.far, S.maxDistance);
-    const splits: number[] = [];
-    for (let i = 1; i <= count; i++) {
-      const f = i / count;
-      const log = near * Math.pow(far / near, f);
-      const uni = near + (far - near) * f;
-      splits.push(S.lambda * log + (1 - S.lambda) * uni);
+    for (let i = 0; i < 4; i++) {
+      if (i < count) {
+        const f = (i + 1) / count;
+        const log = near * Math.pow(far / near, f);
+        const uni = near + (far - near) * f;
+        this.shadowState.splits[i] = S.lambda * log + (1 - S.lambda) * uni;
+      } else {
+        this.shadowState.splits[i] = 0;
+      }
     }
-    this.shadowState.splits = [...splits, ...[0, 0, 0, 0]].slice(0, 4);
+    const splits = this.shadowState.splits;
     this.shadowState.count = count;
     // camera basis
-    const camPos = new Vector3().setFromMatrixPosition(camera.matrixWorld);
-    const fwd = new Vector3();
+    const camPos = _camPos.setFromMatrixPosition(camera.matrixWorld);
+    const fwd = _fwd;
     camera.getWorldDirection(fwd);
-    const up = new Vector3().setFromMatrixColumn(camera.matrixWorld, 1).normalize();
-    const right = new Vector3().setFromMatrixColumn(camera.matrixWorld, 0).normalize();
     const persp = !!cam.isPerspectiveCamera;
     const tanY = persp ? Math.tan(((cam.fov ?? 50) * Math.PI) / 360) / (cam.zoom ?? 1) : 0;
     const tanX = tanY * (cam.aspect ?? 1);
     const size = S.mapSize;
-    this.shadowState.matrices = [];
     // light basis (stable: world-up based)
-    const lz = lightDir.clone();
-    const lx = new Vector3(0, 1, 0).cross(lz);
+    const lz = _lz.copy(lightDir);
+    const lx = _lx.set(0, 1, 0).cross(lz);
     if (lx.lengthSq() < 1e-6) lx.set(1, 0, 0);
     lx.normalize();
-    const ly = new Vector3().crossVectors(lz, lx).normalize();
+    const ly = _ly.crossVectors(lz, lx).normalize();
     let prev = near;
-    const casters: Mesh[] = [];
+    const casters = this._casters;
+    casters.length = 0;
     scene.traverseVisible((o: Object3D) => {
       const m = o as Mesh;
       if ((m.isMesh || (m as unknown as InstancedMesh).isInstancedMesh) && m.castShadow) casters.push(m);
@@ -536,16 +568,14 @@ export class Renderer {
       const d1 = splits[ci];
       prev = d1;
       // bounding sphere of the frustum slice (radius constant per cascade → stable texel size)
-      let center: Vector3;
       let radius: number;
       if (persp) {
         const k = tanX * tanX + tanY * tanY;
         const zc = Math.min(d1, ((d0 + d1) / 2) * (1 + k));
-        center = camPos.clone().addScaledVector(fwd, zc);
-        const r1 = Math.sqrt((d1 - zc) ** 2 + d1 * d1 * k);
-        radius = r1;
+        _center.copy(camPos).addScaledVector(fwd, zc);
+        radius = Math.sqrt((d1 - zc) ** 2 + d1 * d1 * k);
       } else {
-        center = camPos.clone().addScaledVector(fwd, (d0 + d1) / 2);
+        _center.copy(camPos).addScaledVector(fwd, (d0 + d1) / 2);
         const o = cam as unknown as { left: number; right: number; top: number; bottom: number; zoom: number };
         const hw = (o.right - o.left) / 2 / (o.zoom || 1);
         const hh = (o.top - o.bottom) / 2 / (o.zoom || 1);
@@ -554,32 +584,31 @@ export class Renderer {
       radius = Math.ceil(radius * 16) / 16;
       // snap the center to shadow texels in light space
       const texelWorld = (2 * radius) / size;
-      let cx = center.dot(lx);
-      let cy = center.dot(ly);
-      const cz = center.dot(lz);
+      let cx = _center.dot(lx);
+      let cy = _center.dot(ly);
+      const cz = _center.dot(lz);
       cx = Math.floor(cx / texelWorld) * texelWorld;
       cy = Math.floor(cy / texelWorld) * texelWorld;
       // light view: origin at the snapped center, looking along -lz (toward the scene from the sun)
-      const viewM = new Matrix4().set(lx.x, lx.y, lx.z, -cx, ly.x, ly.y, ly.z, -cy, lz.x, lz.y, lz.z, -cz, 0, 0, 0, 1);
+      const viewM = _viewM.set(lx.x, lx.y, lx.z, -cx, ly.x, ly.y, ly.z, -cy, lz.x, lz.y, lz.z, -cz, 0, 0, 0, 1);
       const reach = S.casterReach + radius;
-      const projM = orthoReversed(-radius, radius, -radius, radius, -reach, radius);
-      const vp = new Matrix4().multiplyMatrices(projM, viewM);
-      this.shadowState.matrices.push(vp);
+      const projM = orthoReversed(-radius, radius, -radius, radius, -reach, radius, _m2);
+      const vp = this.shadowState.matrices[ci].multiplyMatrices(projM, viewM);
       // render casters
       _frustum.setFromProjectionMatrix(vp);
       this.renderShadowCascade(ci, vp, casters, viewM);
     }
+    casters.length = 0;
     this.shadowState.texel = 1 / size;
     this.shadowState.valid = true;
-    void up;
-    void right;
   }
 
   private renderShadowCascade(ci: number, vp: Matrix4, casters: Mesh[], lightView: Matrix4): void {
-    const items: DrawItem[] = [];
+    const items = this._shadowItems;
+    items.length = 0;
     for (const m of casters) {
       if (m.frustumCulled !== false && !this.inFrustum(m, _frustum)) continue;
-      this.collectItems(m, 'shadow', false, items, null, [], [], 1, 'depth32float');
+      this.collectItems(m, 'shadow', false, items, null, _emptyFormats, _emptyUnknown, 1, 'depth32float');
     }
     const ubo = this.frameUniformBuffer();
     const fd = this.frameData;
@@ -602,6 +631,7 @@ export class Renderer {
     });
     this.drawItems(pass, items, frameBG);
     pass.end();
+    items.length = 0;
   }
 
   // ───────────────────────────────────────── main entry
@@ -620,18 +650,21 @@ export class Renderer {
     const layers = opts.layers ?? (camera as unknown as { layers: { mask: number } }).layers?.mask ?? 1;
     _m.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     _frustum.setFromProjectionMatrix(_m);
-    const camPos = new Vector3().setFromMatrixPosition(camera.matrixWorld);
+    const camPos = _camPos.setFromMatrixPosition(camera.matrixWorld);
 
     // collect
     const opaque: DrawItem[] = [];
     const transparent: DrawItem[] = [];
     const callHooks = opts.callHooks !== false;
     const filter = opts.filter;
+    _hemiSky.setRGB(0, 0, 0);
+    _hemiGround.setRGB(0, 0, 0);
+    _ambient.setRGB(0, 0, 0);
     const lights: { sun: DirectionalLight | null; points: PointLight[]; hemi: { sky: Color; ground: Color }; ambient: Color } = {
       sun: null,
       points: [],
-      hemi: { sky: new Color(0, 0, 0), ground: new Color(0, 0, 0) },
-      ambient: new Color(0, 0, 0),
+      hemi: { sky: _hemiSky, ground: _hemiGround },
+      ambient: _ambient,
     };
     const visit = (o: Object3D): void => {
       if (!o.visible) return;
@@ -642,7 +675,7 @@ export class Renderer {
         const m = o as Mesh;
         if (m.frustumCulled === false || this.inFrustum(m, _frustum)) {
           if (callHooks) m.onBeforeRender?.(this as never, scene, camera, m.geometry, m.material as Material);
-          this.collectItems(m, 'color', clip, opaque, transparent, colorFormats, [], samples, depthFormat, camPos);
+          this.collectItems(m, 'color', clip, opaque, transparent, colorFormats, _emptyUnknown, samples, depthFormat, camPos);
         }
       }
       for (const c of o.children) visit(c);
@@ -662,19 +695,20 @@ export class Renderer {
     const clear = opts.clear !== false;
     const colorAtt = (load: boolean, resolve: boolean): GPURenderPassColorAttachment[] =>
       colorFormats.map((_, i) => {
-        const msaa = target.gpuMsaa[i];
+        const msaaView = target.msaaView(i);
         const att: GPURenderPassColorAttachment = {
-          view: msaa ? msaa.createView() : target.attachmentView(i),
+          view: msaaView ?? target.attachmentView(i),
           loadOp: load ? 'load' : 'clear',
           storeOp: 'store',
           clearValue: { r: clearColor.r, g: clearColor.g, b: clearColor.b, a: opts.clearAlpha ?? 1 },
         };
-        if (msaa && resolve) att.resolveTarget = target.attachmentView(i);
+        if (msaaView && resolve) att.resolveTarget = target.attachmentView(i);
         return att;
       });
+    const cachedDepthView = target.depthView();
     const depthAtt = (load: boolean): GPURenderPassDepthStencilAttachment | undefined =>
-      target.gpuDepth
-        ? { view: target.gpuDepth.createView(), depthClearValue: 0, depthLoadOp: load ? 'load' : 'clear', depthStoreOp: 'store' }
+      cachedDepthView
+        ? { view: cachedDepthView, depthClearValue: 0, depthLoadOp: load ? 'load' : 'clear', depthStoreOp: 'store' }
         : undefined;
 
     const frameOpaque = this.frameBindGroup(ubo, false, opts.shadows !== false);
@@ -686,12 +720,14 @@ export class Renderer {
       // 2) copies for refraction / soft particles
       this.ensureSceneCopies(target.width, target.height);
       encoder.copyTextureToTexture({ texture: target.gpuColor[0] }, { texture: this.sceneColor! }, { width: target.width, height: target.height });
-      if (target.gpuDepth) this.copyDepth(encoder, target.gpuDepth, samples);
+      const copiedDepth = target.gpuDepth ? this.copyDepth(encoder, target.gpuDepth, samples, target.depthOnlyView()) : false;
       // 3) ambient occlusion from this frame's depth (lit by the next frame, reprojected)
-      if (useAO) {
+      if (useAO && copiedDepth && (!this.asyncPipelines || this.ssao.ready)) {
         this.ssao.run(encoder, ubo, this.sceneDepth!);
         this.aoViewProj.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
         this.aoFrame = this.frameId;
+      } else if (useAO && this.asyncPipelines && !this.ssao.ready) {
+        void this.ssao.warm();
       }
       // 4) transparents reading the copies
       if (transparent.length > 0) {
@@ -766,12 +802,12 @@ export class Renderer {
       _v.setFromMatrixPosition(m.matrixWorld);
       z = _v.distanceToSquared(camPos);
     }
-    const attrNames = new Set(Object.keys(geometry.attributes));
+    const attrInfo = this.geomAttrInfo(geometry);
     const push = (material: Material, group: { start: number; count: number } | null) => {
       if (!material || !material.visible) return;
       if (pass === 'shadow' && material.transparent) return;
-      const variant: ProgramVariant = { pass, clip, attributes: attrNames, skinned };
-      const prog = this.programFor(material, variant);
+      const variant: ProgramVariant = { pass, clip, attributes: attrInfo.names, skinned };
+      const prog = this.programFor(material, variant, attrInfo.sorted);
       if (!prog) return;
       const binding = this.geometryBinding(geometry, prog);
       if (!binding) return;
@@ -798,6 +834,29 @@ export class Renderer {
       const groups = geometry.groups ?? [];
       for (const g of groups) push(mats[g.materialIndex ?? 0], g);
     } else push(mats, null);
+  }
+
+  private geomAttrInfo(geometry: GeometryLike): { keys: string[]; names: Set<string>; sorted: string } {
+    const attrs = geometry.attributes;
+    const cached = this.geomAttrs.get(geometry);
+    if (cached) {
+      let count = 0;
+      let same = true;
+      for (const k in attrs) {
+        if (!cached.names.has(k)) {
+          same = false;
+          break;
+        }
+        count++;
+      }
+      if (same && count === cached.keys.length) return cached;
+    }
+    const keys = Object.keys(attrs);
+    const names = new Set(keys);
+    const sorted = keys.slice().sort().join(',');
+    const info = { keys, names, sorted };
+    this.geomAttrs.set(geometry, info);
+    return info;
   }
 
   /** Write (once per frame) the instance block of an object. */
@@ -881,7 +940,7 @@ export class Renderer {
 
   // ───────────────────────────────────────── programs & pipelines
 
-  private programFor(material: Material, variant: ProgramVariant): ProgramEntry | null {
+  private programFor(material: Material, variant: ProgramVariant, sortedAttrs?: string): ProgramEntry | null {
     const mat = material as Material & { getProgram?: (v: ProgramVariant) => ProgramSource };
     if (!mat.getProgram) return null;
     let st = this.materials.get(material);
@@ -894,7 +953,8 @@ export class Renderer {
       st.programs.clear();
       st.textures.clear();
     }
-    const vkey = `${variant.pass}|${variant.clip ? 1 : 0}|${variant.skinned ? 1 : 0}|${[...variant.attributes].sort().join(',')}|${material.alphaTest > 0 ? 1 : 0}|${material.vertexColors ? 1 : 0}`;
+    const attrKey = sortedAttrs ?? [...variant.attributes].sort().join(',');
+    const vkey = `${variant.pass}|${variant.clip ? 1 : 0}|${variant.skinned ? 1 : 0}|${attrKey}|${material.alphaTest > 0 ? 1 : 0}|${material.vertexColors ? 1 : 0}`;
     const cached = st.programs.get(vkey);
     if (cached) return cached;
     const source = mat.getProgram(variant);
@@ -1015,10 +1075,10 @@ export class Renderer {
     if (p) return p;
     const desc = this.pipelineDesc(prog, binding, m, pass, colorFormats, depthFormat, samples, side, blend);
     // the twins a quality change needs next (MSAA on / off): build them off the queue now
-    if (pass === 'color') for (const n of this.warmSamples) if (n !== samples) this.queuePipeline(prog, keyFor(n), { ...desc, multisample: { count: n } });
+    if (pass === 'color') for (const n of this.warmSamples) if (n !== samples) this.queuePipeline(prog, keyFor(n), { ...desc, multisample: { count: n } }, true);
     if (this.asyncPipelines) {
       // compiling on the queue would stall the GPU (seconds on some phones): skip this draw until it is built
-      this.queuePipeline(prog, key, desc);
+      this.queuePipeline(prog, key, desc, false);
       return null;
     }
     try {
@@ -1033,9 +1093,19 @@ export class Renderer {
   }
 
   /** Create a pipeline on the browser's compile threads; it joins the cache when ready. */
-  private queuePipeline(prog: ProgramEntry, key: string, desc: GPURenderPipelineDescriptor): void {
+  private queuePipeline(prog: ProgramEntry, key: string, desc: GPURenderPipelineDescriptor, twin = false): void {
     const pk = `${prog.id}#${key}`;
-    if (prog.pipelines.has(key) || this.pendingPipelines.has(pk)) return;
+    if (prog.pipelines.has(key) || this.pendingPrimary.has(pk)) return;
+    const existingTwin = this.pendingTwins.get(pk);
+    if (existingTwin) {
+      if (!twin) {
+        this.pendingTwins.delete(pk);
+        const promoted = existingTwin.finally(() => this.pendingPrimary.delete(pk));
+        this.pendingPrimary.set(pk, promoted);
+      }
+      return;
+    }
+    const bucket = twin ? this.pendingTwins : this.pendingPrimary;
     const job = this.device
       .createRenderPipelineAsync(desc)
       .then((pipe) => {
@@ -1047,8 +1117,8 @@ export class Renderer {
       .catch((e: unknown) => {
         console.error('[gpu] pipeline creation failed', prog.source.key, e);
       })
-      .finally(() => this.pendingPipelines.delete(pk));
-    this.pendingPipelines.set(pk, job);
+      .finally(() => bucket.delete(pk));
+    bucket.set(pk, job);
   }
 
   private pipelineDesc(
@@ -1118,14 +1188,37 @@ export class Renderer {
     }
     // textures
     const slots = st.textures.get(prog) ?? prog.source.textures;
-    const bound: (BoundTexture | null)[] = slots.map((t) => {
-      const tex = t.get();
-      return tex ? this.resources.bindTexture(tex) : null;
-    });
-    const key = bound.map((b, i) => (b ? b.key : `ph${slots[i].type}`)).join(',');
+    const nSlots = slots.length;
+    if (nSlots === 0) {
+      if (slot.bindGroup && slot.bindKey === '0') return slot.bindGroup;
+      try {
+        slot.bindGroup = this.device.createBindGroup({
+          label: `mat:${m.name}`,
+          layout: prog.materialLayout,
+          entries: [{ binding: 0, resource: { buffer: slot.ubo.buffer } }],
+        });
+      } catch (e) {
+        console.error('[gpu] material bind group failed', m.name, e);
+        return null;
+      }
+      slot.bindKey = '0';
+      return slot.bindGroup;
+    }
+    const bound = this._boundScratch;
+    bound.length = nSlots;
+    let key = '';
+    for (let i = 0; i < nSlots; i++) {
+      const s = slots[i];
+      const tex = s.get();
+      const b = tex ? this.resources.bindTexture(tex) : null;
+      bound[i] = b;
+      const part = b ? b.key : `ph${s.type}`;
+      key = i === 0 ? part : `${key},${part}`;
+    }
     if (slot.bindGroup && slot.bindKey === key) return slot.bindGroup;
     const entries: GPUBindGroupEntry[] = [{ binding: 0, resource: { buffer: slot.ubo.buffer } }];
-    prog.source.textures.forEach((t, i) => {
+    for (let i = 0; i < nSlots; i++) {
+      const t = prog.source.textures[i];
       const b = bound[i];
       const dim = bindingToDimension(t.type);
       const depth = t.type === 'texture_depth_2d';
@@ -1135,7 +1228,7 @@ export class Renderer {
         binding: 2 + i * 2,
         resource: b && filterable && !depth ? b.sampler : this.resources.sampler({ minFilter: 'nearest', magFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' }),
       });
-    });
+    }
     try {
       slot.bindGroup = this.device.createBindGroup({ label: `mat:${m.name}`, layout: prog.materialLayout, entries });
     } catch (e) {
@@ -1156,26 +1249,66 @@ export class Renderer {
   private frameBindGroup(ubo: GPUBuffer, withSceneCopies: boolean, shadows: boolean): GPUBindGroup {
     const r = this.resources;
     const ibl = this.ibl.targets;
+    const sh = shadows && this.shadowView ? this.shadowView : r.placeholder('2d-array', 'depth');
+    const spec = ibl.specularView;
+    const sc = withSceneCopies && this.sceneColorView ? this.sceneColorView : r.placeholder('2d', 'float');
+    const sd = withSceneCopies && this.sceneDepthView ? this.sceneDepthView : r.placeholder('2d', 'unfilterable');
+    const ao = this.ssao.view;
+    const envN = this.envTextures.length;
+    const envViews = this._envViewsScratch;
+    envViews.length = envN;
+    for (let i = 0; i < envN; i++) {
+      const t = this.envTextures[i];
+      const tex = t.get();
+      const b = tex ? r.bindTexture(tex) : null;
+      envViews[i] = b ? b.view : r.placeholder(bindingToDimension(t.type), t.type === 'texture_depth_2d' ? 'depth' : 'float');
+    }
+
+    const flag = (withSceneCopies ? 1 : 0) | (shadows ? 2 : 0);
+    let byFlag = this.frameBGs.get(ubo);
+    if (!byFlag) {
+      byFlag = new Map();
+      this.frameBGs.set(ubo, byFlag);
+    }
+    const cached = byFlag.get(flag);
+    if (
+      cached &&
+      cached.envGen === this.envGeneration &&
+      cached.sh === sh &&
+      cached.spec === spec &&
+      cached.sc === sc &&
+      cached.sd === sd &&
+      cached.ao === ao &&
+      cached.envViews.length === envN
+    ) {
+      let match = true;
+      for (let i = 0; i < envN; i++) {
+        if (cached.envViews[i] !== envViews[i]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) return cached.bg;
+    }
+
     const entries: GPUBindGroupEntry[] = [
       { binding: 0, resource: { buffer: ubo } },
-      { binding: 1, resource: shadows && this.shadowView ? this.shadowView : r.placeholder('2d-array', 'depth') },
+      { binding: 1, resource: sh },
       { binding: 2, resource: this.shadowSampler },
-      { binding: 3, resource: ibl.specularView },
+      { binding: 3, resource: spec },
       { binding: 4, resource: this.linearClamp },
       { binding: 5, resource: this.ibl.brdfView },
-      { binding: 6, resource: withSceneCopies && this.sceneColor ? this.sceneColor.createView() : r.placeholder('2d', 'float') },
-      { binding: 7, resource: withSceneCopies && this.sceneDepth ? this.sceneDepth.createView() : r.placeholder('2d', 'unfilterable') },
+      { binding: 6, resource: sc },
+      { binding: 7, resource: sd },
       { binding: 8, resource: { buffer: ibl.sh } },
       { binding: 9, resource: this.linearRepeat },
       { binding: 10, resource: { buffer: this.envUBO.buffer } },
-      { binding: 40, resource: this.ssao.view },
+      { binding: 40, resource: ao },
     ];
-    this.envTextures.forEach((t, i) => {
-      const tex = t.get();
-      const b = tex ? r.bindTexture(tex) : null;
-      entries.push({ binding: 11 + i, resource: b ? b.view : r.placeholder(bindingToDimension(t.type), t.type === 'texture_depth_2d' ? 'depth' : 'float') });
-    });
-    return this.device.createBindGroup({ label: 'frame', layout: this.frameLayout, entries });
+    for (let i = 0; i < envN; i++) entries.push({ binding: 11 + i, resource: envViews[i] });
+    const bg = this.device.createBindGroup({ label: 'frame', layout: this.frameLayout, entries });
+    byFlag.set(flag, { envGen: this.envGeneration, sh, spec, sc, sd, ao, envViews: envViews.slice(0, envN), bg });
+    return bg;
   }
 
   // ───────────────────────────────────────── drawing
@@ -1355,7 +1488,9 @@ export class Renderer {
     this.sceneColor?.destroy();
     this.sceneDepth?.destroy();
     this.sceneColor = this.device.createTexture({ label: 'sceneColor', size: [w, h], format: SCENE_COLOR_FORMAT, usage: TextureUsage.TEXTURE_BINDING | TextureUsage.COPY_DST });
+    this.sceneColorView = this.sceneColor.createView();
     this.sceneDepth = this.device.createTexture({ label: 'sceneDepth', size: [w, h], format: 'r32float', usage: TextureUsage.TEXTURE_BINDING | TextureUsage.RENDER_ATTACHMENT });
+    this.sceneDepthView = this.sceneDepth.createView();
   }
 
   private depthCopyDesc(samples: number): GPURenderPipelineDescriptor {
@@ -1369,32 +1504,62 @@ export class Renderer {
     };
   }
 
-  private copyDepth(encoder: GPUCommandEncoder, depth: GPUTexture, samples: number): void {
+  private queueDepthCopy(samples: number, twin = false): Promise<void> {
+    const k = samples > 1 ? 'msaa' : 'single';
+    if (this.depthCopy.has(k)) return Promise.resolve();
+    const pk = `depthcopy-${k}`;
+    const existingPrimary = this.pendingPrimary.get(pk);
+    if (existingPrimary) return existingPrimary;
+    const existingTwin = this.pendingTwins.get(pk);
+    if (existingTwin) {
+      if (!twin) {
+        this.pendingTwins.delete(pk);
+        const promoted = existingTwin.finally(() => this.pendingPrimary.delete(pk));
+        this.pendingPrimary.set(pk, promoted);
+        return promoted;
+      }
+      return existingTwin;
+    }
+    const bucket = twin ? this.pendingTwins : this.pendingPrimary;
+    const job = this.device
+      .createRenderPipelineAsync(this.depthCopyDesc(samples))
+      .then((p) => {
+        if (!this.depthCopy.has(k)) this.depthCopy.set(k, p);
+      })
+      .catch(() => {})
+      .finally(() => bucket.delete(pk));
+    bucket.set(pk, job);
+    return job;
+  }
+
+  private copyDepth(encoder: GPUCommandEncoder, depth: GPUTexture, samples: number, cachedDepthOnly?: GPUTextureView | null): boolean {
     const key = samples > 1 ? 'msaa' : 'single';
+    for (const n of this.warmSamples) {
+      if ((n > 1) !== (samples > 1)) void this.queueDepthCopy(n, true);
+    }
     let pipe = this.depthCopy.get(key);
     if (!pipe) {
+      if (this.asyncPipelines) {
+        void this.queueDepthCopy(samples, false);
+        return false;
+      }
       pipe = this.device.createRenderPipeline(this.depthCopyDesc(samples));
       this.depthCopy.set(key, pipe);
     }
-    for (const n of this.warmSamples) {
-      const k = n > 1 ? 'msaa' : 'single';
-      const pk = `depthcopy-${k}`;
-      if (this.depthCopy.has(k) || this.pendingPipelines.has(pk)) continue;
-      const job = this.device
-        .createRenderPipelineAsync(this.depthCopyDesc(n))
-        .then((p) => {
-          if (!this.depthCopy.has(k)) this.depthCopy.set(k, p);
-        })
-        .catch(() => {})
-        .finally(() => this.pendingPipelines.delete(pk));
-      this.pendingPipelines.set(pk, job);
+    let bg: GPUBindGroup;
+    if (this.depthCopyBG && this.depthCopyBG.pipe === pipe && this.depthCopyBG.depth === depth) {
+      bg = this.depthCopyBG.bg;
+    } else {
+      const view = cachedDepthOnly ?? depth.createView({ aspect: 'depth-only' });
+      bg = this.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: view }] });
+      this.depthCopyBG = { pipe, depth, bg };
     }
-    const bg = this.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: depth.createView({ aspect: 'depth-only' }) }] });
-    const pass = encoder.beginRenderPass({ label: 'depthcopy', colorAttachments: [{ view: this.sceneDepth!.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }] });
+    const pass = encoder.beginRenderPass({ label: 'depthcopy', colorAttachments: [{ view: this.sceneDepthView!, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }] });
     pass.setPipeline(pipe);
     pass.setBindGroup(0, bg);
     pass.draw(3);
     pass.end();
+    return true;
   }
 
   // ───────────────────────────────────────── environment capture (IBL)
@@ -1435,29 +1600,45 @@ export class Renderer {
 
   /** Pre-create the pipelines of everything visible (avoids first-frame hitches). */
   async compile(scene: Scene, camera: Camera, target: RenderTarget): Promise<void> {
-    // building the draw lists creates the pipelines; the work is discarded
+    // building the draw lists creates/queues the pipelines; the work is discarded
     const saved = this.encoder_;
     const auto = !saved;
+    const warmExtras: Promise<void>[] = [];
+    if (this.asyncPipelines) {
+      warmExtras.push(this.queueDepthCopy(target.samples, false));
+      if (this.ssao.settings.enabled) warmExtras.push(this.ssao.warm());
+    }
     try {
-      this.render(scene, camera, { target, opaqueCopy: true });
+      if (this.shadows.enabled) this.prepareShadows(scene, camera);
+      this.render(scene, camera, { target, opaqueCopy: true, ao: this.ssao.settings.enabled });
       if (auto) this.endFrame();
     } catch (err) {
       if (auto) this.abortFrame();
       throw err;
     }
-    await this.device.queue.onSubmittedWorkDone();
-    // async mode skipped those draws: wait for them (background twins are left to finish on their own)
-    if (this.asyncPipelines) await this.pipelinesReady();
+    // async mode skipped those draws: wait for all primary pipelines (shadow, color, depthCopy, SSAO)
+    // in parallel while letting background MSAA twins finish on their own after loading completes.
+    if (this.asyncPipelines) {
+      await Promise.all([this.pipelinesReady(true), ...warmExtras, this.device.queue.onSubmittedWorkDone()]);
+    } else {
+      await this.device.queue.onSubmittedWorkDone();
+    }
   }
 
   /** Pipelines still being built off the queue. */
   get pendingPipelineCount(): number {
-    return this.pendingPipelines.size;
+    return this.pendingPrimary.size + this.pendingTwins.size;
   }
 
-  /** Resolves once every pipeline queued so far (async mode, single-sample twins) is built. */
-  async pipelinesReady(): Promise<void> {
-    while (this.pendingPipelines.size) await Promise.all([...this.pendingPipelines.values()]);
+  /** Resolves once queued pipelines are built (pass primaryOnly = true to ignore background MSAA twins). */
+  async pipelinesReady(primaryOnly = false): Promise<void> {
+    if (primaryOnly) {
+      while (this.pendingPrimary.size) await Promise.all([...this.pendingPrimary.values()]);
+      return;
+    }
+    while (this.pendingPrimary.size || this.pendingTwins.size) {
+      await Promise.all([...this.pendingPrimary.values(), ...this.pendingTwins.values()]);
+    }
   }
 
   /** Read back an RGBA8 render target as bytes (rows top to bottom). */
@@ -1497,6 +1678,11 @@ export class Renderer {
     this.shadowTex?.destroy();
     this.sceneColor?.destroy();
     this.sceneDepth?.destroy();
+    this.sceneColor = null;
+    this.sceneColorView = null;
+    this.sceneDepth = null;
+    this.sceneDepthView = null;
+    this.depthCopyBG = null;
     this.ssao.destroy();
     this.ibl.destroy();
     this.envUBO.destroy();
@@ -1547,21 +1733,22 @@ function mul4(a: ArrayLike<number>, b: ArrayLike<number>, bo: number, out: Float
 }
 
 /** Reversed-Z orthographic projection (view space looks down -Z; near → depth 1, far → depth 0). */
-export function orthoReversed(left: number, right: number, bottom: number, top: number, near: number, far: number): Matrix4 {
-  const m = new Matrix4();
+export function orthoReversed(left: number, right: number, bottom: number, top: number, near: number, far: number, out = new Matrix4()): Matrix4 {
   const w = right - left;
   const h = top - bottom;
   const d = far - near;
   // z_ndc = (z + far) / (far - near)
-  m.set(2 / w, 0, 0, -(right + left) / w, 0, 2 / h, 0, -(top + bottom) / h, 0, 0, 1 / d, far / d, 0, 0, 0, 1);
-  return m;
+  out.set(2 / w, 0, 0, -(right + left) / w, 0, 2 / h, 0, -(top + bottom) / h, 0, 0, 1 / d, far / d, 0, 0, 0, 1);
+  return out;
 }
 
 const _attrIds = new WeakMap<object, number>();
 let _attrId = 1;
 function attrSignature(g: GeometryLike): string {
   let s = '';
-  for (const [name, a] of Object.entries(g.attributes)) {
+  const attrs = g.attributes;
+  for (const name in attrs) {
+    const a = attrs[name];
     let id = _attrIds.get(a);
     if (!id) {
       id = _attrId++;

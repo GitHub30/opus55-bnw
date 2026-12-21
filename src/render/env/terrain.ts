@@ -153,55 +153,50 @@ export function isTerrainMaterial(m: unknown): boolean {
   return (!!mat.extension && TERRAIN_EXTS.has(mat.extension)) || mat.name === 'scenery.land';
 }
 
-// ───────────────────────────────────────────── geometry refinement + skyline (CPU, once per landmass)
+// ───────────────────────────────────────────── geometry refinement + skyline (Worker / CPU)
 
-const PHONG_ALPHA = 0.75;
-const SKY_BINS = 1024;
+import { meanLandEdgeFromArrays, refineTerrainBuffers, type TerrainExtraAttributeInput, type TerrainRefineInput, type TerrainRefineOutput } from './terrainRefine';
+import { refineTerrainInWorker } from './terrainWorker';
 
-function hash2(ix: number, iz: number): number {
-  let h = Math.imul(ix | 0, 0x27d4eb2d) ^ Math.imul(iz | 0, 0x165667b1);
-  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b);
-  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
-  h ^= h >>> 16;
-  return (h >>> 0) / 4294967295;
+function toFloat32Copy(arr: ArrayLike<number>): Float32Array {
+  return arr instanceof Float32Array ? new Float32Array(arr) : Float32Array.from(arr);
 }
-/** Value noise in [0, 1] (quintic fade). */
-function vnoise(x: number, z: number): number {
-  const ix = Math.floor(x);
-  const iz = Math.floor(z);
-  const fx = x - ix;
-  const fz = z - iz;
-  const ux = fx * fx * fx * (fx * (fx * 6 - 15) + 10);
-  const uz = fz * fz * fz * (fz * (fz * 6 - 15) + 10);
-  const a = hash2(ix, iz);
-  const b = hash2(ix + 1, iz);
-  const c = hash2(ix, iz + 1);
-  const d = hash2(ix + 1, iz + 1);
-  return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz;
+
+function toIndexCopy(arr: ArrayLike<number>): Uint16Array | Uint32Array {
+  if (arr instanceof Uint16Array) return new Uint16Array(arr);
+  if (arr instanceof Uint32Array) return new Uint32Array(arr);
+  return Uint32Array.from(arr);
 }
-/**
- * Geometric relief added to the refined vertices: a weighted ridged multifractal (sharp crests, smooth
- * hollows), zero-mean, only octaves the refined mesh can carry (wavelength ≥ ~2.5 vertex spacings).
- */
-function relief(x: number, z: number, minWl: number): number {
-  let sum = 0;
-  let w = 1;
-  let wl = 120;
-  let px = x;
-  let pz = z;
-  for (let o = 0; o < 5 && wl >= minWl; o++) {
-    const n = vnoise(px / wl + o * 17.31, pz / wl - o * 9.17);
-    let r = 1 - Math.abs(2 * n - 1);
-    r *= r;
-    sum += (r - 0.36) * w * wl * 0.11;
-    w = Math.min(1, Math.max(0.25, r * 1.7));
-    wl *= 0.5;
-    // rotate the domain between octaves (no grid-aligned artefacts)
-    const t = px * 0.8 - pz * 0.6;
-    pz = px * 0.6 + pz * 0.8;
-    px = t;
-  }
-  return sum;
+
+function extractRefineInput(src: BufferGeometry, targetEdge: number): TerrainRefineInput | null {
+  const index = src.getIndex();
+  const pa = src.getAttribute('position') as BufferAttribute | undefined;
+  const na = src.getAttribute('normal') as BufferAttribute | undefined;
+  if (!index || !pa || !na || !Number.isFinite(targetEdge) || targetEdge <= 0) return null;
+  const names = Object.keys(src.attributes).filter((k) => k !== 'position' && k !== 'normal');
+  const extras: TerrainExtraAttributeInput[] = names.map((k) => {
+    const at = src.getAttribute(k) as BufferAttribute;
+    return { name: k, itemSize: at.itemSize, normalized: !!at.normalized, array: toFloat32Copy(at.array as ArrayLike<number>) };
+  });
+  return {
+    position: toFloat32Copy(pa.array as ArrayLike<number>),
+    normal: toFloat32Copy(na.array as ArrayLike<number>),
+    index: toIndexCopy(index.array as ArrayLike<number>),
+    extras,
+    targetEdge,
+  };
+}
+
+function geometryFromRefined(srcName: string, out: TerrainRefineOutput): BufferGeometry {
+  const g = new BufferGeometry();
+  g.setAttribute('position', new BufferAttribute(out.positions, 3));
+  g.setAttribute('normal', new BufferAttribute(out.normals, 3));
+  for (const e of out.extras) g.setAttribute(e.name, new BufferAttribute(e.array, e.itemSize, e.normalized));
+  g.setIndex(new BufferAttribute(out.index, 1));
+  g.computeBoundingSphere();
+  g.computeBoundingBox();
+  g.name = (srcName || 'terrain') + '.refined';
+  return g;
 }
 
 /**
@@ -211,243 +206,10 @@ function relief(x: number, z: number, minWl: number): number {
  * Returns null when the mesh is already as dense as `targetEdge` asks (or is not indexed / has no normals).
  */
 export function refineTerrainGeometry(src: BufferGeometry, targetEdge: number): BufferGeometry | null {
-  const index = src.getIndex();
-  const pa = src.getAttribute('position') as BufferAttribute | undefined;
-  const na = src.getAttribute('normal') as BufferAttribute | undefined;
-  if (!index || !pa || !na || !Number.isFinite(targetEdge) || targetEdge <= 0) return null;
-  const P = pa.array as ArrayLike<number>;
-  const N = na.array as ArrayLike<number>;
-  const I = index.array as ArrayLike<number>;
-  const triCount = Math.floor(I.length / 3);
-  if (triCount === 0) return null;
-  // mean edge length of the triangles above the waterline
-  let el = 0;
-  let ec = 0;
-  for (let t = 0; t < triCount; t++) {
-    const a = I[t * 3] * 3;
-    const b = I[t * 3 + 1] * 3;
-    if (Math.max(P[a + 1], P[b + 1]) < 1) continue;
-    el += Math.hypot(P[a] - P[b], P[a + 1] - P[b + 1], P[a + 2] - P[b + 2]);
-    ec++;
-  }
-  if (ec === 0) return null;
-  const n = Math.min(4, Math.max(1, Math.round(el / ec / targetEdge)));
-  if (n <= 1) return null;
-  const spacing = el / ec / n;
-  const minWl = spacing * 2.5;
-
-  const names = Object.keys(src.attributes).filter((k) => k !== 'position' && k !== 'normal');
-  const extra = names.map((k) => src.getAttribute(k) as BufferAttribute);
-  const extraArr = extra.map((at) => at.array as ArrayLike<number>);
-  const extraSize = extra.map((at) => at.itemSize);
-  const vCount = pa.count;
-
-  // Pre-size typed output buffers (exact for indices; tight initial estimate for vertices, grown if needed).
-  let vCap = Math.max(vCount + 16, vCount + Math.ceil((triCount * n * (n + 1)) / 2));
-  let vLen = 0;
-  let outP = new Float32Array(vCap * 3);
-  const outX: Float32Array[] = extraSize.map((s) => new Float32Array(vCap * s));
-  const outI = new Uint32Array(triCount * n * n * 3);
-  let iLen = 0;
-
-  const ensureVerts = (need: number): void => {
-    if (need <= vCap) return;
-    let next = vCap;
-    while (next < need) next = Math.max(next * 2, need);
-    const np = new Float32Array(next * 3);
-    np.set(outP.subarray(0, vLen * 3));
-    outP = np;
-    for (let e = 0; e < extra.length; e++) {
-      const s = extraSize[e];
-      const nx = new Float32Array(next * s);
-      nx.set(outX[e].subarray(0, vLen * s));
-      outX[e] = nx;
-    }
-    vCap = next;
-  };
-
-  const vmap = new Int32Array(vCount).fill(-1);
-  // Open-addressed edge table: one slot per unique edge (lo, hi) storing the base vertex id of its n-1 inner points.
-  let eCap = 16;
-  const minECap = Math.max(16, triCount * 4);
-  while (eCap < minECap) eCap <<= 1;
-  const eMask = eCap - 1;
-  const eLo = new Int32Array(eCap).fill(-1);
-  const eHi = new Int32Array(eCap);
-  const eBase = new Int32Array(eCap);
-
-  // Phong-tessellated point for barycentric weights over up to three source vertices (zero heap allocations).
-  const point = (w0: number, v0: number, w1: number, v1: number, w2: number, v2: number): number => {
-    const id = vLen++;
-    if (vLen > vCap) ensureVerts(vLen);
-    const o0 = v0 * 3;
-    const o1 = v1 * 3;
-    const o2 = v2 * 3;
-    let x = w0 * P[o0];
-    let y = w0 * P[o0 + 1];
-    let z = w0 * P[o0 + 2];
-    if (w1 !== 0) {
-      x += w1 * P[o1];
-      y += w1 * P[o1 + 1];
-      z += w1 * P[o1 + 2];
-    }
-    if (w2 !== 0) {
-      x += w2 * P[o2];
-      y += w2 * P[o2 + 1];
-      z += w2 * P[o2 + 2];
-    }
-    let nx = N[o0], ny = N[o0 + 1], nz = N[o0 + 2];
-    let d = (x - P[o0]) * nx + (y - P[o0 + 1]) * ny + (z - P[o0 + 2]) * nz;
-    let qx = w0 * (x - d * nx);
-    let qy = w0 * (y - d * ny);
-    let qz = w0 * (z - d * nz);
-    if (w1 !== 0) {
-      nx = N[o1]; ny = N[o1 + 1]; nz = N[o1 + 2];
-      d = (x - P[o1]) * nx + (y - P[o1 + 1]) * ny + (z - P[o1 + 2]) * nz;
-      qx += w1 * (x - d * nx);
-      qy += w1 * (y - d * ny);
-      qz += w1 * (z - d * nz);
-    }
-    if (w2 !== 0) {
-      nx = N[o2]; ny = N[o2 + 1]; nz = N[o2 + 2];
-      d = (x - P[o2]) * nx + (y - P[o2 + 1]) * ny + (z - P[o2 + 2]) * nz;
-      qx += w2 * (x - d * nx);
-      qy += w2 * (y - d * ny);
-      qz += w2 * (z - d * nz);
-    }
-    const px = x + (qx - x) * PHONG_ALPHA;
-    let py = y + (qy - y) * PHONG_ALPHA;
-    const pz = z + (qz - z) * PHONG_ALPHA;
-    // relief on high ground only (beaches, cliffs at the waterline and submerged skirts stay put)
-    const m = Math.min(1, Math.max(0, (py - 4) / 56));
-    if (m > 0) py += relief(px, pz, minWl) * m * m * (3 - 2 * m) * Math.min(1, py / 120 + 0.35);
-    const po = id * 3;
-    outP[po] = px;
-    outP[po + 1] = py;
-    outP[po + 2] = pz;
-    for (let e = 0; e < extra.length; e++) {
-      const s = extraSize[e];
-      const arr = extraArr[e];
-      const dst = outX[e];
-      const doff = id * s;
-      const a0 = v0 * s;
-      const a1 = v1 * s;
-      const a2 = v2 * s;
-      for (let c = 0; c < s; c++) {
-        let v = w0 * arr[a0 + c];
-        if (w1 !== 0) v += w1 * arr[a1 + c];
-        if (w2 !== 0) v += w2 * arr[a2 + c];
-        dst[doff + c] = v;
-      }
-    }
-    return id;
-  };
-
-  const corner = (v: number): number => {
-    let id = vmap[v];
-    if (id < 0) {
-      id = point(1, v, 0, v, 0, v);
-      vmap[v] = id;
-    }
-    return id;
-  };
-
-  // k-th of the n−1 inner points of edge (a, b), counted from a
-  const invN = 1 / n;
-  const edgePt = (a: number, b: number, k: number): number => {
-    const lo = a < b ? a : b;
-    const hi = a < b ? b : a;
-    const kk = lo === a ? k : n - k;
-    let h = (Math.imul(lo, 0x9e3779b1) ^ Math.imul(hi, 0x85ebca6b)) & eMask;
-    while (true) {
-      const curLo = eLo[h];
-      if (curLo === -1) {
-        ensureVerts(vLen + n - 1);
-        const base = vLen;
-        for (let m = 1; m < n; m++) point(1 - m * invN, lo, m * invN, hi, 0, hi);
-        eLo[h] = lo;
-        eHi[h] = hi;
-        eBase[h] = base;
-        return base + kk - 1;
-      }
-      if (curLo === lo && eHi[h] === hi) return eBase[h] + kk - 1;
-      h = (h + 1) & eMask;
-    }
-  };
-
-  const stride = n + 1;
-  const grid = new Int32Array(stride * stride);
-  for (let t = 0; t < triCount; t++) {
-    const a = I[t * 3];
-    const b = I[t * 3 + 1];
-    const c = I[t * 3 + 2];
-    for (let j = 0; j <= n; j++) {
-      const row = j * stride;
-      for (let i = 0; i + j <= n; i++) {
-        let id: number;
-        if (i === 0 && j === 0) id = corner(a);
-        else if (i === n) id = corner(b);
-        else if (j === n) id = corner(c);
-        else if (j === 0) id = edgePt(a, b, i);
-        else if (i === 0) id = edgePt(a, c, j);
-        else if (i + j === n) id = edgePt(b, c, j);
-        else id = point((n - i - j) * invN, a, i * invN, b, j * invN, c);
-        grid[row + i] = id;
-      }
-    }
-    for (let j = 0; j < n; j++) {
-      const row = j * stride;
-      const nextRow = row + stride;
-      for (let i = 0; i + j < n; i++) {
-        const v00 = grid[row + i];
-        const v10 = grid[row + i + 1];
-        const v01 = grid[nextRow + i];
-        outI[iLen++] = v00;
-        outI[iLen++] = v10;
-        outI[iLen++] = v01;
-        if (i + j < n - 1) {
-          outI[iLen++] = v10;
-          outI[iLen++] = grid[nextRow + i + 1];
-          outI[iLen++] = v01;
-        }
-      }
-    }
-  }
-  const posArr = outP.slice(0, vLen * 3);
-  const normArr = new Float32Array(vLen * 3);
-  for (let i = 0; i < iLen; i += 3) {
-    const ia = outI[i] * 3;
-    const ib = outI[i + 1] * 3;
-    const ic = outI[i + 2] * 3;
-    const bx = posArr[ib], by = posArr[ib + 1], bz = posArr[ib + 2];
-    const cbx = posArr[ic] - bx, cby = posArr[ic + 1] - by, cbz = posArr[ic + 2] - bz;
-    const abx = posArr[ia] - bx, aby = posArr[ia + 1] - by, abz = posArr[ia + 2] - bz;
-    const nx = cby * abz - cbz * aby;
-    const ny = cbz * abx - cbx * abz;
-    const nz = cbx * aby - cby * abx;
-    normArr[ia] += nx; normArr[ia + 1] += ny; normArr[ia + 2] += nz;
-    normArr[ib] += nx; normArr[ib + 1] += ny; normArr[ib + 2] += nz;
-    normArr[ic] += nx; normArr[ic + 1] += ny; normArr[ic + 2] += nz;
-  }
-  for (let i = 0, len = vLen * 3; i < len; i += 3) {
-    const nx = normArr[i], ny = normArr[i + 1], nz = normArr[i + 2];
-    const l = Math.hypot(nx, ny, nz);
-    if (l > 0) {
-      const inv = 1 / l;
-      normArr[i] = nx * inv;
-      normArr[i + 1] = ny * inv;
-      normArr[i + 2] = nz * inv;
-    }
-  }
-  const g = new BufferGeometry();
-  g.setAttribute('position', new BufferAttribute(posArr, 3));
-  g.setAttribute('normal', new BufferAttribute(normArr, 3));
-  extra.forEach((at, e) => g.setAttribute(names[e], new BufferAttribute(outX[e].slice(0, vLen * extraSize[e]), at.itemSize, at.normalized)));
-  g.setIndex(new BufferAttribute(vLen > 65535 ? outI : new Uint16Array(outI), 1));
-  g.computeBoundingSphere();
-  g.computeBoundingBox();
-  g.name = (src.name || 'terrain') + '.refined';
-  return g;
+  const input = extractRefineInput(src, targetEdge);
+  if (!input) return null;
+  const out = refineTerrainBuffers(input);
+  return out ? geometryFromRefined(src.name, out) : null;
 }
 
 function disposeOwnedGeometry(g: BufferGeometry): void {
@@ -462,34 +224,33 @@ function meanLandEdge(src: BufferGeometry): number {
   const index = src.getIndex();
   const pa = src.getAttribute('position') as BufferAttribute | undefined;
   if (!index || !pa) return 0;
-  const P = pa.array as ArrayLike<number>;
-  const I = index.array as ArrayLike<number>;
-  const triCount = Math.floor(I.length / 3);
-  let el = 0;
-  let ec = 0;
-  for (let t = 0; t < triCount; t++) {
-    const a = I[t * 3] * 3;
-    const b = I[t * 3 + 1] * 3;
-    if (Math.max(P[a + 1], P[b + 1]) < 1) continue;
-    el += Math.hypot(P[a] - P[b], P[a + 1] - P[b + 1], P[a + 2] - P[b + 2]);
-    ec++;
-  }
-  return ec > 0 ? el / ec : 0;
+  return meanLandEdgeFromArrays(pa.array as ArrayLike<number>, index.array as ArrayLike<number>);
+}
+
+interface TrackedTerrain {
+  src: BufferGeometry;
+  out: BufferGeometry | null;
+  meanEdge: number;
+  subdiv: number;
+  jobGen: number;
+  onDispose: () => void;
 }
 
 /**
  * Tracks the terrain meshes drawn with terrainExtension() materials (scene scan):
- *  - refines their geometry to the quality's target edge length (the source mesh stays owned by its creator;
- *    the refined copy is disposed with it, and rebuilt when the quality changes);
+ *  - refines their geometry to the quality's target edge length off the main thread in a Web Worker
+ *    (falling back synchronously when Worker is unavailable);
  *  - bakes a skyline (per azimuth around a centre: height and distance of the highest terrain point) into the
  *    ocean's uniform array, used where no planar reflection exists to reflect the land instead of bright sky.
  */
 export class TerrainSystem {
-  private readonly tracked = new Map<Mesh, { src: BufferGeometry; out: BufferGeometry | null; meanEdge: number; subdiv: number; onDispose: () => void }>();
+  private readonly tracked = new Map<Mesh, TrackedTerrain>();
   private readonly known = new WeakSet<BufferGeometry>();
+  private readonly inflight = new Set<Promise<void>>();
   private targetEdge = Infinity;
   private skyDirty = false;
   private scanCountdown = 0;
+  private disposed = false;
 
   /**
    * @param skyline  SKYLINE_BINS / 2 vec4s: (height, distance) pairs per azimuth bin
@@ -535,6 +296,17 @@ export class TerrainSystem {
     }
   }
 
+  /** Wait for all in-flight Web Worker refinements to finish and update the skyline. */
+  async flush(): Promise<void> {
+    while (this.inflight.size > 0) {
+      await Promise.all([...this.inflight]);
+    }
+    if (this.skyDirty && !this.disposed) {
+      this.skyDirty = false;
+      this.bakeSkyline();
+    }
+  }
+
   private process(mesh: Mesh): boolean {
     let t = this.tracked.get(mesh);
     const geo = mesh.geometry as BufferGeometry;
@@ -544,7 +316,7 @@ export class TerrainSystem {
     }
     if (!t) {
       const src = geo;
-      const entry = { src, out: null as BufferGeometry | null, meanEdge: meanLandEdge(src), subdiv: 0, onDispose: () => {} };
+      const entry: TrackedTerrain = { src, out: null, meanEdge: meanLandEdge(src), subdiv: 0, jobGen: 0, onDispose: () => {} };
       entry.onDispose = () => {
         if (this.tracked.get(mesh) !== entry) return;
         if (mesh.geometry === entry.out) mesh.geometry = entry.src;
@@ -559,7 +331,39 @@ export class TerrainSystem {
     const wantSubdiv = Number.isFinite(this.targetEdge) && this.targetEdge > 0 && t.meanEdge > 0 ? Math.min(4, Math.max(1, Math.round(t.meanEdge / this.targetEdge))) : 1;
     if (t.subdiv === wantSubdiv) return false;
     t.subdiv = wantSubdiv;
-    const out = wantSubdiv > 1 ? refineTerrainGeometry(t.src, this.targetEdge) : null;
+    const gen = ++t.jobGen;
+
+    if (wantSubdiv <= 1) {
+      const old = t.out;
+      t.out = null;
+      mesh.geometry = t.src;
+      if (old) disposeOwnedGeometry(old);
+      return true;
+    }
+
+    if (typeof Worker !== 'undefined') {
+      const input = extractRefineInput(t.src, this.targetEdge);
+      if (!input) return false;
+      const entry = t;
+      const job = refineTerrainInWorker(input)
+        .then((refined) => {
+          if (this.disposed || this.tracked.get(mesh) !== entry || entry.jobGen !== gen) return;
+          if (!refined) return;
+          const out = geometryFromRefined(entry.src.name, refined);
+          const old = entry.out;
+          entry.out = out;
+          this.known.add(out);
+          mesh.geometry = out;
+          if (old) disposeOwnedGeometry(old);
+          this.skyDirty = true;
+        })
+        .catch(() => {})
+        .finally(() => this.inflight.delete(job));
+      this.inflight.add(job);
+      return true;
+    }
+
+    const out = refineTerrainGeometry(t.src, this.targetEdge);
     const old = t.out;
     t.out = out;
     if (out) this.known.add(out);
@@ -571,6 +375,7 @@ export class TerrainSystem {
   private untrack(mesh: Mesh): void {
     const t = this.tracked.get(mesh);
     if (!t) return;
+    t.jobGen++;
     this.tracked.delete(mesh);
     t.src.removeEventListener('dispose', t.onDispose);
     if (t.out) disposeOwnedGeometry(t.out);
@@ -636,6 +441,7 @@ export class TerrainSystem {
   }
 
   dispose(): void {
+    this.disposed = true;
     for (const mesh of [...this.tracked.keys()]) {
       const t = this.tracked.get(mesh)!;
       if (mesh.geometry === t.out) mesh.geometry = t.src;

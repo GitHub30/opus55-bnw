@@ -95,7 +95,7 @@ fn skyReflection(Rin: vec3f, spread: f32) -> vec3f {
   var R = Rin;
   R.y = max(R.y, 0.0005);
   let sky = envSkyColor(R) * envHorizonTint(R);
-  var cl = cloud2D(R, spread);
+  var cl = vec4f(0.0, 0.0, 0.0, 1.0);
   if (material.ocean4.w > 0.5) {
     let cp = frame.proj * vec4f((frame.view * vec4f(R, 0.0)).xyz, 0.0);
     if (cp.w > 0.0) {
@@ -103,14 +103,23 @@ fn skyReflection(Rin: vec3f, spread: f32) -> vec3f {
       let suv = vec2f(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5);
       let e = min(suv, vec2f(1.0) - suv);
       let inside = clamp(min(e.x, e.y) * 30.0, 0.0, 1.0);
+      if (inside >= 0.999) {
+        let texels = spread * f32(textureDimensions(tClouds).y) * frame.proj[1][1] * 0.5;
+        let lod = clamp(log2(max(texels, 1.0)), 0.0, 6.0);
+        cl = textureSampleLevel(tClouds, tClouds_s, clamp(suv, vec2f(0.001), vec2f(0.999)), lod);
+        return sky * cl.a + cl.rgb;
+      }
+      cl = cloud2D(R, spread);
       if (inside > 0.0) {
         let texels = spread * f32(textureDimensions(tClouds).y) * frame.proj[1][1] * 0.5;
         let lod = clamp(log2(max(texels, 1.0)), 0.0, 6.0);
         let cb = textureSampleLevel(tClouds, tClouds_s, clamp(suv, vec2f(0.001), vec2f(0.999)), lod);
         cl = mix(cl, cb, inside);
       }
+      return sky * cl.a + cl.rgb;
     }
   }
+  cl = cloud2D(R, spread);
   return sky * cl.a + cl.rgb;
 }
 
@@ -184,7 +193,7 @@ fn reflectedLand(Pf: vec3f, d: vec2f, dist: f32, tanS: f32) -> vec3f {
 
 struct Refl { c: vec3f, F: f32 }
 /** Reflected radiance of a wind-roughened sea filtered over the unresolved slope variance (see header). */
-fn roughReflection(P: vec3f, V: vec3f, N: vec3f, varU: f32) -> Refl {
+fn roughReflection(P: vec3f, V: vec3f, N: vec3f, varU: f32, dist: f32) -> Refl {
   let NV = clamp(dot(N, V), 1e-3, 1.0);
   let sinT = sqrt(max(1.0 - NV * NV, 1e-6));
   let sig = sqrt(max(varU, 1e-6));
@@ -197,12 +206,19 @@ fn roughReflection(P: vec3f, V: vec3f, N: vec3f, varU: f32) -> Refl {
   R = normalize(vec3f(R.x, R.y + 2.0 * shiftS + 0.004, R.z));
   let sv = 2.0 * sig * 0.85;
   let sh = 2.0 * sig * max(V.y, 0.05) + 0.002;
-  let taps = i32(material.ocean4.y + 0.5);
+  // Adaptive tap count: full taps in foreground/mid-field, smoothly tapered at extreme horizon distances
+  // or ultra-calm mirrors where mip filtering and aerial haze already converge.
+  var taps = i32(material.ocean4.y + 0.5);
+  if (dist > 4500.0 || sv < 0.006) {
+    taps = 1;
+  } else if (dist > 1600.0) {
+    taps = min(taps, 2);
+  }
   let pxPerRad = frame.proj[1][1] * 0.5;
   let Pf = vec3f(P.x, 0.0, P.z);
   var invS = 0.0;
   var lodP = 0.0;
-  let planar = material.ocean3.w > 0.0;
+  let planar = material.ocean3.w > 0.0 && dist < 4800.0;
   if (planar) {
     let rc0 = material.reflMatrix * vec4f(Pf, 1.0);
     let uv0 = clamp(rc0.xy / rc0.w, vec2f(0.0), vec2f(1.0));
@@ -271,9 +287,11 @@ fn roughReflection(P: vec3f, V: vec3f, N: vec3f, varU: f32) -> Refl {
     let s = material.fftScale[c];
     let L = 1.0 / s;
     let k = clamp(1.6 - pxw / L * 512.0 * 0.1, 0.0, 1.0);
-    let v = textureSampleGrad(tFFT, tFFT_s, lag * s, c * 2 + 1, dLx * s, dLy * s).xyz;
-    sl += -v.xy * k * in.lag.z;
-    jacF += v.z * in.lag.z;
+    if (k > 0.001) {
+      let v = textureSampleGrad(tFFT, tFFT_s, lag * s, c * 2 + 1, dLx * s, dLy * s).xyz;
+      sl += -v.xy * k * in.lag.z;
+      jacF += v.z * in.lag.z;
+    }
     lostDetail += (1.0 - k) * material.fftVar[c];
   }
   let dw = material.detW;
@@ -281,34 +299,34 @@ fn roughReflection(P: vec3f, V: vec3f, N: vec3f, varU: f32) -> Refl {
     let mA = vec4f(1.0, 0.0, 0.0, 1.0);
     let mB = vec4f(0.8, 0.6, -0.6, 0.8);
     let mC = vec4f(0.28, -0.96, 0.96, 0.28);
-    let uvA = rot2(mA, P.xz) * (1.0 / 37.0) + vec2f(0.0061, 0.0093) * t;
-    let uvB = rot2(mB, P.xz) * (1.0 / 13.3) + vec2f(-0.0170, 0.0071) * t;
-    let uvC = rot2(mC, P.xz) * (1.0 / 4.7) + vec2f(0.0310, -0.0224) * t;
-    let gA = Grad(rot2(mA, dPx) / 37.0, rot2(mA, dPy) / 37.0);
-    let gB = Grad(rot2(mB, dPx) / 13.3, rot2(mB, dPy) / 13.3);
-    let gC = Grad(rot2(mC, dPx) / 4.7, rot2(mC, dPy) / 4.7);
     let kA = clamp(1.6 - pxw / 37.0 * 512.0 * 0.1, 0.0, 1.0) * dw.x;
     let kB = clamp(1.6 - pxw / 13.3 * 512.0 * 0.1, 0.0, 1.0) * dw.y;
     let kC = clamp(1.6 - pxw / 4.7 * 512.0 * 0.1, 0.0, 1.0) * dw.z;
-    sl += detailSlope(uvA, gA, 0.55 * det) * kA + detailSlope(uvB, gB, 0.42 * det) * kB + detailSlope(uvC, gC, 0.3 * det) * kC;
-    if (material.ocean2.w > 0.0) {
-      let r1 = detailSlope(P.xz * 0.9 + vec2f(0.0, t * 0.7), Grad(dPx * 0.9, dPy * 0.9), 0.25) + detailSlope(P.xz * 1.7 - vec2f(t * 0.6, 0.0), Grad(dPx * 1.7, dPy * 1.7), 0.2);
-      sl += r1 * material.ocean2.w * kC;
+    if (kA > 0.001) {
+      let uvA = rot2(mA, P.xz) * (1.0 / 37.0) + vec2f(0.0061, 0.0093) * t;
+      sl += detailSlope(uvA, Grad(rot2(mA, dPx) / 37.0, rot2(mA, dPy) / 37.0), 0.55 * det) * kA;
+    }
+    if (kB > 0.001) {
+      let uvB = rot2(mB, P.xz) * (1.0 / 13.3) + vec2f(-0.0170, 0.0071) * t;
+      sl += detailSlope(uvB, Grad(rot2(mB, dPx) / 13.3, rot2(mB, dPy) / 13.3), 0.42 * det) * kB;
+    }
+    if (kC > 0.001) {
+      let uvC = rot2(mC, P.xz) * (1.0 / 4.7) + vec2f(0.0310, -0.0224) * t;
+      sl += detailSlope(uvC, Grad(rot2(mC, dPx) / 4.7, rot2(mC, dPy) / 4.7), 0.3 * det) * kC;
+      if (material.ocean2.w > 0.0) {
+        let r1 = detailSlope(P.xz * 0.9 + vec2f(0.0, t * 0.7), Grad(dPx * 0.9, dPy * 0.9), 0.25) + detailSlope(P.xz * 1.7 - vec2f(t * 0.6, 0.0), Grad(dPx * 1.7, dPy * 1.7), 0.2);
+        sl += r1 * material.ocean2.w * kC;
+      }
     }
     lostDetail += ((dw.x - kA) * 0.012 + (dw.y - kB) * 0.008 + (dw.z - kC) * 0.006) * det * det;
   } else if (material.ocean2.w > 0.0) {
     // rain rings / spatter (storm) on top of the FFT detail
     let kR = clamp(1.6 - pxw / 4.7 * 512.0 * 0.1, 0.0, 1.0);
-    let r1 = detailSlope(P.xz * 0.9 + vec2f(0.0, t * 0.7), Grad(dPx * 0.9, dPy * 0.9), 0.25) + detailSlope(P.xz * 1.7 - vec2f(t * 0.6, 0.0), Grad(dPx * 1.7, dPy * 1.7), 0.2);
-    sl += r1 * material.ocean2.w * kR;
+    if (kR > 0.001) {
+      let r1 = detailSlope(P.xz * 0.9 + vec2f(0.0, t * 0.7), Grad(dPx * 0.9, dPy * 0.9), 0.25) + detailSlope(P.xz * 1.7 - vec2f(t * 0.6, 0.0), Grad(dPx * 1.7, dPy * 1.7), 0.2);
+      sl += r1 * material.ocean2.w * kR;
+    }
   }
-  // foam lace + breaking patches (sampled here: derivatives must stay in uniform control flow)
-  let bp = P.xz * (1.0 / 61.0) + material.ocean3.xy * t;
-  let fb1 = textureSampleGrad(tDetail, tDetail_s, bp, 1, dPx / 61.0, dPy / 61.0);
-  let bp2 = bp * 2.7 + vec2f(0.37, 0.71) - material.ocean3.xy * t * 0.6;
-  let fb2 = textureSampleGrad(tDetail, tDetail_s, bp2, 1, dPx * (2.7 / 61.0), dPy * (2.7 / 61.0));
-  let lace = textureSampleGrad(tDetail, tDetail_s, P.xz * (1.0 / 11.0) + vec2f(0.003, 0.002) * t, 1, dPx / 11.0, dPy / 11.0);
-  let lace2 = textureSampleGrad(tDetail, tDetail_s, P.xz * (1.0 / 3.7) - vec2f(0.004, 0.001) * t, 1, dPx / 3.7, dPy / 3.7);
 
   let gs = vec2f(-Ng.x, -Ng.z) / max(Ng.y, 0.2);
   let N = normalize(vec3f(-(gs.x + sl.x), 1.0, -(gs.y + sl.y)));
@@ -334,8 +352,9 @@ fn roughReflection(P: vec3f, V: vec3f, N: vec3f, varU: f32) -> Refl {
   let NV = max(dot(N, V), 1e-3);
   // ── reflection filtered over the unresolved slope variance
   let varU = in.wave.z + lostDetail * 0.6 + material.ocean4.x;
-  let rr = roughReflection(P, V, N, varU);
+  let rr = roughReflection(P, V, N, varU, dist);
   let F = rr.F;
+  let sunVis = envSunVisibility(P).x;
 
   // ── sun / moon glints
   let L = env.sunDir.xyz;
@@ -350,7 +369,7 @@ fn roughReflection(P: vec3f, V: vec3f, N: vec3f, varU: f32) -> Refl {
   let Fh = fresnelWater(VH);
   let vis = 1.0 / (4.0 * NV + 0.05);
   var glint = material.sunLight.rgb * Fh * (ggx(NH, a2s) * 0.5 + ggx(NH, a2b) * 0.14) * vis * clamp(NL * 4.0, 0.0, 1.0) * select(0.0, 1.0, NL > 0.0);
-  glint *= material.ocean2.z * envSunVisibility(P).x;
+  glint *= material.ocean2.z * sunVis;
   glint /= 1.0 + dot(glint, vec3f(0.2126, 0.7152, 0.0722)) / 36.0;
 
   // ── body colour: upwelling light along the refracted ray
@@ -367,8 +386,8 @@ fn roughReflection(P: vec3f, V: vec3f, N: vec3f, varU: f32) -> Refl {
   let Ls = normalize(L + N * 0.45);
   let back = pow(clamp(dot(V, -Ls), 0.0, 1.0), 4.0);
   let side = pow(clamp(1.0 - NV, 0.0, 1.0), 2.0);
-  var sss = material.shallow.rgb * material.sunLight.rgb * (back * 0.09 + side * 0.012) * crest * crest * material.ocean2.y;
-  sss *= smoothstep(-0.05, 0.25, L.y);
+  var sss = material.shallow.rgb * material.sunLight.rgb * (back * 0.105 + side * 0.015) * crest * crest * material.ocean2.y;
+  sss *= smoothstep(-0.05, 0.25, L.y) * (0.4 + 0.6 * sunVis);
 
   var col = rr.c * F + (up + sss) * (1.0 - F) + glint;
 
@@ -377,8 +396,14 @@ fn roughReflection(P: vec3f, V: vec3f, N: vec3f, varU: f32) -> Refl {
   let crestK = smoothstep(-0.2, 0.6, in.wave.y / max(material.ocean.z, 0.05));
   var wc = smoothstep(0.86, 0.45, jac);
   let lostSd = sqrt(max(in.wave.z, 0.0));
-  let brk = fb1.g * 0.6 + fb2.b * 0.4;
-  wc += smoothstep(0.6, 0.82, brk) * smoothstep(0.05, 0.13, lostSd) * 0.9;
+  if (material.ocean.y * crestK > 0.005 && lostSd > 0.05) {
+    let bp = P.xz * (1.0 / 61.0) + material.ocean3.xy * t;
+    let fb1 = textureSampleGrad(tDetail, tDetail_s, bp, 1, dPx / 61.0, dPy / 61.0);
+    let bp2 = bp * 2.7 + vec2f(0.37, 0.71) - material.ocean3.xy * t * 0.6;
+    let fb2 = textureSampleGrad(tDetail, tDetail_s, bp2, 1, dPx * (2.7 / 61.0), dPy * (2.7 / 61.0));
+    let brk = fb1.g * 0.6 + fb2.b * 0.4;
+    wc += smoothstep(0.6, 0.82, brk) * smoothstep(0.05, 0.13, lostSd) * 0.9;
+  }
   wc *= material.ocean.y * crestK;
   let fuv = (P.xz - material.foamRect.xy) * material.foamRect.zw;
   var fm = 0.0;
@@ -392,12 +417,18 @@ fn roughReflection(P: vec3f, V: vec3f, N: vec3f, varU: f32) -> Refl {
     sh = smoothstep(9.0 + surge * 6.0, 0.0, dshore) * 0.95 + smoothstep(25.0, 2.0, dshore) * 0.25;
   }
   let amount = clamp(wc + fm + sh, 0.0, 1.6);
-  let pattern = lace.r * 0.65 + lace2.r * 0.35;
-  var cov = smoothstep(1.02 - amount * 0.75, 1.25 - amount * 0.75, pattern + amount * 0.35);
-  cov = max(cov, smoothstep(0.95, 1.4, amount) * 0.9);
-  let foamDiffuse = max(dot(N, L), 0.0) * 0.85 + 0.15;
-  let foamCol = (material.sunLight.rgb * envSunVisibility(P).x * foamDiffuse + material.skyIrr.rgb) * 0.78 / 3.14159265;
-  col = mix(col, foamCol, cov * 0.92);
+  if (amount > 0.005) {
+    let lace = textureSampleGrad(tDetail, tDetail_s, P.xz * (1.0 / 11.0) + vec2f(0.003, 0.002) * t, 1, dPx / 11.0, dPy / 11.0);
+    let lace2 = textureSampleGrad(tDetail, tDetail_s, P.xz * (1.0 / 3.7) - vec2f(0.004, 0.001) * t, 1, dPx / 3.7, dPy / 3.7);
+    let pattern = lace.r * 0.65 + lace2.r * 0.35;
+    var cov = smoothstep(1.02 - amount * 0.75, 1.25 - amount * 0.75, pattern + amount * 0.35);
+    cov = max(cov, smoothstep(0.95, 1.4, amount) * 0.9);
+    // Froth micro-relief shading: subtle sunlit bubble highlights so foam reads 3D instead of flat matte
+    let frothRelief = clamp(0.86 + (lace2.r - 0.5) * 0.28 + (lace.g - 0.5) * 0.14, 0.72, 1.16);
+    let foamDiffuse = max(dot(N, L), 0.0) * 0.85 + 0.15;
+    let foamCol = (material.sunLight.rgb * sunVis * foamDiffuse * frothRelief + material.skyIrr.rgb * (0.94 + 0.12 * lace.r)) * 0.78 / 3.14159265;
+    col = mix(col, foamCol, cov * 0.92);
+  }
 
   // ── air haze, consistent with the sky (no seam at the horizon)
   col = envHazeAir(col, P, C);

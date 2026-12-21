@@ -29,6 +29,7 @@ import {
   type SceneryVisual,
 } from '../render/contracts';
 import { seabedHeightAt } from '../render/env/seabed';
+import { startShipTexturesPrebuild } from '../render/models/textureWorker';
 import { autopilotProfile, createAI, createSimulation, makeSkirmish, SPECIAL_DEFS, specialMaxX, STAGE_DEFS, type AIController } from '../game';
 import { STAGES, TARGETED_SPECIALS, UNIT_IDS, type EnvPresetId, type SpecialId, type Team, type UnitTypeId, type UpgradeId } from '../game/ids';
 import type { SimEvent, Simulation, StageDef } from '../game/types';
@@ -454,6 +455,11 @@ export class GameApp {
     };
 
     try {
+      // Launch heavy CPU / WASM generators in parallel Web Workers right away so they run
+      // concurrently with GPU environment setup and fleet geometry creation.
+      const headlandJob = this.engine.prepareFortressAssets();
+      const shipTexJob = startShipTexturesPrebuild(this.engine.quality.level);
+
       step(0.12, 'menu.loadingOcean');
       const createdEnv = this.engine.createEnvironment(preset);
       this.env = createdEnv.env;
@@ -463,6 +469,9 @@ export class GameApp {
       if (!alive()) return false;
 
       step(0.3, 'menu.loadingFleet');
+      // Wait for procedural ship textures from the Worker before models/materials request them.
+      await shipTexJob;
+      if (!alive()) return false;
       this.lib = this.engine.createModelLibrary();
       this.units = this.engine.createUnitRenderer(this.lib, this.env);
       this.builtModels.clear();
@@ -470,14 +479,14 @@ export class GameApp {
       if (!alive()) return false;
 
       step(0.45, 'menu.loadingFortress');
-      // Rust/WebAssembly terrain generator on WebGPU (never rejects: falls back to the TypeScript generator)
-      await this.engine.prepareFortressAssets();
+      // Await the off-thread headland Worker (already running since buildWorld started).
+      await headlandJob;
       if (!alive()) return false;
       this.forts = [this.engine.createFortress(0, this.env), this.engine.createFortress(1, this.env)];
       await yieldFrame();
       if (!alive()) return false;
       this.scenery = this.engine.createScenery(this.env);
-      // Refine distant terrain and bake its skyline behind the loading screen instead of on frame 1.
+      // Kick off distant terrain refinement in its Web Worker while FX and WorldView initialize.
       this.env.update({ time: 0, dt: 0, camera: this.engine.camera });
 
       step(0.6, 'menu.loadingFx');
@@ -491,6 +500,7 @@ export class GameApp {
         rig: this.rig,
         settings: () => settings.get(),
       });
+      await this.env.waitReady?.();
       await yieldFrame();
       return alive();
     } catch (err) {
@@ -551,9 +561,10 @@ export class GameApp {
     // empty particle pools / unit batches get warm-up instances so their pipelines compile too
     this.fx?.warmup();
     this.units?.warm(true);
-    // behind the loading screen everything must draw at once; during play a missing pipeline is built off
-    // the GPU queue and its draw skipped meanwhile (compiling on the queue froze Mali phones for seconds)
-    this.engine.setAsyncPipelines(false);
+    // Compile all primary scene/shadow/post pipelines in parallel via createRenderPipelineAsync
+    // so the loading screen stays responsive while browser compiler threads run; only headless
+    // capture forces synchronous compilation.
+    this.engine.setAsyncPipelines(!this.opts.capture);
     this.warmTwins();
     try {
       await this.engine.compile(giveUp);

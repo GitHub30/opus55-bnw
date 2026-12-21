@@ -99,6 +99,8 @@ const UNDERWATER_GAIN = 2.2;
 export interface EnvironmentExtras {
   /** Tell the environment the main view's drawing-buffer size in pixels (else estimated from the window). */
   setViewSize(width: number, height: number): void;
+  /** Resolve once any off-thread distant terrain refinement and skyline bake finish. */
+  waitReady(): Promise<void>;
   /** Internal parts (sandbox tests). */
   readonly internals: {
     readonly heightField: HeightField;
@@ -489,6 +491,10 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
     setViewSize(width: number, height: number) {
       viewW = Math.max(0, Math.round(width));
       viewH = Math.max(0, Math.round(height));
+    },
+
+    waitReady() {
+      return terrain.flush();
     },
 
     setPreset(id: EnvPresetId) {
