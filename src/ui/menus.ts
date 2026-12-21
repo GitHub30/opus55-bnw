@@ -61,7 +61,7 @@ class MenusImpl implements Menus {
   private settingsForm: SettingsForm | null = null;
   private cornerLang: LangMenu | null = null;
   private rankingPanel: RankingPanel | null = null;
-  private skEnv: EnvPresetId = 'golden';
+  private skEnv: EnvPresetId = 'noon';
   private skDiff = 2;
   private skInfinite = false;
   private layout = '';
