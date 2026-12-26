@@ -193,8 +193,8 @@ fn march(dir: vec3f, jit: f32) -> vec4f {
   let seg = t1 - t0;
   let sun = C.cloudSunDir.xyz;
   let mu = dot(dir, sun);
-  let ph0 = mix(clHG(mu, 0.8), clHG(mu, -0.25), 0.3);
-  let ph1 = mix(clHG(mu, 0.4), clHG(mu, -0.12), 0.3);
+  let ph0 = mix(clHG(mu, 0.85), clHG(mu, -0.25), 0.28);
+  let ph1 = mix(clHG(mu, 0.42), clHG(mu, -0.12), 0.3);
   let ph2 = mix(clHG(mu, 0.2), clHG(mu, -0.06), 0.3);
   let sigmaS = C.cloudA.y * 0.006;
   var L = vec3f(0.0);
@@ -217,7 +217,8 @@ fn march(dir: vec3f, jit: f32) -> vec4f {
     let d = dc.d;
     if (d > 0.003) {
       let sig = d * sigmaS;
-      var od = clDensity(p + sun * lightStep, 1.0) * lightStep;
+      // Full-detail first light tap when near gives crisp sunlit cumulus billows instead of soft mush
+      var od = clDensity(p + sun * lightStep, lod * 0.5) * lightStep;
       od += clDensity(p + sun * (lightStep * 3.5), 1.0) * lightStep * 3.0;
       if (od * sigmaS < 5.0) {
         od += clDensity(p + sun * (lightStep * 9.0), 1.0) * lightStep * 7.0;
@@ -348,16 +349,17 @@ export interface CloudConfig {
 }
 
 export class CloudPass {
-  /** Current cloud buffer (rgb premultiplied radiance, a transmittance) — what the sky samples. */
-  readonly current: RenderTarget;
-  private readonly history: RenderTarget;
+  /** Current cloud buffer (rgb premultiplied radiance, a transmittance) — what the sky & ocean sample. */
+  current: RenderTarget;
+  private readonly targets: [RenderTarget, RenderTarget];
+  private ping = 0;
   readonly shadow: RenderTarget;
   private readonly C: Params<CloudUniforms>;
   private readonly M: Params<ReturnType<typeof marchParams>>;
   private readonly S: Params<ReturnType<typeof shadowParams>>;
   private readonly kMarch: ComputeKernel;
   private readonly kShadow: ComputeKernel;
-  private bgMarch: GPUBindGroup | null = null;
+  private bgMarch: [GPUBindGroup, GPUBindGroup] | null = null;
   private bgShadow: GPUBindGroup | null = null;
   private cfg: CloudConfig = { scale: 0.5, steps: 44, quarter: true, maxWidth: 960 };
   private readonly lastProj = new Matrix4();
@@ -377,8 +379,11 @@ export class CloudPass {
     this.C = new Params(dev, 'CloudU', cloud);
     this.M = new Params(dev, 'CM', marchParams());
     this.S = new Params(dev, 'CS', shadowParams());
-    this.current = storageTarget(16, 16, 'rgba16float', { label: 'env.clouds' });
-    this.history = storageTarget(16, 16, 'rgba16float', { label: 'env.cloudsHistory' });
+    // Mip-mapped ping-pong buffers: zero per-frame copyTextureToTexture + smooth filtered cloud reflections on rough waves
+    const t0 = storageTarget(16, 16, 'rgba16float', { mips: true, label: 'env.cloudsA' });
+    const t1 = storageTarget(16, 16, 'rgba16float', { mips: true, label: 'env.cloudsB' });
+    this.targets = [t0, t1];
+    this.current = t0;
     this.shadow = storageTarget(256, 256, 'rgba8unorm', { label: 'env.cloudShadow' });
     this.kMarch = kernel(renderer, marchWGSL(this.C, this.M), 'main', 'env.cloudMarch');
     this.kShadow = kernel(renderer, shadowWGSL(this.C, this.S), 'main', 'env.cloudShadow');
@@ -404,22 +409,25 @@ export class CloudPass {
 
   private resize(w: number, h: number): void {
     const dev = this.renderer.device;
-    this.current.setSize(w, h);
-    this.history.setSize(w, h);
-    this.current.ensure(dev);
-    this.history.ensure(dev);
-    this.bgMarch = this.kMarch.bindGroup([
-      { binding: 0, resource: { buffer: this.C.buffer } },
-      { binding: 1, resource: { buffer: this.M.buffer } },
-      { binding: 2, resource: this.weatherView() },
-      { binding: 3, resource: linearSampler(this.renderer, true, true) },
-      { binding: 4, resource: this.renderer.resources.bindTexture(this.noise)!.view },
-      { binding: 5, resource: linearSampler(this.renderer, true, false) },
-      { binding: 6, resource: sampleView(this.history, dev) },
-      { binding: 7, resource: linearSampler(this.renderer, false, false) },
-      { binding: 8, resource: sampleView(this.sky, dev) },
-      { binding: 9, resource: storageView(this.current, dev) },
-    ]);
+    const [t0, t1] = this.targets;
+    t0.setSize(w, h);
+    t1.setSize(w, h);
+    t0.ensure(dev);
+    t1.ensure(dev);
+    const makeBG = (hist: RenderTarget, dst: RenderTarget) =>
+      this.kMarch.bindGroup([
+        { binding: 0, resource: { buffer: this.C.buffer } },
+        { binding: 1, resource: { buffer: this.M.buffer } },
+        { binding: 2, resource: this.weatherView() },
+        { binding: 3, resource: linearSampler(this.renderer, true, true) },
+        { binding: 4, resource: this.renderer.resources.bindTexture(this.noise)!.view },
+        { binding: 5, resource: linearSampler(this.renderer, true, false) },
+        { binding: 6, resource: sampleView(hist, dev) },
+        { binding: 7, resource: linearSampler(this.renderer, false, false) },
+        { binding: 8, resource: sampleView(this.sky, dev) },
+        { binding: 9, resource: storageView(dst, dev) },
+      ]);
+    this.bgMarch = [makeBG(t1, t0), makeBG(t0, t1)];
     this.dirty = true;
   }
 
@@ -432,13 +440,16 @@ export class CloudPass {
       h = Math.max(16, Math.round((h * this.cfg.maxWidth) / w));
       w = this.cfg.maxWidth;
     }
-    if (this.current.width !== w || this.current.height !== h || !this.bgMarch) this.resize(w, h);
+    if (this.targets[0].width !== w || this.targets[0].height !== h || !this.bgMarch) this.resize(w, h);
     _rot.extractRotation(camera.matrixWorld);
     const P = camera.projectionMatrix.elements;
     const texelAngle = (2 * Math.atan(1 / Math.max(P[5], 1e-6))) / h;
     const projChanged = !eqM(this.lastProj, camera.projectionMatrix);
     const jump = Math.abs(time - this.lastTime) > 0.5;
-    const turned = angleM(this.lastRot, _rot) > texelAngle * 40;
+    const rotAngle = angleM(this.lastRot, _rot);
+    const turned = rotAngle > texelAngle * 40;
+    // During strong explosion camera shake (> 6 texels/frame), damp history weight to prevent checkerboard trails
+    const shakeFactor = Math.min(1, rotAngle / Math.max(texelAngle * 14, 1e-6));
     const valid = !this.dirty && !projChanged && !jump && !turned;
     // previous rotation-only view-projection (history lookup)
     _inv.copy(this.lastRot).invert();
@@ -448,18 +459,23 @@ export class CloudPass {
     this.lastTime = time;
     this.dirty = false;
     this.frameNo++;
+    this.ping = 1 - this.ping;
+    this.current = this.targets[this.ping];
+    const baseHist = this.cfg.quarter ? 0.5 : 0.75;
+    const histWeight = baseHist * (1 - shakeFactor * 0.55);
     const m = this.M.u;
     m.projInv.value.copy(camera.projectionMatrixInverse);
     m.camRot.value.copy(_rot);
     m.prevVP.value.copy(_prevVP);
     m.info.value.set(w, h, this.frameNo, this.cfg.steps);
-    m.info2.value.set(this.cfg.quarter ? 0 : 1, valid ? 1 : 0, this.cfg.quarter ? 0.5 : 0.75, 0);
+    m.info2.value.set(this.cfg.quarter && shakeFactor < 0.7 ? 0 : 1, valid ? 1 : 0, histWeight, 0);
     m.haze.value.set(hazeTint.x, hazeTint.y, hazeTint.z, haze.z);
     this.C.upload();
     this.M.upload();
-    // history ← current (previous frame), then march into current
-    enc.copyTextureToTexture({ texture: this.current.gpuColor[0] }, { texture: this.history.gpuColor[0] }, { width: w, height: h });
-    this.kMarch.dispatch(enc, [this.bgMarch!], [Math.ceil(w / 8), Math.ceil(h / 8)]);
+    // Ping-pong directly from previous frame's target into this frame's target (zero copyTextureToTexture)
+    this.kMarch.dispatch(enc, [this.bgMarch![this.ping]], [Math.ceil(w / 8), Math.ceil(h / 8)]);
+    // Generate 5 mip levels so rough-sea cloud reflections filter smoothly without aliasing
+    this.renderer.generateMipmaps(this.current, { maxLevels: 5 });
     // cloud shadows (every other frame; they drift slowly)
     if (this.frameNo % 2 === 1 || !valid) {
       this.S.upload();
@@ -479,8 +495,8 @@ export class CloudPass {
   }
 
   dispose(): void {
-    this.current.dispose();
-    this.history.dispose();
+    this.targets[0].dispose();
+    this.targets[1].dispose();
     this.shadow.dispose();
     this.C.destroy();
     this.M.destroy();

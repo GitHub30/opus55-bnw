@@ -17,7 +17,7 @@
  * Fragments seen from inside the water through the cutaway render total internal reflection of the depths.
  */
 import { BufferAttribute, BufferGeometry, DoubleSide, Matrix4, Mesh, ShaderMaterial, Sphere, Vector3, Vector4, type Texture, type TextureBindingType } from '../../gpu';
-import { cloudWGSL, type CloudUniforms } from './clouds';
+import type { CloudUniforms } from './clouds';
 import { gerstnerWGSL, type WaveSet } from './waves';
 
 export const SKYLINE_BINS = 256;
@@ -69,8 +69,6 @@ struct VOut {
 `;
 
 const FRAG = /* wgsl */ `
-${cloudWGSL('material')}
-
 fn fresnelWater(ci: f32) -> f32 {
   let cosi = clamp(ci, 0.0, 1.0);
   let s2 = (1.0 / 1.333) * (1.0 / 1.333) * (1.0 - cosi * cosi);
@@ -90,12 +88,46 @@ fn detailSlope(uv: vec2f, g: Grad, s: f32) -> vec2f {
 }
 fn rot2(m: vec4f, p: vec2f) -> vec2f { return vec2f(m.x * p.x + m.z * p.y, m.y * p.x + m.w * p.y); }
 
+// Compact 4-tap PCF sun shadow on the ocean surface (cascades 0..2) so ships, low aircraft, and fortresses
+// cast real shadows onto waves, glints, upwelling colour, and wakes.
+fn oceanSunShadow(P: vec3f, fragCoord: vec2f) -> f32 {
+  if (frame.sunDir.w < 0.5) { return 1.0; }
+  let viewDist = dot(P - frame.cameraPos.xyz, frame.cameraDir.xyz);
+  if (viewDist > 900.0) { return 1.0; }
+  let count = min(i32(frame.shadowParams.w), 3);
+  var ci = -1;
+  for (var i = 0; i < 3; i++) {
+    if (i < count && ci < 0 && viewDist < frame.cascadeSplits[i]) { ci = i; }
+  }
+  if (ci < 0) { return 1.0; }
+  let exactTex = frame.cascadeTexels[ci];
+  let texWorld = select(frame.cascadeSplits[ci] * frame.shadowParams.z * 2.0, exactTex, exactTex > 0.0);
+  let p = P + vec3f(0.0, 1.0, 0.0) * (frame.shadowParams.y * texWorld * 0.65);
+  let clip = frame.cascades[ci] * vec4f(p, 1.0);
+  let ndc = clip.xyz / clip.w;
+  let uv = ndcToUV(ndc.xy);
+  if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || ndc.z > 1.0) { return 1.0; }
+  let refZ = ndc.z + frame.shadowParams.x * 1.4;
+  let r = frame.shadowParams2.x * frame.shadowParams.z * select(0.95, 0.65, ci > 0);
+  let a = ign(fragCoord) * 6.2831853;
+  let cs = vec2f(cos(a), sin(a));
+  let d0 = vec2f( 0.289,  0.000);
+  let d1 = vec2f(-0.369,  0.340);
+  let d2 = vec2f( 0.056, -0.643);
+  let d3 = vec2f( 0.569,  0.517);
+  var sum = 0.0;
+  sum += textureSampleCompareLevel(shadowMap, shadowSamp, uv + vec2f(d0.x * cs.x - d0.y * cs.y, d0.x * cs.y + d0.y * cs.x) * r, ci, refZ);
+  sum += textureSampleCompareLevel(shadowMap, shadowSamp, uv + vec2f(d1.x * cs.x - d1.y * cs.y, d1.x * cs.y + d1.y * cs.x) * r, ci, refZ);
+  sum += textureSampleCompareLevel(shadowMap, shadowSamp, uv + vec2f(d2.x * cs.x - d2.y * cs.y, d2.x * cs.y + d2.y * cs.x) * r, ci, refZ);
+  sum += textureSampleCompareLevel(shadowMap, shadowSamp, uv + vec2f(d3.x * cs.x - d3.y * cs.y, d3.x * cs.y + d3.y * cs.x) * r, ci, refZ);
+  let fade = 1.0 - smoothstep(720.0, 900.0, viewDist);
+  return mix(1.0, sum * 0.25, fade);
+}
+
 // spread: angular radius (rad) of the reflected lobe left unresolved by the normals → blurred cloud mip
 fn skyReflection(Rin: vec3f, spread: f32) -> vec3f {
   var R = Rin;
   R.y = max(R.y, 0.0005);
-  let sky = envSkyColor(R) * envHorizonTint(R);
-  var cl = vec4f(0.0, 0.0, 0.0, 1.0);
   if (material.ocean4.w > 0.5) {
     let cp = frame.proj * vec4f((frame.view * vec4f(R, 0.0)).xyz, 0.0);
     if (cp.w > 0.0) {
@@ -103,24 +135,20 @@ fn skyReflection(Rin: vec3f, spread: f32) -> vec3f {
       let suv = vec2f(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5);
       let e = min(suv, vec2f(1.0) - suv);
       let inside = clamp(min(e.x, e.y) * 30.0, 0.0, 1.0);
-      if (inside >= 0.999) {
-        let texels = spread * f32(textureDimensions(tClouds).y) * frame.proj[1][1] * 0.5;
-        let lod = clamp(log2(max(texels, 1.0)), 0.0, 6.0);
-        cl = textureSampleLevel(tClouds, tClouds_s, clamp(suv, vec2f(0.001), vec2f(0.999)), lod);
-        return sky * cl.a + cl.rgb;
-      }
-      cl = cloud2D(R, spread);
       if (inside > 0.0) {
+        let sky = envSkyColor(R) * envHorizonTint(R);
         let texels = spread * f32(textureDimensions(tClouds).y) * frame.proj[1][1] * 0.5;
-        let lod = clamp(log2(max(texels, 1.0)), 0.0, 6.0);
+        let lod = clamp(log2(max(texels, 1.0)), 0.0, 4.0);
         let cb = textureSampleLevel(tClouds, tClouds_s, clamp(suv, vec2f(0.001), vec2f(0.999)), lod);
-        cl = mix(cl, cb, inside);
+        let vol = sky * cb.a + cb.rgb;
+        if (inside >= 0.999) { return vol; }
+        let lut = textureSampleLevel(tEnvSky, linearRepeat, envSkyUV(R), 1, 0.0).rgb;
+        return mix(lut, vol, inside);
       }
-      return sky * cl.a + cl.rgb;
     }
   }
-  cl = cloud2D(R, spread);
-  return sky * cl.a + cl.rgb;
+  // Out-of-frustum reflections use tEnvSky layer 1 (pre-composited sky × horizon tint + 2D cloud deck) in 1 fetch
+  return textureSampleLevel(tEnvSky, linearRepeat, envSkyUV(R), 1, 0.0).rgb;
 }
 
 // Planar reflection (rgb, coverage) of what a ray leaving the sea point Pf along R meets at distance 1/invS.
@@ -149,6 +177,22 @@ fn azureCoastDist(p: vec2f) -> f32 {
     d = min(d, length(pa - ba * h));
   }
   return d;
+}
+
+// Distance (world units) from xz to Ember sea-citadel caissons and gravity-base shafts (team 1, x > 0).
+fn emberCaissonDist(p: vec2f) -> f32 {
+  if (p.x < 280.0 || p.x > 410.0 || p.y < -42.0 || p.y > 24.0) { return 1e4; }
+  // Bastion caisson box: x in [296.3, 310.5], z in [-11.0, 4.4]
+  let bq = abs(p - vec2f(303.4, -3.3)) - vec2f(7.1, 7.7);
+  var d = length(max(bq, vec2f(0.0))) + min(max(bq.x, bq.y), 0.0);
+  // Gun caisson tower (311.8, -1.2, r = 6.5)
+  d = min(d, length(p - vec2f(311.8, -1.2)) - 6.5);
+  // 4 main gravity-base shafts (r = 3.3 at waterline)
+  d = min(d, length(p - vec2f(333.0,   0.2)) - 3.3);
+  d = min(d, length(p - vec2f(371.0,   0.2)) - 3.3);
+  d = min(d, length(p - vec2f(333.0, -17.0)) - 3.3);
+  d = min(d, length(p - vec2f(371.0, -17.0)) - 3.3);
+  return max(d, 0.0);
 }
 
 // baked terrain skyline (per azimuth around skylineC.xy): x = height, y = distance
@@ -319,12 +363,22 @@ fn roughReflection(P: vec3f, V: vec3f, N: vec3f, varU: f32, dist: f32) -> Refl {
       }
     }
     lostDetail += ((dw.x - kA) * 0.012 + (dw.y - kB) * 0.008 + (dw.z - kC) * 0.006) * det * det;
-  } else if (material.ocean2.w > 0.0) {
-    // rain rings / spatter (storm) on top of the FFT detail
-    let kR = clamp(1.6 - pxw / 4.7 * 512.0 * 0.1, 0.0, 1.0);
-    if (kR > 0.001) {
-      let r1 = detailSlope(P.xz * 0.9 + vec2f(0.0, t * 0.7), Grad(dPx * 0.9, dPy * 0.9), 0.25) + detailSlope(P.xz * 1.7 - vec2f(t * 0.6, 0.0), Grad(dPx * 1.7, dPy * 1.7), 0.2);
-      sl += r1 * material.ocean2.w * kR;
+  } else {
+    // Close-range wind-driven capillary micro-ripples on top of FFT cascades (fades cleanly by pxw)
+    let kCap = clamp(1.3 - pxw * 2.2, 0.0, 1.0) * (0.35 + 0.65 * det) * in.lag.z;
+    if (kCap > 0.002) {
+      let mCap = vec4f(0.6, 0.8, -0.8, 0.6);
+      let c1 = detailSlope(P.xz * 0.52 + material.ocean3.xy * (t * 8.5) + vec2f(0.03, -0.02) * t, Grad(dPx * 0.52, dPy * 0.52), 0.065);
+      let c2 = detailSlope(rot2(mCap, P.xz) * 1.15 - material.ocean3.xy * (t * 6.0) + vec2f(-0.04, 0.035) * t, Grad(rot2(mCap, dPx) * 1.15, rot2(mCap, dPy) * 1.15), 0.045);
+      sl += (c1 + c2) * kCap;
+    }
+    if (material.ocean2.w > 0.0) {
+      // rain rings / spatter (storm) on top of the FFT detail
+      let kR = clamp(1.6 - pxw / 4.7 * 512.0 * 0.1, 0.0, 1.0);
+      if (kR > 0.001) {
+        let r1 = detailSlope(P.xz * 0.9 + vec2f(0.0, t * 0.7), Grad(dPx * 0.9, dPy * 0.9), 0.25) + detailSlope(P.xz * 1.7 - vec2f(t * 0.6, 0.0), Grad(dPx * 1.7, dPy * 1.7), 0.2);
+        sl += r1 * material.ocean2.w * kR;
+      }
     }
   }
 
@@ -355,6 +409,8 @@ fn roughReflection(P: vec3f, V: vec3f, N: vec3f, varU: f32, dist: f32) -> Refl {
   let rr = roughReflection(P, V, N, varU, dist);
   let F = rr.F;
   let sunVis = envSunVisibility(P).x;
+  let sunSh = oceanSunShadow(P, in.clip.xy);
+  let sunLit = sunVis * sunSh;
 
   // ── sun / moon glints
   let L = env.sunDir.xyz;
@@ -369,29 +425,64 @@ fn roughReflection(P: vec3f, V: vec3f, N: vec3f, varU: f32, dist: f32) -> Refl {
   let Fh = fresnelWater(VH);
   let vis = 1.0 / (4.0 * NV + 0.05);
   var glint = material.sunLight.rgb * Fh * (ggx(NH, a2s) * 0.5 + ggx(NH, a2b) * 0.14) * vis * clamp(NL * 4.0, 0.0, 1.0) * select(0.0, 1.0, NL > 0.0);
-  glint *= material.ocean2.z * sunVis;
+  glint *= material.ocean2.z * sunLit;
   glint /= 1.0 + dot(glint, vec3f(0.2126, 0.7152, 0.0722)) / 36.0;
 
-  // ── body colour: upwelling light along the refracted ray
+  // ── dynamic point lights (muzzle flashes, explosions, lamps): shimmering GGX wave glints + warm upwelling bounce
+  var ptGlint = vec3f(0.0);
+  var ptDiff = vec3f(0.0);
+  let np = i32(frame.pointInfo.x);
+  if (np > 0) {
+    let a2p = max(a2b, 0.025);
+    let a2ps = max(a2s * 4.0, 0.004);
+    for (var i = 0; i < 16; i++) {
+      if (i >= np) { break; }
+      let pl = frame.points[i];
+      let toL = pl.posRange.xyz - P;
+      let d2 = dot(toL, toL);
+      let range = pl.posRange.w;
+      if (range > 0.0 && d2 > range * range) { continue; }
+      let d = max(sqrt(d2), 0.25);
+      let decay = pl.color.w;
+      var att = select(1.0 / max(pow(d, decay), 0.01), 1.0 / max(d2, 0.01), abs(decay - 2.0) < 0.01);
+      if (range > 0.0) { att *= pow2(saturate(1.0 - pow4(d / range))); }
+      let Lp = toL / d;
+      let NLp = max(dot(N, Lp), 0.0);
+      if (NLp <= 0.0) { continue; }
+      let Hp = normalize(Lp + V);
+      let NHp = max(dot(N, Hp), 0.0);
+      let Fp = fresnelWater(max(dot(V, Hp), 0.0));
+      let pRad = pl.color.rgb * att;
+      ptGlint += pRad * Fp * (ggx(NHp, a2p) * 0.45 + ggx(NHp, a2ps) * 0.2) * vis * clamp(NLp * 3.0, 0.0, 1.0);
+      ptDiff += pRad * NLp * 0.14 * material.shallow.rgb;
+    }
+    ptGlint /= 1.0 + dot(ptGlint, vec3f(0.2126, 0.7152, 0.0722)) / 18.0;
+  }
+
+  // ── body colour: upwelling light along the refracted ray (modulated by ship/fortress sun shadows)
   let rt = refract(-V, N, 1.0 / 1.333);
   let m = max(-rt.y, 0.05);
   let a = env.waterAbsorb.rgb + env.waterKd.rgb * m;
-  var up = env.waterScatter.rgb * envPhase(dot(rt, env.refract.xyz)) / a + env.waterDeep.rgb;
+  var up = env.waterScatter.rgb * envPhase(dot(rt, env.refract.xyz)) / a * (0.42 + 0.58 * sunLit) + env.waterDeep.rgb;
   let dCoast = azureCoastDist(P.xz);
-  let shallow = 1.0 - smoothstep(4.0, 80.0, dCoast);
-  up = mix(up, material.shallow.rgb * (material.skyIrr.g * 0.35 + material.sunLight.g * max(L.y, 0.0) * 0.12) * 0.35, shallow * 0.75);
+  let dEmber = emberCaissonDist(P.xz);
+  let shallowA = 1.0 - smoothstep(4.0, 80.0, dCoast);
+  let shallowE = (1.0 - smoothstep(3.0, 46.0, dEmber)) * 0.72;
+  let shallow = max(shallowA, shallowE);
+  up = mix(up, material.shallow.rgb * (material.skyIrr.g * 0.35 + material.sunLight.g * max(L.y, 0.0) * sunLit * 0.12) * 0.35, shallow * 0.75);
 
-  // ── crest subsurface scattering (backlit thin crests glow turquoise)
+  // ── crest subsurface scattering (backlit + noon top-down grazing emerald-turquoise wave crests)
   let crest = clamp(in.wave.y / max(material.ocean.z, 0.05) * 0.8 + 0.35, 0.0, 1.0);
   let Ls = normalize(L + N * 0.45);
   let back = pow(clamp(dot(V, -Ls), 0.0, 1.0), 4.0);
   let side = pow(clamp(1.0 - NV, 0.0, 1.0), 2.0);
-  var sss = material.shallow.rgb * material.sunLight.rgb * (back * 0.105 + side * 0.015) * crest * crest * material.ocean2.y;
-  sss *= smoothstep(-0.05, 0.25, L.y) * (0.4 + 0.6 * sunVis);
+  let top = clamp(L.y, 0.0, 1.0) * (0.35 + 0.65 * side) * 0.026;
+  var sss = material.shallow.rgb * material.sunLight.rgb * (back * 0.105 + side * 0.015 + top) * crest * crest * material.ocean2.y;
+  sss *= smoothstep(-0.05, 0.25, L.y) * (0.35 + 0.65 * sunLit);
 
-  var col = rr.c * F + (up + sss) * (1.0 - F) + glint;
+  var col = rr.c * F + (up + sss + ptDiff) * (1.0 - F) + glint + ptGlint;
 
-  // ── foam: whitecaps (Jacobian), dynamic wake map, shoreline band
+  // ── foam: whitecaps (Jacobian), dynamic wake map, Azure shoreline & Ember caisson surf wash
   let jac = in.wave.x + jacF * 0.8;
   let crestK = smoothstep(-0.2, 0.6, in.wave.y / max(material.ocean.z, 0.05));
   var wc = smoothstep(0.86, 0.45, jac);
@@ -416,6 +507,12 @@ fn roughReflection(P: vec3f, V: vec3f, N: vec3f, varU: f32, dist: f32) -> Refl {
     let surge = 0.5 + 0.5 * sin(t * 0.9 + dCoast * 0.35 + (P.z - P.x) * 0.05);
     sh = smoothstep(9.0 + surge * 6.0, 0.0, dshore) * 0.95 + smoothstep(25.0, 2.0, dshore) * 0.25;
   }
+  if (dEmber < 18.0) {
+    let wobE = sin((P.z + P.x) * 0.55 + 0.7) * 0.8 + sin((P.z - P.x) * 0.23 - 1.9) * 0.9;
+    let surgeE = 0.5 + 0.5 * sin(t * 1.15 + dEmber * 0.55 + P.x * 0.09);
+    let shE = smoothstep(3.6 + surgeE * 2.6, 0.0, dEmber + wobE) * 0.88 + smoothstep(11.0, 1.5, dEmber) * 0.2;
+    sh = max(sh, shE);
+  }
   let amount = clamp(wc + fm + sh, 0.0, 1.6);
   if (amount > 0.005) {
     let lace = textureSampleGrad(tDetail, tDetail_s, P.xz * (1.0 / 11.0) + vec2f(0.003, 0.002) * t, 1, dPx / 11.0, dPy / 11.0);
@@ -423,10 +520,14 @@ fn roughReflection(P: vec3f, V: vec3f, N: vec3f, varU: f32, dist: f32) -> Refl {
     let pattern = lace.r * 0.65 + lace2.r * 0.35;
     var cov = smoothstep(1.02 - amount * 0.75, 1.25 - amount * 0.75, pattern + amount * 0.35);
     cov = max(cov, smoothstep(0.95, 1.4, amount) * 0.9);
+    // Dual-layer foam: sunken aerated turquoise bubble wake beneath crisp sunlit whitecap froth
+    let subFoam = smoothstep(0.08, 0.78, amount) * (1.0 - cov * 0.6) * (0.45 + 0.55 * lace.r);
+    let bubbleCol = (material.shallow.rgb * 0.85 + vec3f(0.06, 0.12, 0.13)) * (material.sunLight.rgb * sunLit * 0.13 + material.skyIrr.rgb * 0.22);
+    col = mix(col, bubbleCol, subFoam * 0.42 * (1.0 - F * 0.6));
     // Froth micro-relief shading: subtle sunlit bubble highlights so foam reads 3D instead of flat matte
     let frothRelief = clamp(0.86 + (lace2.r - 0.5) * 0.28 + (lace.g - 0.5) * 0.14, 0.72, 1.16);
     let foamDiffuse = max(dot(N, L), 0.0) * 0.85 + 0.15;
-    let foamCol = (material.sunLight.rgb * sunVis * foamDiffuse * frothRelief + material.skyIrr.rgb * (0.94 + 0.12 * lace.r)) * 0.78 / 3.14159265;
+    let foamCol = (material.sunLight.rgb * sunLit * foamDiffuse * frothRelief + material.skyIrr.rgb * (0.94 + 0.12 * lace.r)) * 0.78 / 3.14159265;
     col = mix(col, foamCol, cov * 0.92);
   }
 
@@ -581,6 +682,7 @@ export class Ocean {
   };
 
   constructor(cloud: CloudUniforms, waves: WaveSet, spec: OceanGridSpec) {
+    void cloud;
     this.spec = spec;
     const u = this.u;
     this.material = new ShaderMaterial({
@@ -588,7 +690,6 @@ export class Ocean {
       code: OCEAN_COMMON + VERT + FRAG,
       uniforms: {
         ...waves.uniforms,
-        ...cloud,
         grid: u.grid,
         ocean: u.ocean,
         ocean2: u.ocean2,
@@ -609,7 +710,6 @@ export class Ocean {
         tFoamMap: u.tFoamMap,
         tRefl: u.tRefl,
         tClouds: u.tClouds,
-        tWeather: u.tWeather,
       },
       side: DoubleSide,
       fog: false,

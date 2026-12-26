@@ -394,21 +394,26 @@ export function createEnvironment(deps: RenderDeps, preset: EnvPresetId): Enviro
       Tcl.z * c.tint[2] * kSun * p.lightTint[2],
       45000 * Math.pow(0.00075 / Math.max(p.haze, 1e-5), 0.35),
     );
-    // deck tops see the bright sky + diffused sun; bases see the dark sea
-    setVec3(cloud.cloudAmb, avgSky, 1.15 + 0.35 * overcast);
-    setVec3(cloud.cloudAmbLow, avgSky, 0.42);
-
-    // sky dome
-    sky.sunDisc.value.set(deg(p.discSize), p.disc > 0 ? 1 : 0, p.night ? 1 : 0, 0);
-    if (p.night) setVec3(sky.sunDiscColor, lightIrr, 8 * p.disc);
-    else setVec3(sky.sunDiscColor, Tsea, 30 * p.disc * Math.pow(lumT, -0.55));
-    sky.skyInfo.value.x = p.stars;
+    // sky dome & sea colour (w packs storm/rain surface wetness for envWetness())
     env.seaColor.value.set(
       w.scatter[0] * waterLight * 0.8 + avgSky.x * 0.06,
       w.scatter[1] * waterLight * 0.8 + avgSky.y * 0.06,
       w.scatter[2] * waterLight * 0.8 + avgSky.z * 0.06,
+      Math.min(1, p.rain),
+    );
+    // deck tops see the bright sky + diffused sun; bases see sky + deep marine sea-bounce
+    setVec3(cloud.cloudAmb, avgSky, 1.15 + 0.35 * overcast);
+    cloud.cloudAmbLow.value.set(
+      avgSky.x * 0.34 + env.seaColor.value.x * 0.85,
+      avgSky.y * 0.34 + env.seaColor.value.y * 0.85,
+      avgSky.z * 0.34 + env.seaColor.value.z * 0.85,
       0,
     );
+
+    sky.sunDisc.value.set(deg(p.discSize), p.disc > 0 ? 1 : 0, p.night ? 1 : 0, 0);
+    if (p.night) setVec3(sky.sunDiscColor, lightIrr, 8 * p.disc);
+    else setVec3(sky.sunDiscColor, Tsea, 30 * p.disc * Math.pow(lumT, -0.55));
+    sky.skyInfo.value.x = p.stars;
 
     // ocean
     ou.ocean.value.set(p.sea.detail, p.sea.whitecaps, 0, deg(p.discSize));

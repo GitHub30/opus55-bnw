@@ -78,6 +78,9 @@ fn envSkyUV(dir: vec3f) -> vec2f {
   let h = f32(textureDimensions(tEnvSky).y);
   return vec2f(az * (0.5 / ENV_PI) + 0.5, clamp(sqrt(el * (2.0 / ENV_PI)), 0.5 / h, 1.0 - 0.5 / h));
 }
+/** 0..1 surface wetness from rain/storm spray (packed in env.seaColor.w). */
+fn envWetness() -> f32 { return env.seaColor.w; }
+
 /** Clear-sky radiance (atmosphere LUT) toward dir (directions below the horizon read the horizon). */
 fn envSkyColor(dir: vec3f) -> vec3f {
   return textureSampleLevel(tEnvSky, linearRepeat, envSkyUV(dir), 0, 0.0).rgb;
@@ -149,7 +152,14 @@ fn envAir(P: vec3f, C: vec3f) -> EnvAir {
   var a: EnvAir;
   a.T = exp(-env.haze.x * dd * prof);
   let hd = normalize(vec3f(dir.x, max(dir.y, 0.0), dir.z));
-  var fc = envSkyColor(hd) * envHorizonTint(hd);
+  let suv = envSkyUV(hd);
+  var fc = textureSampleLevel(tEnvSky, linearRepeat, suv, 0, 0.0).rgb * envHorizonTint(hd);
+  // Subtle horizon blend with the cloud-composited sky layer removes luminance seams under cloudy decks
+  let cloudMix = env.waterAmbient.w * 0.22 * exp(-max(hd.y, 0.0) * 14.0);
+  if (cloudMix > 0.01) {
+    let fcc = textureSampleLevel(tEnvSky, linearRepeat, suv, 1, 0.0).rgb;
+    fc = mix(fc, fcc, cloudMix);
+  }
   // an optically thin layer of haze cannot glow like the optically thick horizon: limit the forward-scattering
   // peak (toward a low sun) for short paths; long paths converge to the sky exactly
   let lumF = dot(fc, vec3f(0.2126, 0.7152, 0.0722));
@@ -209,6 +219,35 @@ fn envWaterEntry(P: vec3f, C: vec3f, etaP: f32) -> EnvEntry {
   }
   let ts = clamp((C.y - etaP) / max(C.y - P.y, 1e-4), 0.0, 1.0);
   r.E = C + rd * ts;
+  return r;
+}
+
+/** Single-pass fog decomposition (fog(c) = c * T + S) so transparent shaders never evaluate envFog twice. */
+struct EnvFog { T: vec3f, S: vec3f }
+fn envFogParts(P: vec3f) -> EnvFog {
+  let C = frame.cameraPos.xyz;
+  var r: EnvFog;
+  if (envReflPass() || P.z >= env.waterAbsorb.w) {
+    let a = envAir(P, C);
+    r.T = vec3f(a.T);
+    r.S = a.col * (1.0 - a.T);
+    return r;
+  }
+  let etaP = envWaterHeight(P.xz);
+  if (P.y >= etaP) {
+    let a = envAir(P, C);
+    r.T = vec3f(a.T);
+    r.S = a.col * (1.0 - a.T);
+    return r;
+  }
+  let en = envWaterEntry(P, C, etaP);
+  let L = length(P - en.E);
+  let rd = (P - C) / max(length(P - C), 1e-4);
+  let Tw = exp(-env.waterAbsorb.rgb * L);
+  let Sw = envWaterInscatter(L, en.dE, etaP - P.y, rd);
+  let a = envAir(en.E, C);
+  r.T = Tw * a.T;
+  r.S = Sw * a.T + a.col * (1.0 - a.T);
   return r;
 }
 

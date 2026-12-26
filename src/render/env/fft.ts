@@ -37,10 +37,10 @@ function specParams() {
   };
 }
 
-function spectrumWGSL(P: Params<ReturnType<typeof specParams>>): string {
+function initH0WGSL(P: Params<ReturnType<typeof specParams>>): string {
   return /* wgsl */ `
 ${P.decl(0, 0, 'P')}
-@group(0) @binding(1) var<storage, read_write> buf: array<vec4f>;
+@group(0) @binding(1) var<storage, read_write> h0Buf: array<vec4f>;
 const TWO_PI: f32 = 6.283185307;
 fn hashu(x: u32) -> u32 {
   var h = x * 747796405u + 2891336453u;
@@ -65,17 +65,36 @@ fn h0(m: i32, n: i32) -> vec2f {
   if (kl < P.spec.w || kl > P.spec2.x || kl < 1e-6) { return vec2f(0.0); }
   let c = dot(k / kl, P.spec.yz);
   let D = 0.8 * select(0.0, 4.0 * c * c, c > 0.0) + 0.2;
-  // soft band edges (cascade blend)
   let edge = smoothstep(P.spec.w, P.spec.w * 1.25, kl) * (1.0 - smoothstep(P.spec2.x * 0.8, P.spec2.x, kl));
   let F = P.spec.x / TWO_PI * D / (kl * kl * kl * kl) * edge;
   return gauss2(m, n) * sqrt(F * 0.5) * dk;
 }
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let N = u32(P.info.x);
+  if (id.x >= N || id.y >= N) { return; }
+  let m = i32(id.x) - i32(N / 2u);
+  let n = i32(id.y) - i32(N / 2u);
+  let a = h0(m, n);
+  let b = h0(-m, -n);
+  h0Buf[id.y * N + id.x] = vec4f(a.x, a.y, b.x, -b.y);
+}`;
+}
+
+function spectrumWGSL(P: Params<ReturnType<typeof specParams>>): string {
+  return /* wgsl */ `
+${P.decl(0, 0, 'P')}
+@group(0) @binding(1) var<storage, read_write> buf: array<vec4f>;
+@group(0) @binding(2) var<storage, read> h0Buf: array<vec4f>;
+const TWO_PI: f32 = 6.283185307;
 fn cmul(a: vec2f, b: vec2f) -> vec2f { return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
 fn ci(a: vec2f) -> vec2f { return vec2f(-a.y, a.x); }
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   let N = u32(P.info.x);
   if (id.x >= N || id.y >= N) { return; }
+  let idx = id.y * N + id.x;
+  let ab = h0Buf[idx];
   let m = i32(id.x) - i32(N / 2u);
   let n = i32(id.y) - i32(N / 2u);
   let dk = TWO_PI / P.info.y;
@@ -83,9 +102,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let kl = max(length(k), 1e-6);
   let w = sqrt(${G} * kl) * P.spec2.z * P.info.z;
   let e = vec2f(cos(w), sin(w));
-  let a = h0(m, n);
-  let b = h0(-m, -n);
-  let ht = cmul(a, e) + cmul(vec2f(b.x, -b.y), vec2f(e.x, -e.y));
+  let ht = cmul(ab.xy, e) + cmul(ab.zw, vec2f(e.x, -e.y));
   let kx = k.x / kl;
   let kz = k.y / kl;
   // D = -i k̂ h
@@ -101,7 +118,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   let f1 = ht + ci(dxx);
   let f2 = hx + ci(hz);
   let f3 = dzz + ci(dxz);
-  let i = (id.y * N + id.x) * 2u;
+  let i = idx * 2u;
   buf[i] = vec4f(f0, f1);
   buf[i + 1u] = vec4f(f2, f3);
 }`;
@@ -198,11 +215,14 @@ export class OceanFFT {
   readonly size: number;
   private readonly params: Params<ReturnType<typeof specParams>>[] = [];
   private readonly buffers: GPUBuffer[] = [];
+  private readonly h0Buffers: GPUBuffer[] = [];
+  private readonly kInit: ComputeKernel;
   private readonly kSpec: ComputeKernel;
   private readonly kRows: ComputeKernel;
   private readonly kCols: ComputeKernel;
   private readonly kFin: ComputeKernel;
-  private readonly bgs: { spec: GPUBindGroup; rows: GPUBindGroup; cols: GPUBindGroup; fin: GPUBindGroup }[] = [];
+  private readonly bgs: { init: GPUBindGroup; spec: GPUBindGroup; rows: GPUBindGroup; cols: GPUBindGroup; fin: GPUBindGroup }[] = [];
+  private h0Dirty = true;
   /** xyzw: 1/L of cascades 0..2, cascade count */
   readonly scales = new Vector4();
   /** slope variance carried by each cascade (B·ln(kHigh/kLow) for the k⁻⁴ saturation spectrum) */
@@ -220,7 +240,9 @@ export class OceanFFT {
     for (let c = 0; c < this.cascades; c++) {
       this.params.push(new Params(dev, 'FP', specParams()));
       this.buffers.push(dev.createBuffer({ label: `env.fft${c}`, size: N * N * 32, usage: BufferUsage.STORAGE }));
+      this.h0Buffers.push(dev.createBuffer({ label: `env.fftH0_${c}`, size: N * N * 16, usage: BufferUsage.STORAGE }));
     }
+    this.kInit = kernel(renderer, initH0WGSL(this.params[0]), 'main', 'env.fftInitH0');
     this.kSpec = kernel(renderer, spectrumWGSL(this.params[0]), 'main', 'env.fftSpectrum');
     const fft = fftWGSL(N);
     this.kRows = kernel(renderer, fft, 'rows', 'env.fftRows');
@@ -230,8 +252,11 @@ export class OceanFFT {
     for (let c = 0; c < this.cascades; c++) {
       const pb = { binding: 0, resource: { buffer: this.params[c].buffer } };
       const bb = { binding: 1, resource: { buffer: this.buffers[c] } };
+      const h0b1 = { binding: 1, resource: { buffer: this.h0Buffers[c] } };
+      const h0b2 = { binding: 2, resource: { buffer: this.h0Buffers[c] } };
       this.bgs.push({
-        spec: this.kSpec.bindGroup([pb, bb]),
+        init: this.kInit.bindGroup([pb, h0b1]),
+        spec: this.kSpec.bindGroup([pb, bb, h0b2]),
         rows: this.kRows.bindGroup([{ binding: 0, resource: { buffer: this.buffers[c] } }]),
         cols: this.kCols.bindGroup([{ binding: 0, resource: { buffer: this.buffers[c] } }]),
         fin: this.kFin.bindGroup([pb, bb, { binding: 2, resource: arr }]),
@@ -255,15 +280,19 @@ export class OceanFFT {
       u.spec2.value.set(kHigh, 0.85 * sea.choppy, sea.speed, sea.seed);
       this.variance.setComponent(c, B * Math.log(Math.max(kHigh / kLow, 1)));
     }
+    this.h0Dirty = true;
   }
 
   /** Record spectrum → FFT → finalize → mips for time t. */
   render(enc: GPUCommandEncoder, t: number): void {
     const N = this.size;
+    const init = this.h0Dirty;
+    this.h0Dirty = false;
     for (let c = 0; c < this.cascades; c++) {
       this.params[c].u.info.value.z = t;
       this.params[c].upload();
       const b = this.bgs[c];
+      if (init) this.kInit.dispatch(enc, [b.init], [N / 8, N / 8]);
       this.kSpec.dispatch(enc, [b.spec], [N / 8, N / 8]);
       this.kRows.dispatch(enc, [b.rows], [N]);
       this.kCols.dispatch(enc, [b.cols], [N]);
@@ -276,5 +305,6 @@ export class OceanFFT {
     this.target.dispose();
     for (const p of this.params) p.destroy();
     for (const b of this.buffers) b.destroy();
+    for (const b of this.h0Buffers) b.destroy();
   }
 }

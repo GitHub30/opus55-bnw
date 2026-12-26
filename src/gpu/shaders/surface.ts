@@ -93,19 +93,19 @@ fn vs(in: VIn) -> VOut {
   model = model * skin;
 #endif
   var wp = (model * vec4f(p, 1.0)).xyz;
-  var wn = normalize(normalMatrix(model) * n);
-/*EXT_VERTEX_WORLD*/
-#ifdef SHADOW_PASS
-  // normal-offset in the light direction is applied by the receiver; casters only get the slope bias
-  out.clip = frame.viewProj * vec4f(wp, 1.0);
+#ifdef SHADOW_DEPTH_ONLY
+  var wn = vec3f(0.0, 1.0, 0.0);
 #else
-  out.clip = frame.viewProj * vec4f(wp, 1.0);
+  var wn = normalize(normalMatrix(model) * n);
 #endif
+/*EXT_VERTEX_WORLD*/
+  out.clip = frame.viewProj * vec4f(wp, 1.0);
   out.worldPos = wp;
   out.normal = wn;
   return out;
 }
 
+#ifndef SHADOW_DEPTH_ONLY
 fn glDdy2(v: vec2f) -> vec2f { return -dpdy(v); }
 fn glDdy3(v: vec3f) -> vec3f { return -dpdy(v); }
 
@@ -140,7 +140,7 @@ fn buildSurface(in: VOut, front: bool) -> Surface {
 #endif
   s.albedo = albedo;
   s.alpha = alpha;
-#ifdef LIT
+#if defined(LIT) && !defined(SHADOW_PASS)
   var geomN = normalize(in.normal);
 #ifdef FLAT_SHADING
   geomN = normalize(cross(dpdx(in.worldPos), glDdy3(in.worldPos)));
@@ -150,7 +150,14 @@ fn buildSurface(in: VOut, front: bool) -> Surface {
   var rough = material.params.x;
   var metal = material.params.y;
 #ifdef USE_ROUGHNESS_MAP
-  rough *= textureSample(roughnessMap, roughnessMap_s, uvT(in.uv, material.ormT0, material.ormT1)).g;
+  let ormTex = textureSample(roughnessMap, roughnessMap_s, uvT(in.uv, material.ormT0, material.ormT1));
+  rough *= ormTex.g;
+#ifdef ORM_SHARED_METAL
+  metal *= ormTex.b;
+#endif
+#ifdef ORM_SHARED_AO
+  s.ao = (ormTex.r - 1.0) * material.params.z + 1.0;
+#endif
 #endif
 #ifdef USE_METALNESS_MAP
   metal *= textureSample(metalnessMap, metalnessMap_s, uvT(in.uv, material.ormT0, material.ormT1)).b;
@@ -165,23 +172,13 @@ fn buildSurface(in: VOut, front: bool) -> Surface {
   mapN = vec3f(mapN.xy * material.params2.xy, mapN.z);
   N = perturbNormal(in.worldPos, geomN, in.uv, mapN, faceSign);
 #endif
-  // Kaplanyan-Hill / Filament specular AA: filter both geometric and normal-map variance in squared-roughness
-  // space so close-up plating stays razor-sharp while distant masts, rivets, and deck grain never shimmer.
-  let dNdx = dpdx(N);
-  let dNdy = dpdy(N);
-  let normalVar = min(2.0 * (dot(dNdx, dNdx) + dot(dNdy, dNdy)), 0.18);
-  let dGdx = dpdx(geomN);
-  let dGdy = dpdy(geomN);
-  let geomVar = min(2.0 * (dot(dGdx, dGdx) + dot(dGdy, dGdy)), 0.18);
-  let baseR = max(rough, 0.045);
-  let baseCC = max(material.params3.x, 0.045);
   s.normal = N;
   s.geomNormal = geomN;
-  s.roughness = clamp(sqrt(baseR * baseR + normalVar), 0.045, 1.0);
+  s.roughness = clamp(rough, 0.045, 1.0);
   s.metalness = saturate(metal);
   s.envIntensity = material.params2.z;
   s.clearcoat = material.params2.w;
-  s.clearcoatRoughness = clamp(sqrt(baseCC * baseCC + geomVar), 0.045, 1.0);
+  s.clearcoatRoughness = clamp(material.params3.x, 0.045, 1.0);
   s.sheenColor = material.sheenColor.rgb;
   s.sheenRoughness = material.params3.y;
   s.specularIntensity = material.params3.z;
@@ -210,11 +207,25 @@ fn fsShadow(in: VOut, @builtin(front_facing) front: bool) {
 fn fs(in: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
   var s = buildSurface(in, front);
 /*EXT_FRAGMENT*/
+#ifdef LIT
+  // Compute derivatives in uniform control flow before any clipDiscard / ALPHA_TEST discard
+  let dNdx = dpdx(s.normal);
+  let dNdy = dpdy(s.normal);
+  let normalVar = min(2.0 * (dot(dNdx, dNdx) + dot(dNdy, dNdy)), 0.18);
+  let dGdx = dpdx(s.geomNormal);
+  let dGdy = dpdy(s.geomNormal);
+  let geomVar = min(2.0 * (dot(dGdx, dGdx) + dot(dGdy, dGdy)), 0.18);
+#endif
   if (clipDiscard(in.worldPos)) { discard; }
 #ifdef ALPHA_TEST
   if (s.alpha < material.params.w) { discard; }
 #endif
 #ifdef LIT
+  // Kaplanyan-Hill / Filament specular AA applied ONCE after extensions (covers wet hulls, triplanar rock, and normal maps)
+  let baseR = max(s.roughness, 0.045);
+  let baseCC = max(s.clearcoatRoughness, 0.045);
+  s.roughness = clamp(sqrt(baseR * baseR + normalVar), 0.045, 1.0);
+  s.clearcoatRoughness = clamp(sqrt(baseCC * baseCC + geomVar), 0.045, 1.0);
   var color = shadeSurface(s, in.worldPos, in.clip.xy);
 #else
   var color = s.albedo + s.emissive;
@@ -230,5 +241,6 @@ fn fs(in: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
   return vec4f(color, alpha);
 #endif
 }
+#endif
 #endif
 `;

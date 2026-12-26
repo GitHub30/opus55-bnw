@@ -155,10 +155,15 @@ fn agx(c0: vec3f) -> vec3f {
   let inset = mat3x3f(vec3f(0.856627153315983, 0.137318972929847, 0.11189821299995), vec3f(0.0951212405381588, 0.761241990602591, 0.0767994186031903), vec3f(0.0482516061458583, 0.101439036467562, 0.811302368396859));
   let outset = mat3x3f(vec3f(1.1271005818144368, -0.1413297634984383, -0.14132976349843826), vec3f(-0.11060664309660323, 1.157823702216272, -0.11060664309660294), vec3f(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405));
   let minEv = -12.47393; let maxEv = 4.026069;
-  var c = inset * max(c0, vec3f(1e-10));
+  // Gain 1.23 calibrates AgX Punchy mid-grey (0.18 → 0.213) to ACES so every preset exposure stays identical
+  var c = inset * max(c0 * 1.23, vec3f(1e-10));
   c = clamp(log2(c), vec3f(minEv), vec3f(maxEv));
   c = (c - minEv) / (maxEv - minEv);
   c = agxContrast(c);
+  // AgX Punchy look: natural highlight desaturation to clean white without neon-yellow fire or purple skies
+  let l = dot(c, vec3f(0.2126, 0.7152, 0.0722));
+  c = pow(max(c, vec3f(0.0)), vec3f(1.12));
+  c = mix(vec3f(l), c, 1.14);
   c = outset * c;
   c = pow(max(c, vec3f(0.0)), vec3f(2.2)); // back to linear for the shared sRGB encode
   return clamp(c, vec3f(0.0), vec3f(1.0));
@@ -189,21 +194,17 @@ fn postIgn(p: vec2f) -> f32 { return fract(52.9829189 * fract(dot(p, vec2f(0.067
   let uv = in.uv;
   let cc = uv - 0.5;
   let r2 = dot(cc, cc);
-  var hdr: vec3f;
-  var alpha: f32;
+  let centerSample = textureSampleLevel(src, samp, uv, 0.0);
+  var hdr: vec3f = centerSample.rgb;
+  let alpha = centerSample.a;
   if (P.aberration > 0.0) {
     let off = cc * P.aberration * (1.0 + 4.0 * r2);
-    let s = textureSampleLevel(src, samp, uv, 0.0);
-    hdr = vec3f(textureSampleLevel(src, samp, uv + off, 0.0).r, s.g, textureSampleLevel(src, samp, uv - off, 0.0).b);
-    alpha = s.a;
-  } else {
-    let s = textureSampleLevel(src, samp, uv, 0.0);
-    hdr = s.rgb;
-    alpha = s.a;
+    hdr = vec3f(textureSampleLevel(src, samp, uv + off, 0.0).r, centerSample.g, textureSampleLevel(src, samp, uv - off, 0.0).b);
   }
   if (P.sharpen > 0.001) {
     let t = P.texel;
-    let cM = sane(hdr) * P.exposure;
+    // Measure RCAS gain from unaberrated center luminance so chromatic aberration never causes color ringing
+    let cM = sane(centerSample.rgb) * P.exposure;
     let cN = sane(textureSampleLevel(src, samp, uv + vec2f(0.0, -t.y), 0.0).rgb) * P.exposure;
     let cS = sane(textureSampleLevel(src, samp, uv + vec2f(0.0, t.y), 0.0).rgb) * P.exposure;
     let cW = sane(textureSampleLevel(src, samp, uv + vec2f(-t.x, 0.0), 0.0).rgb) * P.exposure;
@@ -224,7 +225,9 @@ fn postIgn(p: vec2f) -> f32 { return fract(52.9829189 * fract(dot(p, vec2f(0.067
     hdr *= gain;
   }
   if (P.bloomOn > 0.5) {
-    hdr += textureSampleLevel(bloomTex, samp, uv, 0.0).rgb * P.bloomStrength;
+    let bl = textureSampleLevel(bloomTex, samp, uv, 0.0).rgb * P.bloomStrength;
+    // Soft highlight roll-off preserves bloom clarity without washing out intense blasts
+    hdr += bl / (vec3f(1.0) + bl * 0.08);
   }
   hdr = sane(hdr) * P.exposure;
   var c: vec3f;
@@ -312,8 +315,8 @@ ${COMMON}
     var lEnd2 = textureSampleLevel(src, samp, uv2, 0.0).a - lLocalAvg;
     var reached1 = abs(lEnd1) >= gradScaled;
     var reached2 = abs(lEnd2) >= gradScaled;
-    var STEPS = array<f32, 4>(1.5, 2.0, 2.0, 4.0);
-    for (var i = 0; i < 4; i++) {
+    var STEPS = array<f32, 8>(1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);
+    for (var i = 0; i < 8; i++) {
       if (reached1 && reached2) { break; }
       if (!reached1) {
         uv1 -= offset * STEPS[i];
@@ -358,7 +361,7 @@ const BLOOM_LEVELS = 6;
 export class PostFX {
   readonly settings: PostSettings = {
     exposure: 1,
-    toneMapping: 'aces',
+    toneMapping: 'agx',
     bloom: true,
     bloomStrength: 0.6,
     bloomThreshold: 0.92,

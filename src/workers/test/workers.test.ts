@@ -305,8 +305,10 @@ test('Renderer async parallel compile: primary pipelines unblock before slow MSA
 
   // Primary pipelines (sampleCount 4 color + shadow + depthCopy + ssao) and sampleCount 1 twin should all be queued concurrently
   assert.ok(mock.asyncPending.length >= 5, `expected >= 5 concurrent async pipelines, got ${mock.asyncPending.length}`);
-  const twins = mock.asyncPending.filter((p) => p.sampleCount === 1 && p.targetFormat === 'rgba16float');
-  const primaries = mock.asyncPending.filter((p) => !(p.sampleCount === 1 && p.targetFormat === 'rgba16float'));
+  const isTwin = (p: { label: string; sampleCount: number; targetFormat: string }) =>
+    p.sampleCount === 1 && p.targetFormat === 'rgba16float' && !p.label.startsWith('ssao');
+  const twins = mock.asyncPending.filter(isTwin);
+  const primaries = mock.asyncPending.filter((p) => !isTwin(p));
   assert.ok(twins.length >= 1, 'expected at least 1 MSAA twin queued in background');
   assert.ok(primaries.length >= 4, 'expected color, shadow, depthCopy, and SSAO primaries');
 

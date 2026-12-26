@@ -117,28 +117,74 @@ fn sdRound(p: vec2f, b: vec2f, r: f32) -> f32 {
 }
 `;
 
-// ── ACES (three.js ACESFilmicToneMapping) inverse for UI colours
-const IN = new Matrix3().set(0.59719, 0.35458, 0.04823, 0.076, 0.90834, 0.01566, 0.0284, 0.13383, 0.83777);
-const OUT = new Matrix3().set(1.60475, -0.53108, -0.07367, -0.10208, 1.10813, -0.00605, -0.00327, -0.07276, 1.07602);
-const IN_INV = IN.clone().invert();
-const OUT_INV = OUT.clone().invert();
+// ── AgX Punchy (postfx.ts default) inverse for UI colours
+const AGX_INSET = new Matrix3().set(
+  0.856627153315983, 0.0951212405381588, 0.0482516061458583,
+  0.137318972929847, 0.761241990602591, 0.101439036467562,
+  0.11189821299995, 0.0767994186031903, 0.811302368396859,
+);
+const AGX_OUTSET = new Matrix3().set(
+  1.1271005818144368, -0.11060664309660323, -0.016493938717834573,
+  -0.1413297634984383, 1.157823702216272, -0.016493938717834257,
+  -0.14132976349843826, -0.11060664309660294, 1.2519364065950405,
+);
+const AGX_INSET_INV = AGX_INSET.clone().invert();
+const AGX_OUTSET_INV = AGX_OUTSET.clone().invert();
+const AGX_MIN_EV = -12.47393;
+const AGX_MAX_EV = 4.026069;
 
-function rrtInv(y: number): number {
-  // solve (v² + 0.0245786 v − 0.000090537) / (0.983729 v² + 0.432951 v + 0.238081) = y for v ≥ 0
-  y = Math.min(Math.max(y, 0), 0.99);
-  const a = 1 - 0.983729 * y;
-  const b = 0.0245786 - 0.432951 * y;
-  const c = -0.000090537 - 0.238081 * y;
-  return (-b + Math.sqrt(Math.max(0, b * b - 4 * a * c))) / (2 * a);
+function agxContrastEval(x: number): number {
+  const x2 = x * x;
+  const x4 = x2 * x2;
+  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+function agxContrastInv(y: number): number {
+  const target = Math.min(Math.max(y, 0.0005), 0.995);
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < 20; i++) {
+    const mid = 0.5 * (lo + hi);
+    if (agxContrastEval(mid) < target) lo = mid;
+    else hi = mid;
+  }
+  return 0.5 * (lo + hi);
 }
 
 const _c = new Color();
-/** HDR scene-linear value that the post chain's ACES tone mapping turns into the given sRGB colour. */
+/** HDR scene-linear value that the post chain's AgX Punchy tone mapping turns into the given sRGB colour. */
 export function inverseTonemap(hex: number, exposure: number, out: Vector3): Vector3 {
   const c = _c.setHex(hex); // linear (ColorManagement)
-  out.set(c.r, c.g, c.b).applyMatrix3(OUT_INV);
-  out.set(rrtInv(out.x), rrtInv(out.y), rrtInv(out.z)).applyMatrix3(IN_INV);
-  out.multiplyScalar(0.6 / Math.max(exposure, 1e-3));
+  const invGamma = 1 / 2.2;
+  out.set(
+    Math.pow(Math.min(Math.max(c.r, 0), 0.995), invGamma),
+    Math.pow(Math.min(Math.max(c.g, 0), 0.995), invGamma),
+    Math.pow(Math.min(Math.max(c.b, 0), 0.995), invGamma),
+  );
+  out.applyMatrix3(AGX_OUTSET_INV);
+  // Invert AgX Punchy look: c5 = mix(l, c3^1.12, 1.14) where l = dot(c3, luma)
+  const c5r = out.x;
+  const c5g = out.y;
+  const c5b = out.z;
+  const invPow = 1 / 1.12;
+  let l = Math.min(Math.max(0.2126 * c5r + 0.7152 * c5g + 0.0722 * c5b, 0.0005), 0.995);
+  let r3 = l;
+  let g3 = l;
+  let b3 = l;
+  for (let i = 0; i < 8; i++) {
+    r3 = Math.pow(Math.max((c5r - l) / 1.14 + l, 1e-6), invPow);
+    g3 = Math.pow(Math.max((c5g - l) / 1.14 + l, 1e-6), invPow);
+    b3 = Math.pow(Math.max((c5b - l) / 1.14 + l, 1e-6), invPow);
+    l = 0.2126 * r3 + 0.7152 * g3 + 0.0722 * b3;
+  }
+  const span = AGX_MAX_EV - AGX_MIN_EV;
+  out.set(
+    Math.pow(2, agxContrastInv(r3) * span + AGX_MIN_EV),
+    Math.pow(2, agxContrastInv(g3) * span + AGX_MIN_EV),
+    Math.pow(2, agxContrastInv(b3) * span + AGX_MIN_EV),
+  );
+  out.applyMatrix3(AGX_INSET_INV);
+  out.multiplyScalar(1 / (1.23 * Math.max(exposure, 1e-3)));
   out.set(Math.max(0, out.x), Math.max(0, out.y), Math.max(0, out.z));
   return out;
 }

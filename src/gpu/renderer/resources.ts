@@ -7,7 +7,7 @@ import { BufferUsage, TextureUsage } from '../core/flags';
 import { DataUtils } from '../math';
 import { LinearFilter, NearestFilter, FloatType } from '../constants';
 import type { Texture, DataImage, Source } from '../textures/Texture';
-import { textureFormat, bytesPerTexel, channels, isFilterable, samplerDescriptor, samplerKey, vertexFormat, type VertexFormatInfo } from './formats';
+import { textureFormat, bytesPerTexel, channels, isFilterable, samplerDescriptor, samplerKey, samplerSignature, vertexFormat, type VertexFormatInfo } from './formats';
 
 /** Structural view of BufferAttribute / InterleavedBuffer used here (avoids a hard dependency on the geometry module's classes). */
 export interface AttributeLike {
@@ -42,6 +42,7 @@ interface BufferEntry {
   version: number;
   size: number;
   format?: VertexFormatInfo;
+  indexResult?: { buffer: GPUBuffer; version: number; size: number; format: GPUIndexFormat };
 }
 
 export interface TextureEntry {
@@ -66,6 +67,21 @@ export interface BoundTexture {
   key: string;
 }
 
+interface BoundCache {
+  gpuTex: GPUTexture;
+  gpuView: GPUTextureView;
+  srcVersion: number;
+  sampSig: number;
+  bound: BoundTexture;
+}
+
+interface MipLayerCache {
+  pipe: GPURenderPipeline;
+  /** Indexed by level (1..mipLevelCount-1). */
+  dstViews: (GPUTextureView | undefined)[];
+  bgs: (GPUBindGroup | undefined)[];
+}
+
 const FULLSCREEN_MIP_WGSL = /* wgsl */ `
 struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> VOut {
@@ -86,6 +102,8 @@ export class Resources {
   private retiredBuffers: GPUBuffer[] = [];
   private recording = false;
   private textures = new WeakMap<Source, TextureEntry>();
+  private boundCache = new WeakMap<Texture, BoundCache>();
+  private mipCache = new WeakMap<GPUTexture, Map<number, MipLayerCache>>();
   private samplers = new Map<string, GPUSampler>();
   private placeholders = new Map<string, GPUTextureView>();
   private mipPipelines = new Map<string, GPURenderPipeline>();
@@ -135,7 +153,8 @@ export class Resources {
   /** GPU buffer for a (non-interleaved) attribute, its vertex format and whether it was converted. */
   attributeBuffer(attr: AttributeLike): BufferEntry {
     let e = this.buffers.get(attr);
-    const fmt = vertexFormat(attr.array, attr.itemSize, !!attr.normalized);
+    if (e && e.version === attr.version) return e;
+    const fmt = e?.format ?? vertexFormat(attr.array, attr.itemSize, !!attr.normalized);
     if (!e) {
       const data = convert(attr.array, fmt.convert);
       e = { buffer: this.createBuffer(data, BufferUsage.VERTEX, 'attr'), version: attr.version, size: data.byteLength, format: fmt };
@@ -144,11 +163,9 @@ export class Resources {
       attr.clearUpdateRanges?.();
       return e;
     }
-    if (e.version !== attr.version) {
-      e.version = attr.version;
-      this.updateBuffer(e, attr.array, fmt.convert, attr.updateRanges, attr.itemSize, BufferUsage.VERTEX);
-      attr.clearUpdateRanges?.();
-    }
+    e.version = attr.version;
+    this.updateBuffer(e, attr.array, fmt.convert, attr.updateRanges, attr.itemSize, BufferUsage.VERTEX);
+    attr.clearUpdateRanges?.();
     return e;
   }
 
@@ -171,20 +188,27 @@ export class Resources {
   }
 
   indexBuffer(attr: AttributeLike): { buffer: GPUBuffer; version: number; size: number; format: GPUIndexFormat } {
-    let e = this.buffers.get(attr) as (BufferEntry & { indexFormat?: GPUIndexFormat }) | undefined;
+    let e = this.buffers.get(attr);
+    if (e && e.version === attr.version && e.indexResult) return e.indexResult;
     const arr = attr.array;
     const data = arr instanceof Uint16Array || arr instanceof Uint32Array ? arr : Uint32Array.from(arr as ArrayLike<number>);
     const format: GPUIndexFormat = data instanceof Uint16Array ? 'uint16' : 'uint32';
     if (!e) {
-      e = { buffer: this.createBuffer(data, BufferUsage.INDEX, 'index'), version: attr.version, size: data.byteLength, indexFormat: format };
+      const buffer = this.createBuffer(data, BufferUsage.INDEX, 'index');
+      const indexResult = { buffer, version: attr.version, size: data.byteLength, format };
+      e = { buffer, version: attr.version, size: data.byteLength, indexResult };
       this.buffers.set(attr, e);
       this.hookDispose(attr);
-    } else if (e.version !== attr.version) {
-      e.version = attr.version;
-      this.updateBuffer(e, data, null, undefined, 1, BufferUsage.INDEX);
-      e.indexFormat = format;
+      return indexResult;
     }
-    return { buffer: e.buffer, version: e.version, size: e.size, format: e.indexFormat ?? format };
+    e.version = attr.version;
+    this.updateBuffer(e, data, null, undefined, 1, BufferUsage.INDEX);
+    const res = e.indexResult ?? (e.indexResult = { buffer: e.buffer, version: e.version, size: e.size, format });
+    res.buffer = e.buffer;
+    res.version = e.version;
+    res.size = e.size;
+    res.format = format;
+    return res;
   }
 
   private writeAligned(buffer: GPUBuffer, data: ArrayBufferView): void {
@@ -257,24 +281,50 @@ export class Resources {
 
   /** Bind info for a texture (uploads / refreshes it). Returns null if the texture has no data yet. */
   bindTexture(t: Texture): BoundTexture | null {
+    let gpuTex: GPUTexture;
     let view: GPUTextureView;
     let format: GPUTextureFormat;
     let mips: number;
-    let key: string;
+    let srcVersion: number;
+    let keyPrefix: string;
     if (t.gpu) {
+      gpuTex = t.gpu.texture;
       view = t.gpu.view;
       format = t.gpu.format;
-      mips = t.gpu.texture.mipLevelCount;
-      key = `g${(t.gpu.texture as unknown as { __id?: number }).__id ?? tagGPU(t.gpu.texture)}`;
-    } else {
-      const e = this.textureEntry(t);
-      if (!e) return null;
-      view = e.view;
-      format = e.format;
-      mips = e.mips;
-      key = `s${t.source.id}.${tagGPU(e.texture)}`;
+      mips = gpuTex.mipLevelCount;
+      srcVersion = -1;
+      const filterable = isFilterable(format, this.float32Filterable);
+      const sampSig = samplerSignature(t, filterable, mips > 1);
+      const cached = this.boundCache.get(t);
+      if (cached && cached.gpuTex === gpuTex && cached.gpuView === view && cached.sampSig === sampSig) {
+        return cached.bound;
+      }
+      keyPrefix = `g${(gpuTex as unknown as { __id?: number }).__id ?? tagGPU(gpuTex)}`;
+      const sd = samplerDescriptor(t, filterable, mips > 1);
+      const sk = samplerKey(sd);
+      let sampler = this.samplers.get(sk);
+      if (!sampler) {
+        sampler = this.device.createSampler(sd);
+        this.samplers.set(sk, sampler);
+      }
+      const bound: BoundTexture = { view, sampler, format, filterable, dimension: t.dimension, key: `${keyPrefix}:${sk}` };
+      this.boundCache.set(t, { gpuTex, gpuView: view, srcVersion, sampSig, bound });
+      return bound;
     }
+    const e = this.textureEntry(t);
+    if (!e) return null;
+    gpuTex = e.texture;
+    view = e.view;
+    format = e.format;
+    mips = e.mips;
+    srcVersion = t.source.version;
     const filterable = isFilterable(format, this.float32Filterable);
+    const sampSig = samplerSignature(t, filterable, mips > 1);
+    const cached = this.boundCache.get(t);
+    if (cached && cached.gpuTex === gpuTex && cached.gpuView === view && cached.srcVersion === srcVersion && cached.sampSig === sampSig) {
+      return cached.bound;
+    }
+    keyPrefix = `s${t.source.id}.${tagGPU(gpuTex)}`;
     const sd = samplerDescriptor(t, filterable, mips > 1);
     const sk = samplerKey(sd);
     let sampler = this.samplers.get(sk);
@@ -282,7 +332,9 @@ export class Resources {
       sampler = this.device.createSampler(sd);
       this.samplers.set(sk, sampler);
     }
-    return { view, sampler, format, filterable, dimension: t.dimension, key: `${key}:${sk}` };
+    const bound: BoundTexture = { view, sampler, format, filterable, dimension: t.dimension, key: `${keyPrefix}:${sk}` };
+    this.boundCache.set(t, { gpuTex, gpuView: view, srcVersion, sampSig, bound });
+    return bound;
   }
 
   sampler(d: GPUSamplerDescriptor): GPUSampler {
@@ -301,6 +353,7 @@ export class Resources {
     const img = src.data;
     if (!img) return null;
     let e = this.textures.get(src);
+    if (e && e.version === src.version) return e;
     const di = img as DataImage;
     const isData = 'data' in (img as object) && !(typeof ImageData !== 'undefined' && img instanceof ImageData);
     const width = (img as { width?: number; codedWidth?: number }).width ?? (img as { codedWidth?: number }).codedWidth ?? 1;
@@ -373,8 +426,9 @@ export class Resources {
   }
 
   /** Fill mip levels 1..n of a 2D (array/cube) texture from level 0 with a bilinear box filter. */
-  generateMips(texture: GPUTexture, format: GPUTextureFormat, baseLayer = 0, layers = 1, encoder?: GPUCommandEncoder): void {
-    if (texture.mipLevelCount < 2) return;
+  generateMips(texture: GPUTexture, format: GPUTextureFormat, baseLayer = 0, layers = 1, encoder?: GPUCommandEncoder, maxLevels?: number): void {
+    const endLevel = maxLevels !== undefined ? Math.min(texture.mipLevelCount, maxLevels) : texture.mipLevelCount;
+    if (endLevel < 2) return;
     const dev = this.device;
     if (!this.mipModule) this.mipModule = dev.createShaderModule({ label: 'mipgen', code: FULLSCREEN_MIP_WGSL });
     if (!this.mipSampler) this.mipSampler = dev.createSampler({ minFilter: 'linear', magFilter: 'linear' });
@@ -389,18 +443,35 @@ export class Resources {
       });
       this.mipPipelines.set(format, pipe);
     }
+    let texCache = this.mipCache.get(texture);
+    if (!texCache) {
+      texCache = new Map();
+      this.mipCache.set(texture, texCache);
+    }
+    const layout0 = pipe.getBindGroupLayout(0);
     const enc = encoder ?? dev.createCommandEncoder({ label: 'mipgen' });
     for (let layer = baseLayer; layer < baseLayer + layers; layer++) {
-      for (let level = 1; level < texture.mipLevelCount; level++) {
-        const srcView = texture.createView({ dimension: '2d', baseMipLevel: level - 1, mipLevelCount: 1, baseArrayLayer: layer, arrayLayerCount: 1 });
-        const dstView = texture.createView({ dimension: '2d', baseMipLevel: level, mipLevelCount: 1, baseArrayLayer: layer, arrayLayerCount: 1 });
-        const bg = dev.createBindGroup({
-          layout: pipe.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: srcView },
-            { binding: 1, resource: this.mipSampler },
-          ],
-        });
+      let lc = texCache.get(layer);
+      if (!lc || lc.pipe !== pipe) {
+        lc = { pipe, dstViews: [], bgs: [] };
+        texCache.set(layer, lc);
+      }
+      for (let level = 1; level < endLevel; level++) {
+        let dstView = lc.dstViews[level];
+        let bg = lc.bgs[level];
+        if (!dstView || !bg) {
+          const srcView = texture.createView({ dimension: '2d', baseMipLevel: level - 1, mipLevelCount: 1, baseArrayLayer: layer, arrayLayerCount: 1 });
+          dstView = texture.createView({ dimension: '2d', baseMipLevel: level, mipLevelCount: 1, baseArrayLayer: layer, arrayLayerCount: 1 });
+          bg = dev.createBindGroup({
+            layout: layout0,
+            entries: [
+              { binding: 0, resource: srcView },
+              { binding: 1, resource: this.mipSampler },
+            ],
+          });
+          lc.dstViews[level] = dstView;
+          lc.bgs[level] = bg;
+        }
         const pass = enc.beginRenderPass({ colorAttachments: [{ view: dstView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }] });
         pass.setPipeline(pipe);
         pass.setBindGroup(0, bg);

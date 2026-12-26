@@ -166,6 +166,20 @@ export function samplerKey(d: GPUSamplerDescriptor): string {
   return `${d.addressModeU}${d.addressModeV}${d.addressModeW}${d.magFilter}${d.minFilter}${d.mipmapFilter}${d.lodMaxClamp}${d.maxAnisotropy ?? 1}${d.compare ?? ''}`;
 }
 
+/** Packed integer fingerprint of a Texture's sampler state (zero allocations). */
+export function samplerSignature(t: Texture, filterable: boolean, hasMips: boolean): number {
+  const ws = t.wrapS === RepeatWrapping ? 1 : t.wrapS === MirroredRepeatWrapping ? 2 : 0;
+  const wt = t.wrapT === RepeatWrapping ? 1 : t.wrapT === MirroredRepeatWrapping ? 2 : 0;
+  const wr = t.wrapR === RepeatWrapping ? 1 : t.wrapR === MirroredRepeatWrapping ? 2 : 0;
+  const mag = filterable && t.magFilter !== NearestFilter ? 1 : 0;
+  const min = t.minFilter;
+  const linMin = filterable && (min === LinearFilter || min === LinearMipmapLinearFilter || min === LinearMipmapNearestFilter) ? 1 : 0;
+  const usesMips = hasMips && min !== LinearFilter && min !== NearestFilter ? 1 : 0;
+  const mipLin = filterable && usesMips && (min === LinearMipmapLinearFilter || min === NearestMipmapLinearFilter) ? 1 : 0;
+  const aniso = mag && linMin && mipLin ? Math.max(1, Math.min(16, Math.floor(t.anisotropy || 1))) : 1;
+  return ws | (wt << 2) | (wr << 4) | (mag << 6) | (linMin << 7) | (usesMips << 8) | (mipLin << 9) | (aniso << 10);
+}
+
 // ───────────────────────────────────────────── fixed-function state
 
 const FACTOR: Record<number, GPUBlendFactor> = {
@@ -195,6 +209,18 @@ function comp(op: BlendEquation, src: BlendFactor, dst: BlendFactor): GPUBlendCo
   // min/max ignore factors and require 'one'
   if (operation === 'min' || operation === 'max') return { operation, srcFactor: 'one', dstFactor: 'one' };
   return { operation, srcFactor: FACTOR[src] ?? 'one', dstFactor: FACTOR[dst] ?? 'zero' };
+}
+
+/** Compact blend state key without allocating blendState objects or calling JSON.stringify. */
+export function blendKey(m: Material): string {
+  const b = m.blending;
+  if (b === NoBlending) return '0';
+  if (b === NormalBlending) return m.transparent ? (m.premultipliedAlpha ? '1p' : '1') : '0';
+  if (b === AdditiveBlending) return m.premultipliedAlpha ? '2p' : '2';
+  if (b === SubtractiveBlending) return '3';
+  if (b === MultiplyBlending) return '4';
+  if (b === PremultipliedBlending) return '1p';
+  return `c${m.blendEquation}.${m.blendSrc}.${m.blendDst}.${m.blendEquationAlpha ?? m.blendEquation}.${m.blendSrcAlpha ?? m.blendSrc}.${m.blendDstAlpha ?? m.blendDst}`;
 }
 
 export function blendState(m: Material): GPUBlendState | undefined {

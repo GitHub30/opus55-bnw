@@ -19,7 +19,7 @@ import type { GPUContext } from '../core/device';
 import { Resources, tagGPU, type BoundTexture } from './resources';
 import { IBL, CAPTURE_WGSL } from './ibl';
 import { bindGeometry, type GeometryBinding, type GeometryLike } from './geometryBinding';
-import { blendState, cullMode, depthCompare } from './formats';
+import { blendKey, blendState, cullMode, depthCompare } from './formats';
 import { FRAME_STRUCT_WGSL, FRAME_BINDINGS_WGSL, HELPERS_WGSL, DEFAULT_ENV_WGSL, DEFAULT_ENV_UNIFORMS, MAX_POINT_LIGHTS, MAX_CASCADES } from '../shaders/frame';
 import { LIGHTING_WGSL } from '../shaders/lighting';
 import { SSAO, type AOSettings } from './ssao';
@@ -89,6 +89,8 @@ export interface RenderOptions {
   ao?: boolean;
   /** Call Object3D.onBeforeRender hooks (default true). */
   callHooks?: boolean;
+  /** True when the caller already ran scene.updateMatrixWorld() this frame. */
+  skipWorldUpdate?: boolean;
 }
 
 export interface RenderInfo {
@@ -115,8 +117,9 @@ interface ProgramEntry {
 
 interface MaterialSlot {
   ubo: UniformBuffer;
-  bindGroup: GPUBindGroup | null;
-  bindKey: string;
+  bindGroups: Map<string, GPUBindGroup>;
+  lastKey: string;
+  lastBindGroup: GPUBindGroup | null;
   frame: number;
 }
 
@@ -139,6 +142,7 @@ interface InstanceBlock {
   page: number;
   offset: number;
   count: number;
+  colorArr?: unknown;
 }
 
 interface DrawItem {
@@ -183,10 +187,11 @@ const F = {
   clipPlane: 144,
   cascades: 148,
   cascadeSplits: 148 + 16 * MAX_CASCADES,
-  shadowParams: 152 + 16 * MAX_CASCADES,
-  shadowParams2: 156 + 16 * MAX_CASCADES,
-  pointInfo: 160 + 16 * MAX_CASCADES,
-  points: 164 + 16 * MAX_CASCADES,
+  cascadeTexels: 152 + 16 * MAX_CASCADES,
+  shadowParams: 156 + 16 * MAX_CASCADES,
+  shadowParams2: 160 + 16 * MAX_CASCADES,
+  pointInfo: 164 + 16 * MAX_CASCADES,
+  points: 168 + 16 * MAX_CASCADES,
 } as const;
 const FRAME_FLOATS = F.points + 8 * MAX_POINT_LIGHTS;
 const FRAME_BYTES = FRAME_FLOATS * 4;
@@ -196,6 +201,7 @@ const INSTANCE_BYTES = INSTANCE_FLOATS * 4;
 const MAX_INSTANCES_PER_DRAW = 16384;
 const BLOCK_ALIGN = 256;
 const PAGE_BYTES = 4 * 1024 * 1024;
+const IDENTITY_MAT16 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
 const SCENE_COLOR_FORMAT: GPUTextureFormat = 'rgba16float';
 
@@ -223,7 +229,6 @@ const _lz = new Vector3();
 const _lx = new Vector3();
 const _ly = new Vector3();
 const _center = new Vector3();
-const _m = new Matrix4();
 const _m2 = new Matrix4();
 const _viewM = new Matrix4();
 const _sphere = new Sphere();
@@ -256,6 +261,7 @@ export class Renderer {
   warmSamples: number[] = [];
   private readonly pendingPrimary = new Map<string, Promise<void>>();
   private readonly pendingTwins = new Map<string, Promise<void>>();
+  private readonly failedPipelines = new Set<string>();
   /** Screen-space ambient occlusion (main view; render with `ao: true`). */
   get ao(): AOSettings {
     return this.ssao.settings;
@@ -290,6 +296,8 @@ export class Renderer {
   private materials = new WeakMap<Material, MaterialState>();
   private bindings = new WeakMap<object, Map<string, GeometryBinding | null>>();
   private blocks = new WeakMap<object, InstanceBlock>();
+  private sharedInstBlocks = new WeakMap<object, InstanceBlock>();
+  private sharedSkelBlocks = new WeakMap<object, InstanceBlock>();
   private pages: Page[] = [];
   private frameUBOs: GPUBuffer[] = [];
   private frameUBOUsed = 0;
@@ -306,10 +314,13 @@ export class Renderer {
   private shadowState = {
     valid: false,
     count: 0,
+    layers: 0,
     matrices: [new Matrix4(), new Matrix4(), new Matrix4(), new Matrix4()],
     splits: [0, 0, 0, 0],
+    texelWorlds: [0, 0, 0, 0],
     texel: 1 / 2048,
   };
+  private usesSceneColor = false;
   private sceneColor: GPUTexture | null = null;
   private sceneColorView: GPUTextureView | null = null;
   private sceneDepth: GPUTexture | null = null;
@@ -320,11 +331,13 @@ export class Renderer {
     GPUBuffer,
     Map<number, { envGen: number; sh: GPUTextureView; spec: GPUTextureView; sc: GPUTextureView; sd: GPUTextureView; ao: GPUTextureView; envViews: GPUTextureView[]; bg: GPUBindGroup }>
   >();
-  private geomAttrs = new WeakMap<object, { keys: string[]; names: Set<string>; sorted: string }>();
+  private geomAttrs = new WeakMap<object, { keys: string[]; names: Set<string>; sorted: string; sig: string }>();
   private readonly _casters: Mesh[] = [];
   private readonly _shadowItems: DrawItem[] = [];
   private readonly _boundScratch: (BoundTexture | null)[] = [];
   private readonly _envViewsScratch: GPUTextureView[] = [];
+  private readonly _viewPools: { opaque: DrawItem[]; transparent: DrawItem[]; points: PointLight[]; vp: Matrix4 }[] = [];
+  private _viewDepth = 0;
   private captureModule: { pipeline: GPUComputePipeline; layout1: GPUBindGroupLayout } | null = null;
   private envDirty = true;
   private prevViewProj = new Matrix4();
@@ -490,8 +503,8 @@ export class Renderer {
 
   private ensureShadowMap(): void {
     const size = this.shadows.mapSize;
-    const layers = MAX_CASCADES;
-    if (this.shadowTex && this.shadowTex.width === size) return;
+    const layers = Math.max(1, Math.min(MAX_CASCADES, Math.floor(this.shadows.cascades)));
+    if (this.shadowTex && this.shadowTex.width === size && this.shadowState.layers === layers) return;
     this.shadowTex?.destroy();
     this.shadowTex = this.device.createTexture({
       label: 'shadowMap',
@@ -507,13 +520,14 @@ export class Renderer {
     for (const v of this.shadowLayerViews) enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: v, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } }).end();
     this.device.queue.submit([enc.finish()]);
     this.shadowState.texel = 1 / size;
+    this.shadowState.layers = layers;
   }
 
   /**
    * Render the sun's shadow cascades for this camera. Call once per frame before the views that receive
    * shadows (they all use these cascades).
    */
-  prepareShadows(scene: Scene, camera: Camera): void {
+  prepareShadows(scene: Scene, camera: Camera, skipWorldUpdate = false): void {
     const S = this.shadows;
     const sun = findSun(scene);
     if (!S.enabled || !sun || !sun.castShadow || !sun.visible) {
@@ -521,10 +535,12 @@ export class Renderer {
       return;
     }
     this.ensureShadowMap();
-    scene.updateMatrixWorld();
-    if (!camera.parent) camera.updateMatrixWorld();
-    sun.updateMatrixWorld();
-    sun.target.updateMatrixWorld();
+    if (!skipWorldUpdate) {
+      scene.updateMatrixWorld();
+      if (!camera.parent) camera.updateMatrixWorld();
+      sun.updateMatrixWorld();
+      sun.target.updateMatrixWorld();
+    }
     const lightDir = _v.setFromMatrixPosition(sun.matrixWorld).sub(_v2.setFromMatrixPosition(sun.target.matrixWorld)).normalize();
     const count = Math.max(1, Math.min(MAX_CASCADES, Math.floor(S.cascades)));
     const cam = camera as Camera & { near: number; far: number; fov?: number; aspect?: number; zoom?: number; isPerspectiveCamera?: boolean };
@@ -538,6 +554,7 @@ export class Renderer {
         this.shadowState.splits[i] = S.lambda * log + (1 - S.lambda) * uni;
       } else {
         this.shadowState.splits[i] = 0;
+        this.shadowState.texelWorlds[i] = 0;
       }
     }
     const splits = this.shadowState.splits;
@@ -584,6 +601,7 @@ export class Renderer {
       radius = Math.ceil(radius * 16) / 16;
       // snap the center to shadow texels in light space
       const texelWorld = (2 * radius) / size;
+      this.shadowState.texelWorlds[ci] = texelWorld;
       let cx = _center.dot(lx);
       let cy = _center.dot(ly);
       const cz = _center.dot(lz);
@@ -596,19 +614,23 @@ export class Renderer {
       const vp = this.shadowState.matrices[ci].multiplyMatrices(projM, viewM);
       // render casters
       _frustum.setFromProjectionMatrix(vp);
-      this.renderShadowCascade(ci, vp, casters, viewM);
+      this.renderShadowCascade(ci, vp, casters, viewM, texelWorld);
     }
     casters.length = 0;
     this.shadowState.texel = 1 / size;
     this.shadowState.valid = true;
   }
 
-  private renderShadowCascade(ci: number, vp: Matrix4, casters: Mesh[], lightView: Matrix4): void {
+  private renderShadowCascade(ci: number, vp: Matrix4, casters: Mesh[], lightView: Matrix4, texelWorld: number): void {
     const items = this._shadowItems;
     items.length = 0;
+    const minRadius = ci >= 2 ? texelWorld * 1.1 : 0;
     for (const m of casters) {
-      if (m.frustumCulled !== false && !this.inFrustum(m, _frustum)) continue;
+      if (m.frustumCulled !== false && !this.inFrustum(m, _frustum, minRadius)) continue;
       this.collectItems(m, 'shadow', false, items, null, _emptyFormats, _emptyUnknown, 1, 'depth32float');
+    }
+    if (items.length > 1) {
+      items.sort((a, b) => a.program.id - b.program.id || a.material.id - b.material.id);
     }
     const ubo = this.frameUniformBuffer();
     const fd = this.frameData;
@@ -641,113 +663,138 @@ export class Renderer {
     target.ensure(this.device);
     const encoder = this.encoder;
     this.info.views++;
-    scene.updateMatrixWorld();
+    if (!opts.skipWorldUpdate) scene.updateMatrixWorld();
     if (!camera.parent) camera.updateMatrixWorld();
     const colorFormats = target.formats;
     const depthFormat = target.depthFormat || null;
     const samples = target.samples;
     const clip = !!opts.clipPlane;
     const layers = opts.layers ?? (camera as unknown as { layers: { mask: number } }).layers?.mask ?? 1;
-    _m.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-    _frustum.setFromProjectionMatrix(_m);
-    const camPos = _camPos.setFromMatrixPosition(camera.matrixWorld);
 
-    // collect
-    const opaque: DrawItem[] = [];
-    const transparent: DrawItem[] = [];
-    const callHooks = opts.callHooks !== false;
-    const filter = opts.filter;
-    _hemiSky.setRGB(0, 0, 0);
-    _hemiGround.setRGB(0, 0, 0);
-    _ambient.setRGB(0, 0, 0);
-    const lights: { sun: DirectionalLight | null; points: PointLight[]; hemi: { sky: Color; ground: Color }; ambient: Color } = {
-      sun: null,
-      points: [],
-      hemi: { sky: _hemiSky, ground: _hemiGround },
-      ambient: _ambient,
-    };
-    const visit = (o: Object3D): void => {
-      if (!o.visible) return;
-      if (filter && !filter(o)) return;
-      const anyO = o as unknown as Record<string, unknown>;
-      if (anyO.isLight) collectLight(o, lights);
-      else if ((anyO.isMesh || anyO.isInstancedMesh || anyO.isSkinnedMesh) && (o.layers.mask & layers) !== 0) {
-        const m = o as Mesh;
-        if (m.frustumCulled === false || this.inFrustum(m, _frustum)) {
-          if (callHooks) m.onBeforeRender?.(this as never, scene, camera, m.geometry, m.material as Material);
-          this.collectItems(m, 'color', clip, opaque, transparent, colorFormats, _emptyUnknown, samples, depthFormat, camPos);
+    const depthIdx = this._viewDepth++;
+    let pool = this._viewPools[depthIdx];
+    if (!pool) {
+      pool = { opaque: [], transparent: [], points: [], vp: new Matrix4() };
+      this._viewPools[depthIdx] = pool;
+    }
+    const opaque = pool.opaque;
+    const transparent = pool.transparent;
+    const points = pool.points;
+    const viewProj = pool.vp;
+    opaque.length = 0;
+    transparent.length = 0;
+    points.length = 0;
+
+    try {
+      viewProj.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      _frustum.setFromProjectionMatrix(viewProj);
+      const camPos = _camPos.setFromMatrixPosition(camera.matrixWorld);
+
+      // collect
+      const callHooks = opts.callHooks !== false;
+      const filter = opts.filter;
+      _hemiSky.setRGB(0, 0, 0);
+      _hemiGround.setRGB(0, 0, 0);
+      _ambient.setRGB(0, 0, 0);
+      const lights: { sun: DirectionalLight | null; points: PointLight[]; hemi: { sky: Color; ground: Color }; ambient: Color } = {
+        sun: null,
+        points,
+        hemi: { sky: _hemiSky, ground: _hemiGround },
+        ambient: _ambient,
+      };
+      const visit = (o: Object3D): void => {
+        if (!o.visible) return;
+        if (filter && !filter(o)) return;
+        const anyO = o as unknown as Record<string, unknown>;
+        if (anyO.isLight) collectLight(o, lights);
+        else if ((anyO.isMesh || anyO.isInstancedMesh || anyO.isSkinnedMesh) && (o.layers.mask & layers) !== 0) {
+          const m = o as Mesh;
+          if (m.frustumCulled === false || this.inFrustum(m, _frustum)) {
+            if (callHooks) m.onBeforeRender?.(this as never, scene, camera, m.geometry, m.material as Material);
+            this.collectItems(m, 'color', clip, opaque, transparent, colorFormats, _emptyUnknown, samples, depthFormat, camPos);
+          }
         }
-      }
-      for (const c of o.children) visit(c);
-    };
-    visit(scene);
-    if (opts.transparent === false) transparent.length = 0;
-    opaque.sort((a, b) => a.order - b.order || a.program.id - b.program.id || a.material.id - b.material.id || a.z - b.z);
-    transparent.sort((a, b) => a.order - b.order || b.z - a.z || a.material.id - b.material.id);
+        const ch = o.children;
+        for (let i = 0; i < ch.length; i++) visit(ch[i]);
+      };
+      visit(scene);
+      if (opts.transparent === false) transparent.length = 0;
+      opaque.sort((a, b) => a.order - b.order || a.program.id - b.program.id || a.material.id - b.material.id || a.z - b.z);
+      transparent.sort((a, b) => a.order - b.order || b.z - a.z || a.material.id - b.material.id);
 
-    // frame uniforms
-    const useAO = !!opts.ao && this.ssao.settings.enabled && !!target.gpuDepth && colorFormats.length > 0;
-    const ubo = this.frameUniformBuffer();
-    this.writeFrameUniforms(camera, target, lights, opts, camPos, useAO);
-    this.device.queue.writeBuffer(ubo, 0, this.frameData.buffer, 0, FRAME_BYTES);
+      // frame uniforms
+      const useAO = !!opts.ao && this.ssao.settings.enabled && !!target.gpuDepth && colorFormats.length > 0;
+      const ubo = this.frameUniformBuffer();
+      this.writeFrameUniforms(camera, target, lights, opts, camPos, viewProj, useAO);
+      this.device.queue.writeBuffer(ubo, 0, this.frameData.buffer, 0, FRAME_BYTES);
 
-    const clearColor = opts.clearColor ?? ((scene as unknown as { background?: Color | null }).background?.isColor ? (scene as unknown as { background: Color }).background : null) ?? _color.setRGB(0, 0, 0);
-    const clear = opts.clear !== false;
-    const colorAtt = (load: boolean, resolve: boolean): GPURenderPassColorAttachment[] =>
-      colorFormats.map((_, i) => {
-        const msaaView = target.msaaView(i);
-        const att: GPURenderPassColorAttachment = {
-          view: msaaView ?? target.attachmentView(i),
-          loadOp: load ? 'load' : 'clear',
-          storeOp: 'store',
-          clearValue: { r: clearColor.r, g: clearColor.g, b: clearColor.b, a: opts.clearAlpha ?? 1 },
-        };
-        if (msaaView && resolve) att.resolveTarget = target.attachmentView(i);
-        return att;
-      });
-    const cachedDepthView = target.depthView();
-    const depthAtt = (load: boolean): GPURenderPassDepthStencilAttachment | undefined =>
-      cachedDepthView
-        ? { view: cachedDepthView, depthClearValue: 0, depthLoadOp: load ? 'load' : 'clear', depthStoreOp: 'store' }
-        : undefined;
+      const clearColor = opts.clearColor ?? ((scene as unknown as { background?: Color | null }).background?.isColor ? (scene as unknown as { background: Color }).background : null) ?? _color.setRGB(0, 0, 0);
+      const clear = opts.clear !== false;
+      const colorAtt = (load: boolean, resolve: boolean, discardMsaa: boolean): GPURenderPassColorAttachment[] =>
+        colorFormats.map((_, i) => {
+          const msaaView = target.msaaView(i);
+          const att: GPURenderPassColorAttachment = {
+            view: msaaView ?? target.attachmentView(i),
+            loadOp: load ? 'load' : 'clear',
+            storeOp: msaaView && resolve && discardMsaa ? 'discard' : 'store',
+            clearValue: { r: clearColor.r, g: clearColor.g, b: clearColor.b, a: opts.clearAlpha ?? 1 },
+          };
+          if (msaaView && resolve) att.resolveTarget = target.attachmentView(i);
+          return att;
+        });
+      const cachedDepthView = target.depthView();
+      const depthAtt = (load: boolean, discardDepth: boolean): GPURenderPassDepthStencilAttachment | undefined =>
+        cachedDepthView
+          ? { view: cachedDepthView, depthClearValue: 0, depthLoadOp: load ? 'load' : 'clear', depthStoreOp: discardDepth ? 'discard' : 'store' }
+          : undefined;
 
-    const frameOpaque = this.frameBindGroup(ubo, false, opts.shadows !== false);
-    if (((opts.opaqueCopy && transparent.length > 0) || useAO) && colorFormats.length > 0) {
-      // 1) opaques (resolved into the target)
-      let pass = encoder.beginRenderPass({ label: 'opaque', colorAttachments: colorAtt(!clear, true), depthStencilAttachment: depthAtt(!clear) });
-      this.drawItems(pass, opaque, frameOpaque);
-      pass.end();
-      // 2) copies for refraction / soft particles
-      this.ensureSceneCopies(target.width, target.height);
-      encoder.copyTextureToTexture({ texture: target.gpuColor[0] }, { texture: this.sceneColor! }, { width: target.width, height: target.height });
-      const copiedDepth = target.gpuDepth ? this.copyDepth(encoder, target.gpuDepth, samples, target.depthOnlyView()) : false;
-      // 3) ambient occlusion from this frame's depth (lit by the next frame, reprojected)
-      if (useAO && copiedDepth && (!this.asyncPipelines || this.ssao.ready)) {
-        this.ssao.run(encoder, ubo, this.sceneDepth!);
-        this.aoViewProj.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-        this.aoFrame = this.frameId;
-      } else if (useAO && this.asyncPipelines && !this.ssao.ready) {
-        void this.ssao.warm();
-      }
-      // 4) transparents reading the copies
-      if (transparent.length > 0) {
-        const frameTransparent = this.frameBindGroup(ubo, true, opts.shadows !== false);
-        pass = encoder.beginRenderPass({ label: 'transparent', colorAttachments: colorAtt(true, true), depthStencilAttachment: depthAtt(true) });
-        this.drawItems(pass, transparent, frameTransparent);
+      const frameOpaque = this.frameBindGroup(ubo, false, opts.shadows !== false);
+      const hasTrans = transparent.length > 0;
+      if (((opts.opaqueCopy && hasTrans) || useAO) && colorFormats.length > 0) {
+        // 1) opaques (resolved into the target; discard MSAA buffer immediately if no transparent pass follows)
+        let pass = encoder.beginRenderPass({ label: 'opaque', colorAttachments: colorAtt(!clear, true, !hasTrans), depthStencilAttachment: depthAtt(!clear, false) });
+        this.drawItems(pass, opaque, frameOpaque);
+        pass.end();
+        // 2) copies for refraction / soft particles (skip HDR color copy when no shader samples sceneColor)
+        const needColorCopy = this.usesSceneColor && hasTrans;
+        this.ensureSceneCopies(target.width, target.height, needColorCopy);
+        if (needColorCopy && this.sceneColor) {
+          encoder.copyTextureToTexture({ texture: target.gpuColor[0] }, { texture: this.sceneColor }, { width: target.width, height: target.height });
+        }
+        const copiedDepth = target.gpuDepth ? this.copyDepth(encoder, target.gpuDepth, samples, target.depthOnlyView()) : false;
+        // 3) ambient occlusion from this frame's depth (lit by the next frame, reprojected)
+        if (useAO && copiedDepth && (!this.asyncPipelines || this.ssao.ready)) {
+          this.ssao.run(encoder, ubo, this.sceneDepth!);
+          this.aoViewProj.copy(viewProj);
+          this.aoFrame = this.frameId;
+        } else if (useAO && this.asyncPipelines && !this.ssao.ready) {
+          void this.ssao.warm();
+        }
+        // 4) transparents reading the copies — final pass, so discard MSAA color & depth attachments
+        if (hasTrans) {
+          const frameTransparent = this.frameBindGroup(ubo, true, opts.shadows !== false);
+          pass = encoder.beginRenderPass({ label: 'transparent', colorAttachments: colorAtt(true, true, true), depthStencilAttachment: depthAtt(true, true) });
+          this.drawItems(pass, transparent, frameTransparent);
+          pass.end();
+        }
+      } else {
+        const pass = encoder.beginRenderPass({ label: 'scene', colorAttachments: colorAtt(!clear, true, true), depthStencilAttachment: depthAtt(!clear, false) });
+        this.drawItems(pass, opaque, frameOpaque);
+        this.drawItems(pass, transparent, frameOpaque);
         pass.end();
       }
-    } else {
-      const pass = encoder.beginRenderPass({ label: 'scene', colorAttachments: colorAtt(!clear, true), depthStencilAttachment: depthAtt(!clear) });
-      this.drawItems(pass, opaque, frameOpaque);
-      this.drawItems(pass, transparent, frameOpaque);
-      pass.end();
+      this.prevViewProj.copy(viewProj);
+    } finally {
+      opaque.length = 0;
+      transparent.length = 0;
+      points.length = 0;
+      this._viewDepth--;
     }
-    this.prevViewProj.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
   }
 
   // ───────────────────────────────────────── collection
 
-  private inFrustum(m: Mesh, frustum: Frustum): boolean {
+  private inFrustum(m: Mesh, frustum: Frustum, minRadius = 0): boolean {
     const im = m as unknown as InstancedMesh;
     const g = m.geometry as unknown as { boundingSphere: Sphere | null; computeBoundingSphere(): void };
     let s: Sphere | null;
@@ -760,6 +807,7 @@ export class Renderer {
     }
     if (!s || !Number.isFinite(s.radius)) return true;
     _sphere.copy(s).applyMatrix4(m.matrixWorld);
+    if (minRadius > 0 && !im.isInstancedMesh && _sphere.radius < minRadius) return false;
     return frustum.intersectsSphere(_sphere);
   }
 
@@ -809,7 +857,7 @@ export class Renderer {
       const variant: ProgramVariant = { pass, clip, attributes: attrInfo.names, skinned };
       const prog = this.programFor(material, variant, attrInfo.sorted);
       if (!prog) return;
-      const binding = this.geometryBinding(geometry, prog);
+      const binding = this.geometryBinding(geometry, prog, attrInfo.sig);
       if (!binding) return;
       const pipeline = this.pipelineFor(prog, binding, material, pass, colorFormats, depthFormat, samples);
       if (!pipeline) return;
@@ -836,7 +884,7 @@ export class Renderer {
     } else push(mats, null);
   }
 
-  private geomAttrInfo(geometry: GeometryLike): { keys: string[]; names: Set<string>; sorted: string } {
+  private geomAttrInfo(geometry: GeometryLike): { keys: string[]; names: Set<string>; sorted: string; sig: string } {
     const attrs = geometry.attributes;
     const cached = this.geomAttrs.get(geometry);
     if (cached) {
@@ -854,7 +902,8 @@ export class Renderer {
     const keys = Object.keys(attrs);
     const names = new Set(keys);
     const sorted = keys.slice().sort().join(',');
-    const info = { keys, names, sorted };
+    const sig = attrSignature(geometry);
+    const info = { keys, names, sorted, sig };
     this.geomAttrs.set(geometry, info);
     return info;
   }
@@ -865,27 +914,45 @@ export class Renderer {
     if (prev && prev.frame === this.frameId) return prev;
     const im = m as unknown as InstancedMesh;
     const sk = m as unknown as SkinnedMesh;
+    const w = m.matrixWorld.elements;
     let count = 1;
-    if (im.isInstancedMesh) count = Math.min(im.count, MAX_INSTANCES_PER_DRAW);
-    else if (skinned) count = 1 + sk.skeleton.bones.length;
+    let identity = false;
+    if (im.isInstancedMesh) {
+      count = Math.min(im.count, MAX_INSTANCES_PER_DRAW);
+      identity = isIdentity(w);
+      if (identity) {
+        const shared = this.sharedInstBlocks.get(im.instanceMatrix);
+        if (shared && shared.frame === this.frameId && shared.count === count && shared.colorArr === im.instanceColor) {
+          this.blocks.set(m, shared);
+          return shared;
+        }
+      }
+    } else if (skinned) {
+      const shared = this.sharedSkelBlocks.get(sk.skeleton);
+      if (shared && shared.frame === this.frameId) {
+        this.blocks.set(m, shared);
+        return shared;
+      }
+      count = 1 + sk.skeleton.bones.length;
+    }
     const bytes = Math.max(count, 1) * INSTANCE_BYTES;
     const { page, offset } = this.allocBlock(bytes);
     const P = this.pages[page];
     const d = P.data;
     let o = offset >> 2;
-    const w = m.matrixWorld.elements;
     if (im.isInstancedMesh) {
       const src = im.instanceMatrix.array as Float32Array;
       const col = im.instanceColor ? (im.instanceColor.array as Float32Array) : null;
-      const identity = isIdentity(w);
       for (let i = 0; i < count; i++, o += INSTANCE_FLOATS) {
+        const si = i * 16;
         if (identity) {
-          for (let k = 0; k < 16; k++) d[o + k] = src[i * 16 + k];
-        } else mul4(w, src, i * 16, d, o);
+          for (let k = 0; k < 16; k++) d[o + k] = src[si + k];
+        } else mul4(w, src, si, d, o);
         if (col) {
-          d[o + 16] = col[i * 3];
-          d[o + 17] = col[i * 3 + 1];
-          d[o + 18] = col[i * 3 + 2];
+          const ci = i * 3;
+          d[o + 16] = col[ci];
+          d[o + 17] = col[ci + 1];
+          d[o + 18] = col[ci + 2];
         } else {
           d[o + 16] = 1;
           d[o + 17] = 1;
@@ -896,13 +963,13 @@ export class Renderer {
     } else if (skinned) {
       // 'attached' bind: vertices go straight through the bone matrices (bone.matrixWorld × boneInverse)
       sk.skeleton.update();
-      const id = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-      for (let k = 0; k < 16; k++) d[o + k] = id[k];
+      for (let k = 0; k < 16; k++) d[o + k] = IDENTITY_MAT16[k];
       d[o + 16] = d[o + 17] = d[o + 18] = d[o + 19] = 1;
       o += INSTANCE_FLOATS;
       const bm = sk.skeleton.boneMatrices as Float32Array;
       for (let b = 0; b < count - 1; b++, o += INSTANCE_FLOATS) {
-        for (let k = 0; k < 16; k++) d[o + k] = bm[b * 16 + k];
+        const bi = b * 16;
+        for (let k = 0; k < 16; k++) d[o + k] = bm[bi + k];
         d[o + 16] = d[o + 17] = d[o + 18] = d[o + 19] = 1;
       }
     } else {
@@ -910,8 +977,10 @@ export class Renderer {
       d[o + 16] = d[o + 17] = d[o + 18] = d[o + 19] = 1;
     }
     this.info.instances += count;
-    const block: InstanceBlock = { frame: this.frameId, page, offset, count };
+    const block: InstanceBlock = { frame: this.frameId, page, offset, count, colorArr: im.isInstancedMesh ? im.instanceColor : undefined };
     this.blocks.set(m, block);
+    if (im.isInstancedMesh && identity) this.sharedInstBlocks.set(im.instanceMatrix, block);
+    else if (skinned) this.sharedSkelBlocks.set(sk.skeleton, block);
     return block;
   }
 
@@ -993,6 +1062,7 @@ export class Renderer {
       console.error('[gpu] shader preprocess failed', e);
       return null;
     }
+    if (source.code.includes('sceneColor')) this.usesSceneColor = true;
     const h = hashString(code) + ':' + code.length;
     let module = this.modules.get(h);
     if (!module) {
@@ -1025,14 +1095,14 @@ export class Renderer {
     return { source, module, materialLayout, pipelineLayout, uniformLayout, pipelines: new Map(), id: _programId++, declKey: declKey(source.uniforms, source.textures) + '|' + source.textures.map((t) => t.filterable !== false).join() };
   }
 
-  private geometryBinding(geometry: GeometryLike, prog: ProgramEntry): GeometryBinding | null {
+  private geometryBinding(geometry: GeometryLike, prog: ProgramEntry, attrSig?: string): GeometryBinding | null {
     let map = this.bindings.get(geometry);
     if (!map) {
       map = new Map();
       this.bindings.set(geometry, map);
     }
     // the attribute set may change (setAttribute): key on the attribute identities
-    const ak = attrSignature(geometry);
+    const ak = attrSig ?? attrSignature(geometry);
     const key = `${prog.id}|${ak}`;
     let b = map.get(key);
     if (b === undefined) {
@@ -1053,29 +1123,20 @@ export class Renderer {
     depthFormat: GPUTextureFormat | null,
     samples: number,
   ): GPURenderPipeline | null {
-    const blend = pass === 'color' ? blendState(m) : undefined;
     const side = pass === 'shadow' ? (m.shadowSide ?? 2) : m.side;
-    const keyFor = (n: number): string =>
-      [
-        binding.key,
-        pass,
-        colorFormats.join(','),
-        depthFormat,
-        n,
-        side,
-        JSON.stringify(blend ?? 0),
-        m.depthTest ? 1 : 0,
-        m.depthWrite ? 1 : 0,
-        m.depthFunc,
-        m.colorWrite ? 1 : 0,
-        m.polygonOffset ? `${m.polygonOffsetFactor}/${m.polygonOffsetUnits}` : '',
-      ].join('|');
-    const key = keyFor(samples);
+    const fmtKey = colorFormats.length === 0 ? '' : colorFormats.length === 1 ? colorFormats[0] : colorFormats.join(',');
+    const bk = pass === 'color' ? blendKey(m) : '0';
+    const stateFlags = (m.depthTest ? 1 : 0) | (m.depthWrite ? 2 : 0) | (m.colorWrite ? 4 : 0) | (m.depthFunc << 3) | (side << 7);
+    const po = m.polygonOffset ? `${m.polygonOffsetFactor}/${m.polygonOffsetUnits}` : '';
+    const prefix = `${binding.key}|${pass}|${fmtKey}|${depthFormat ?? ''}|`;
+    const suffix = `|${bk}|${stateFlags}|${po}`;
+    const key = `${prefix}${samples}${suffix}`;
     let p = prog.pipelines.get(key);
     if (p) return p;
+    const blend = pass === 'color' ? blendState(m) : undefined;
     const desc = this.pipelineDesc(prog, binding, m, pass, colorFormats, depthFormat, samples, side, blend);
     // the twins a quality change needs next (MSAA on / off): build them off the queue now
-    if (pass === 'color') for (const n of this.warmSamples) if (n !== samples) this.queuePipeline(prog, keyFor(n), { ...desc, multisample: { count: n } }, true);
+    if (pass === 'color') for (const n of this.warmSamples) if (n !== samples) this.queuePipeline(prog, `${prefix}${n}${suffix}`, { ...desc, multisample: { count: n } }, true);
     if (this.asyncPipelines) {
       // compiling on the queue would stall the GPU (seconds on some phones): skip this draw until it is built
       this.queuePipeline(prog, key, desc, false);
@@ -1095,7 +1156,7 @@ export class Renderer {
   /** Create a pipeline on the browser's compile threads; it joins the cache when ready. */
   private queuePipeline(prog: ProgramEntry, key: string, desc: GPURenderPipelineDescriptor, twin = false): void {
     const pk = `${prog.id}#${key}`;
-    if (prog.pipelines.has(key) || this.pendingPrimary.has(pk)) return;
+    if (prog.pipelines.has(key) || this.pendingPrimary.has(pk) || this.failedPipelines.has(pk)) return;
     const existingTwin = this.pendingTwins.get(pk);
     if (existingTwin) {
       if (!twin) {
@@ -1115,6 +1176,7 @@ export class Renderer {
         }
       })
       .catch((e: unknown) => {
+        this.failedPipelines.add(pk);
         console.error('[gpu] pipeline creation failed', prog.source.key, e);
       })
       .finally(() => bucket.delete(pk));
@@ -1178,7 +1240,7 @@ export class Renderer {
     const sig = prog.declKey;
     let slot = st.slots.get(sig);
     if (!slot) {
-      slot = { ubo: new UniformBuffer(this.device, prog.uniformLayout, `mat:${m.name}`), bindGroup: null, bindKey: '', frame: -1 };
+      slot = { ubo: new UniformBuffer(this.device, prog.uniformLayout, `mat:${m.name}`), bindGroups: new Map(), lastKey: '', lastBindGroup: null, frame: -1 };
       st.slots.set(sig, slot);
     }
     if (slot.frame !== this.frameId) {
@@ -1190,9 +1252,10 @@ export class Renderer {
     const slots = st.textures.get(prog) ?? prog.source.textures;
     const nSlots = slots.length;
     if (nSlots === 0) {
-      if (slot.bindGroup && slot.bindKey === '0') return slot.bindGroup;
+      if (slot.lastBindGroup && slot.lastKey === '0') return slot.lastBindGroup;
+      let bg: GPUBindGroup;
       try {
-        slot.bindGroup = this.device.createBindGroup({
+        bg = this.device.createBindGroup({
           label: `mat:${m.name}`,
           layout: prog.materialLayout,
           entries: [{ binding: 0, resource: { buffer: slot.ubo.buffer } }],
@@ -1201,8 +1264,9 @@ export class Renderer {
         console.error('[gpu] material bind group failed', m.name, e);
         return null;
       }
-      slot.bindKey = '0';
-      return slot.bindGroup;
+      slot.lastKey = '0';
+      slot.lastBindGroup = bg;
+      return bg;
     }
     const bound = this._boundScratch;
     bound.length = nSlots;
@@ -1215,7 +1279,13 @@ export class Renderer {
       const part = b ? b.key : `ph${s.type}`;
       key = i === 0 ? part : `${key},${part}`;
     }
-    if (slot.bindGroup && slot.bindKey === key) return slot.bindGroup;
+    if (slot.lastBindGroup && slot.lastKey === key) return slot.lastBindGroup;
+    const cached = slot.bindGroups.get(key);
+    if (cached) {
+      slot.lastKey = key;
+      slot.lastBindGroup = cached;
+      return cached;
+    }
     const entries: GPUBindGroupEntry[] = [{ binding: 0, resource: { buffer: slot.ubo.buffer } }];
     for (let i = 0; i < nSlots; i++) {
       const t = prog.source.textures[i];
@@ -1229,14 +1299,18 @@ export class Renderer {
         resource: b && filterable && !depth ? b.sampler : this.resources.sampler({ minFilter: 'nearest', magFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' }),
       });
     }
+    let bg: GPUBindGroup;
     try {
-      slot.bindGroup = this.device.createBindGroup({ label: `mat:${m.name}`, layout: prog.materialLayout, entries });
+      bg = this.device.createBindGroup({ label: `mat:${m.name}`, layout: prog.materialLayout, entries });
     } catch (e) {
       console.error('[gpu] material bind group failed', m.name, e);
       return null;
     }
-    slot.bindKey = key;
-    return slot.bindGroup;
+    if (slot.bindGroups.size >= 4) slot.bindGroups.clear();
+    slot.bindGroups.set(key, bg);
+    slot.lastKey = key;
+    slot.lastBindGroup = bg;
+    return bg;
   }
 
   private frameUniformBuffer(): GPUBuffer {
@@ -1318,9 +1392,24 @@ export class Renderer {
     pass.setBindGroup(0, frameBG);
     let lastPipe: GPURenderPipeline | null = null;
     let lastMatBG: GPUBindGroup | null = null;
+    let lastMat: Material | null = null;
+    let lastProg: ProgramEntry | null = null;
+    let lastObjPage = -1;
+    let lastObjOffset = -1;
+    let lastGeom: DrawItem['geometry'] | null = null;
+    let lastBinding: GeometryBinding | null = null;
+    let lastVertexCount = 0;
+    let lastIdxBuf: GPUBuffer | null = null;
     const res = this.resources;
-    for (const it of items) {
-      const matBG = this.materialBindGroup(it);
+    for (let idx = 0; idx < items.length; idx++) {
+      const it = items[idx];
+      let matBG: GPUBindGroup | null = lastMatBG;
+      if (it.material !== lastMat || it.program !== lastProg) {
+        matBG = this.materialBindGroup(it);
+        if (!matBG) continue;
+        lastMat = it.material;
+        lastProg = it.program;
+      }
       if (!matBG) continue;
       if (it.pipeline !== lastPipe) {
         pass.setPipeline(it.pipeline);
@@ -1330,37 +1419,51 @@ export class Renderer {
         pass.setBindGroup(1, matBG);
         lastMatBG = matBG;
       }
-      const page = this.pages[it.block.page];
-      pass.setBindGroup(2, page.bindGroup!, [it.block.offset]);
-      // vertex buffers
-      const srcs = it.binding.sources;
-      let vertexCount = Infinity;
-      for (let i = 0; i < srcs.length; i++) {
-        const s = srcs[i];
-        if (s.kind === 'attr') {
-          const e = res.attributeBuffer(s.attr);
-          pass.setVertexBuffer(i, e.buffer);
-          if (!s.attr.isInstancedBufferAttribute) vertexCount = Math.min(vertexCount, s.attr.count);
-        } else if (s.kind === 'inter') {
-          const e = res.interleavedBuffer(s.buffer);
-          pass.setVertexBuffer(i, e.buffer);
-          if (!s.buffer.isInstancedInterleavedBuffer) vertexCount = Math.min(vertexCount, s.buffer.count);
-        } else pass.setVertexBuffer(i, res.zeroBuffer);
+      if (it.block.page !== lastObjPage || it.block.offset !== lastObjOffset) {
+        const page = this.pages[it.block.page];
+        pass.setBindGroup(2, page.bindGroup!, [it.block.offset]);
+        lastObjPage = it.block.page;
+        lastObjOffset = it.block.offset;
       }
+      // vertex buffers (deduplicated across consecutive draws sharing the same geometry/binding, e.g. multi-group meshes)
       const g = it.geometry;
-      const dr = g.drawRange ?? { start: 0, count: Infinity };
+      let vertexCount = lastVertexCount;
+      if (g !== lastGeom || it.binding !== lastBinding) {
+        const srcs = it.binding.sources;
+        vertexCount = Infinity;
+        for (let i = 0; i < srcs.length; i++) {
+          const s = srcs[i];
+          if (s.kind === 'attr') {
+            const e = res.attributeBuffer(s.attr);
+            pass.setVertexBuffer(i, e.buffer);
+            if (!s.attr.isInstancedBufferAttribute) vertexCount = Math.min(vertexCount, s.attr.count);
+          } else if (s.kind === 'inter') {
+            const e = res.interleavedBuffer(s.buffer);
+            pass.setVertexBuffer(i, e.buffer);
+            if (!s.buffer.isInstancedInterleavedBuffer) vertexCount = Math.min(vertexCount, s.buffer.count);
+          } else pass.setVertexBuffer(i, res.zeroBuffer);
+        }
+        lastGeom = g;
+        lastBinding = it.binding;
+        lastVertexCount = vertexCount;
+      }
+      const dr = g.drawRange;
       const index = g.index;
-      let start = dr.start;
-      let count = dr.count;
+      let start = dr ? dr.start : 0;
+      let count = dr ? dr.count : Infinity;
       if (it.group) {
+        const drEnd = dr ? dr.start + dr.count : Infinity;
         start = Math.max(start, it.group.start);
-        count = Math.min(count, it.group.start + it.group.count - start, dr.start + dr.count - start);
+        count = Math.min(count, it.group.start + it.group.count - start, drEnd - start);
       }
       if (index) {
         count = Math.min(count, index.count - start);
         if (count <= 0) continue;
         const ib = res.indexBuffer(index);
-        pass.setIndexBuffer(ib.buffer, ib.format);
+        if (ib.buffer !== lastIdxBuf) {
+          pass.setIndexBuffer(ib.buffer, ib.format);
+          lastIdxBuf = ib.buffer;
+        }
         pass.drawIndexed(count, it.instanceCount, start, 0, 0);
       } else {
         if (!Number.isFinite(vertexCount)) vertexCount = 0;
@@ -1381,6 +1484,7 @@ export class Renderer {
     lights: { sun: DirectionalLight | null; points: PointLight[]; hemi: { sky: Color; ground: Color }; ambient: Color },
     opts: RenderOptions,
     camPos: Vector3,
+    viewProj: Matrix4,
     useAO = false,
   ): void {
     const fd = this.frameData;
@@ -1388,11 +1492,10 @@ export class Renderer {
     const cam = camera as Camera & { near: number; far: number; isOrthographicCamera?: boolean };
     writeMat(fd, F.view, camera.matrixWorldInverse);
     writeMat(fd, F.proj, camera.projectionMatrix);
-    _m.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-    writeMat(fd, F.viewProj, _m);
+    writeMat(fd, F.viewProj, viewProj);
     writeMat(fd, F.invView, camera.matrixWorld);
     writeMat(fd, F.invProj, camera.projectionMatrixInverse);
-    _m2.copy(_m).invert();
+    _m2.copy(viewProj).invert();
     writeMat(fd, F.invViewProj, _m2);
     // with AO the previous matrix is the one the AO history was rendered with (other views may render in between)
     const aoLive = useAO && this.ssao.valid && this.frameId - this.aoFrame <= 2;
@@ -1420,8 +1523,10 @@ export class Renderer {
     fd[F.params + 3] = this.frameId;
     const sun = lights.sun;
     if (sun) {
-      sun.updateMatrixWorld();
-      sun.target.updateMatrixWorld();
+      if (!opts.skipWorldUpdate) {
+        sun.updateMatrixWorld();
+        sun.target.updateMatrixWorld();
+      }
       _v.setFromMatrixPosition(sun.matrixWorld).sub(_v2.setFromMatrixPosition(sun.target.matrixWorld)).normalize();
       fd[F.sunDir] = _v.x;
       fd[F.sunDir + 1] = _v.y;
@@ -1451,7 +1556,10 @@ export class Renderer {
     const sh = this.shadowState;
     if (sh.valid) {
       for (let i = 0; i < sh.count; i++) writeMat(fd, F.cascades + i * 16, sh.matrices[i]);
-      for (let i = 0; i < 4; i++) fd[F.cascadeSplits + i] = sh.splits[i] || 0;
+      for (let i = 0; i < 4; i++) {
+        fd[F.cascadeSplits + i] = sh.splits[i] || 0;
+        fd[F.cascadeTexels + i] = sh.texelWorlds[i] || 0;
+      }
       fd[F.shadowParams] = this.shadows.bias;
       fd[F.shadowParams + 1] = this.shadows.normalBias;
       fd[F.shadowParams + 2] = sh.texel;
@@ -1483,14 +1591,17 @@ export class Renderer {
 
   // ───────────────────────────────────────── scene copies
 
-  private ensureSceneCopies(w: number, h: number): void {
-    if (this.sceneColor && this.sceneColor.width === w && this.sceneColor.height === h) return;
-    this.sceneColor?.destroy();
-    this.sceneDepth?.destroy();
-    this.sceneColor = this.device.createTexture({ label: 'sceneColor', size: [w, h], format: SCENE_COLOR_FORMAT, usage: TextureUsage.TEXTURE_BINDING | TextureUsage.COPY_DST });
-    this.sceneColorView = this.sceneColor.createView();
-    this.sceneDepth = this.device.createTexture({ label: 'sceneDepth', size: [w, h], format: 'r32float', usage: TextureUsage.TEXTURE_BINDING | TextureUsage.RENDER_ATTACHMENT });
-    this.sceneDepthView = this.sceneDepth.createView();
+  private ensureSceneCopies(w: number, h: number, needColor: boolean): void {
+    if (!this.sceneDepth || this.sceneDepth.width !== w || this.sceneDepth.height !== h) {
+      this.sceneDepth?.destroy();
+      this.sceneDepth = this.device.createTexture({ label: 'sceneDepth', size: [w, h], format: 'r32float', usage: TextureUsage.TEXTURE_BINDING | TextureUsage.RENDER_ATTACHMENT });
+      this.sceneDepthView = this.sceneDepth.createView();
+    }
+    if (needColor && (!this.sceneColor || this.sceneColor.width !== w || this.sceneColor.height !== h)) {
+      this.sceneColor?.destroy();
+      this.sceneColor = this.device.createTexture({ label: 'sceneColor', size: [w, h], format: SCENE_COLOR_FORMAT, usage: TextureUsage.TEXTURE_BINDING | TextureUsage.COPY_DST });
+      this.sceneColorView = this.sceneColor.createView();
+    }
   }
 
   private depthCopyDesc(samples: number): GPURenderPipelineDescriptor {
@@ -1662,9 +1773,12 @@ export class Renderer {
   }
 
   /** Fill the mip chain of a render target's color attachments (rendered with mipmaps: true). */
-  generateMipmaps(target: RenderTarget): void {
+  generateMipmaps(target: RenderTarget, opts?: { baseLayer?: number; layers?: number; maxLevels?: number }): void {
     target.ensure(this.device);
-    target.gpuColor.forEach((t, i) => this.resources.generateMips(t, target.formats[i], 0, target.dimension === '3d' ? 1 : target.depthOrLayers, this.encoder));
+    const base = opts?.baseLayer ?? 0;
+    const layers = opts?.layers ?? (target.dimension === '3d' ? 1 : target.depthOrLayers);
+    const maxLevels = opts?.maxLevels;
+    target.gpuColor.forEach((t, i) => this.resources.generateMips(t, target.formats[i], base, layers, this.encoder, maxLevels));
   }
 
   onDeviceLost(cb: () => void): void {
@@ -1688,6 +1802,7 @@ export class Renderer {
     this.envUBO.destroy();
     this.pages = [];
     this.frameUBOs = [];
+    this.failedPipelines.clear();
   }
 }
 

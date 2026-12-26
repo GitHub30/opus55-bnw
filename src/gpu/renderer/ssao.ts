@@ -32,7 +32,7 @@ export interface AOSettings {
   debug?: boolean;
 }
 
-const AO_FORMAT: GPUTextureFormat = 'rg16float';
+const AO_FORMAT: GPUTextureFormat = 'rgba16float';
 
 const COMMON_WGSL = /* wgsl */ `
 ${FRAME_STRUCT_WGSL}
@@ -52,25 +52,45 @@ struct AOParams {
 
 const AO_WGSL = /* wgsl */ `
 ${COMMON_WGSL}
-const TAPS: i32 = 12;
-const SPIRAL_TURNS: f32 = 7.0;
+const SLICES: i32 = 3;
+const STEPS: i32 = 2;
+const PI: f32 = 3.141592653589793;
+const HALF_PI: f32 = 1.5707963267948966;
 const FAR_DEPTH: f32 = 60000.0;
 
+/** Analytical perspective unprojection (2 muls + 1 div instead of mat4 * vec4), with ortho fallback. */
 fn viewPos(px: vec2i) -> vec3f {
   let full = vec2i(frame.viewport.xy);
   let c = clamp(px, vec2i(0), full - 1);
   let d = textureLoad(src, c, 0).r;
   let uv = (vec2f(c) + 0.5) * frame.viewport.zw;
-  let ndc = vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
-  let v = frame.invProj * ndc;
-  return v.xyz / v.w;
+  let ndcXY = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  if (frame.ambientGround.w > 0.5) {
+    let v = frame.invProj * vec4f(ndcXY, d, 1.0);
+    return v.xyz / v.w;
+  }
+  let z = frame.proj[3][2] / max(d + frame.proj[2][2], 1e-7);
+  return vec3f(ndcXY.x * z / frame.proj[0][0], ndcXY.y * z / frame.proj[1][1], -z);
+}
+
+fn linearZAt(px: vec2i) -> f32 {
+  let full = vec2i(frame.viewport.xy);
+  let c = clamp(px, vec2i(0), full - 1);
+  let d = textureLoad(src, c, 0).r;
+  if (d <= 0.0) { return FAR_DEPTH; }
+  if (frame.ambientGround.w > 0.5) {
+    let n = frame.cameraDir.w;
+    let f = frame.params.x;
+    return f - d * (f - n);
+  }
+  return frame.proj[3][2] / max(d + frame.proj[2][2], 1e-7);
 }
 
 @fragment fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
   let full = vec2i(frame.viewport.xy);
   let px = min(vec2i(fc.xy) * 2, full - 1);
   let d = textureLoad(src, px, 0).r;
-  if (d <= 0.0) { return vec4f(1.0, FAR_DEPTH, 0.0, 1.0); }
+  if (d <= 0.0) { return vec4f(1.0, FAR_DEPTH, 1.0, 1.0); }
   let C = viewPos(px);
   let z = -C.z;
   // normal from the flatter neighbour on each axis (avoids smearing across silhouettes)
@@ -81,60 +101,143 @@ fn viewPos(px: vec2i) -> vec3f {
   let dx = select(C - l, r - C, abs(r.z - C.z) < abs(C.z - l.z));
   let dy = select(C - u, dn - C, abs(dn.z - C.z) < abs(C.z - u.z));
   var n = normalize(cross(dy, dx));
-  if (dot(n, -C) < 0.0) { n = -n; }
+  let V = normalize(-C);
+  if (dot(n, V) < 0.0) { n = -n; }
 
   let radius = P.a.x;
   let isOrtho = frame.ambientGround.w > 0.5;
-  // projected radius in full-res pixels
   let pxPerUnit = select(frame.proj[1][1] * 0.5 * frame.viewport.y / max(z, 1e-3), frame.proj[1][1] * 0.5 * frame.viewport.y, isOrtho);
   let sr = min(radius * pxPerUnit, P.a.w);
-  if (sr < 1.5) { return vec4f(1.0, z, 0.0, 1.0); }
+  let ign1 = fract(52.9829189 * fract(dot(fc.xy, vec2f(0.06711056, 0.00583715))));
+  let ign2 = fract(52.9829189 * fract(dot(fc.xy + vec2f(19.7, 37.3), vec2f(0.06711056, 0.00583715))));
 
-  // interleaved gradient noise rotates the spiral per pixel; the blur removes the pattern
-  let ign = fract(52.9829189 * fract(dot(fc.xy, vec2f(0.06711056, 0.00583715))));
-  let phi = ign * 6.2831853;
-  let r2 = radius * radius;
-  let bias = P.a.z * (1.0 + z * 0.01);
-  var occ = 0.0;
-  for (var i = 0; i < TAPS; i++) {
-    let alpha = (f32(i) + 0.5) / f32(TAPS);
-    let ang = alpha * SPIRAL_TURNS * 6.2831853 + phi;
-    let off = vec2f(cos(ang), sin(ang)) * (alpha * sr);
-    let Q = viewPos(px + vec2i(round(off)));
-    let v = Q - C;
-    let vv = dot(v, v);
-    let vn = dot(v, n);
-    let fall = max(r2 - vv, 0.0) / r2;
-    // Smooth depth-range thickness check suppresses dark halos around thin ship masts, guns, and aircraft wings
-    let rangeCheck = smoothstep(0.0, 1.0, radius / max(abs(v.z), 1e-4));
-    occ += fall * fall * rangeCheck * max((vn - bias) / sqrt(vv + 1e-4 * r2), 0.0);
+  // ── 1) Horizon-Based GTAO (3 IGN-rotated slices × 2 sides × 2 steps = 12 taps)
+  var vis = 1.0;
+  if (sr >= 1.5) {
+    let invR = 1.0 / max(radius, 1e-4);
+    let thickness = max(radius * 1.15, 0.25 + z * 0.006);
+    var sumVis = 0.0;
+    for (var s = 0; s < SLICES; s++) {
+      let phi = (f32(s) + ign1) * (PI / f32(SLICES));
+      let dir2 = vec2f(cos(phi), sin(phi));
+      // Slice plane basis in view space (view-aligned tangent along screen direction)
+      let dirV = vec3f(dir2.x, -dir2.y, 0.0);
+      let orthoDir = dirV - dot(dirV, V) * V;
+      let axis = normalize(cross(V, orthoDir));
+      let projN = n - axis * dot(n, axis);
+      let projLen = length(projN);
+      if (projLen < 1e-4) {
+        sumVis += 1.0;
+        continue;
+      }
+      let cosN = clamp(dot(projN, V) / projLen, -1.0, 1.0);
+      let signN = select(-1.0, 1.0, dot(orthoDir, projN) >= 0.0);
+      let nAngle = signN * acos(cosN);
+      let sinN = sin(nAngle);
+
+      // Integrate both +dir and -dir horizons with thin-object falloff so masts/barrels never halo
+      var cosH1 = -1.0;
+      var cosH2 = -1.0;
+      for (var st = 0; st < STEPS; st++) {
+        let frac = (f32(st) + 0.35 + 0.55 * ign2) / f32(STEPS);
+        let distPx = max(1.5, frac * frac * sr);
+        let stepOff = vec2i(round(dir2 * distPx));
+
+        let q1 = viewPos(px + stepOff) - C;
+        let len1 = length(q1);
+        if (len1 > 1e-4) {
+          let h1 = dot(q1, V) / len1;
+          let fall1 = clamp(1.0 - len1 * invR, 0.0, 1.0) * smoothstep(thickness * 2.2, thickness * 0.45, abs(q1.z));
+          cosH1 = max(cosH1, mix(-1.0, h1, fall1));
+        }
+
+        let q2 = viewPos(px - stepOff) - C;
+        let len2 = length(q2);
+        if (len2 > 1e-4) {
+          let h2 = dot(q2, V) / len2;
+          let fall2 = clamp(1.0 - len2 * invR, 0.0, 1.0) * smoothstep(thickness * 2.2, thickness * 0.45, abs(q2.z));
+          cosH2 = max(cosH2, mix(-1.0, h2, fall2));
+        }
+      }
+      let h1 = nAngle + max(-acos(clamp(cosH2, -1.0, 1.0)) - nAngle, -HALF_PI);
+      let h2 = nAngle + min(acos(clamp(cosH1, -1.0, 1.0)) - nAngle, HALF_PI);
+      let arc1 = 0.25 * (-cos(2.0 * h1 - nAngle) + cosN + 2.0 * h1 * sinN);
+      let arc2 = 0.25 * (-cos(2.0 * h2 - nAngle) + cosN + 2.0 * h2 * sinN);
+      sumVis += projLen * clamp(arc1 + arc2, 0.0, 1.0);
+    }
+    let rawVis = clamp(sumVis / f32(SLICES), 0.0, 1.0);
+    // Calibrate contrast with settings.intensity (default 2.5 → exponent ~1.25)
+    vis = pow(rawVis, clamp(P.a.y * 0.5, 0.4, 2.5));
   }
-  let vis = clamp(1.0 - occ * P.a.y * (2.0 / f32(TAPS)), 0.0, 1.0);
-  return vec4f(vis, z, 0.0, 1.0);
+
+  // ── 2) Zero-extra-fetch Screen-Space Sun Contact Shadows (packed in .b)
+  // Eliminates shadow-map Peter-Panning on gun barrels, radar masts, deck railings, hatches, and parapets.
+  var contact = 1.0;
+  if (frame.sunDir.w > 0.5 && !isOrtho && z < 260.0) {
+    let sunV = normalize((frame.view * vec4f(frame.sunDir.xyz, 0.0)).xyz);
+    let ndl = dot(n, sunV);
+    if (ndl > 0.03) {
+      let rayLen = clamp(z * 0.013, 0.28, 2.1);
+      let biasV = clamp(z * 0.0018, 0.02, 0.22);
+      let maxThick = clamp(z * 0.0055, 0.08, 0.85);
+      let origin = C + n * biasV;
+      var occ = 0.0;
+      for (var k = 0; k < 6; k++) {
+        let t = (f32(k) + 0.3 + 0.65 * ign2) / 6.0;
+        let sampleV = origin + sunV * (rayLen * t);
+        if (sampleV.z >= -0.1) { break; }
+        let clip = frame.proj * vec4f(sampleV, 1.0);
+        let suv = vec2f(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+        if (any(suv < vec2f(0.01)) || any(suv > vec2f(0.99))) { break; }
+        let spx = vec2i(suv * frame.viewport.xy);
+        let zBuf = linearZAt(spx);
+        let diff = (-sampleV.z) - zBuf;
+        if (diff > biasV * 0.8 && diff < maxThick) {
+          let edgeFade = smoothstep(maxThick, biasV, diff) * (1.0 - t * 0.45);
+          occ = max(occ, edgeFade);
+        }
+      }
+      let distFade = 1.0 - smoothstep(185.0, 260.0, z);
+      contact = 1.0 - occ * distFade * 0.82;
+    }
+  }
+  return vec4f(vis, z, contact, 1.0);
 }
 `;
 
 const BLUR_WGSL = /* wgsl */ `
 ${COMMON_WGSL}
+const GAUSS = array<f32, 4>(0.1846, 0.1452, 0.0974, 0.0558);
+const GAUSS_CS = array<f32, 4>(0.16, 0.07, 0.02, 0.0);
+
 @fragment fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
   let size = vec2i(P.b.xy);
   let c = vec2i(fc.xy);
-  let center = textureLoad(src, c, 0).xy;
+  let center = textureLoad(src, c, 0).xyz;
   let z = center.y;
   let stepv = vec2i(P.b.zw);
-  var sum = center.x * 0.2;
-  var wsum = 0.2;
-  // 9-tap gaussian weights (sigma ~ 2.5 texels) times tight bilateral depth similarity
+  var sumAO = center.x * 0.2;
+  var wAO = 0.2;
+  var sumCS = center.z * 0.5;
+  var wCS = 0.5;
+  let invTol = 1.0 / max(z * 0.022, 1e-3);
   for (var k = 1; k <= 4; k++) {
-    let g = exp(-f32(k * k) / 12.5) * 0.2;
+    let g = GAUSS[k - 1];
+    let gc = GAUSS_CS[k - 1];
     for (var s = -1; s <= 1; s += 2) {
-      let t = textureLoad(src, clamp(c + stepv * (k * s), vec2i(0), size - 1), 0).xy;
-      let w = g * max(0.0, 1.0 - abs(t.y - z) / max(z * 0.022, 1e-3));
-      sum += t.x * w;
-      wsum += w;
+      let t = textureLoad(src, clamp(c + stepv * (k * s), vec2i(0), size - 1), 0).xyz;
+      let bil = max(0.0, 1.0 - abs(t.y - z) * invTol);
+      let w = g * bil;
+      sumAO += t.x * w;
+      wAO += w;
+      if (gc > 0.0) {
+        let wc = gc * bil;
+        sumCS += t.z * wc;
+        wCS += wc;
+      }
     }
   }
-  return vec4f(sum / wsum, z, 0.0, 1.0);
+  return vec4f(sumAO / wAO, z, sumCS / wCS, 1.0);
 }
 `;
 
@@ -150,6 +253,7 @@ export class SSAO {
   private warmJob: Promise<void> | null = null;
   private params: GPUBuffer[];
   private scratch = new Float32Array(8);
+  private lastParamKey = '';
   private raw: GPUTexture | null = null;
   private tmp: GPUTexture | null = null;
   private history: GPUTexture | null = null;
@@ -254,7 +358,7 @@ export class SSAO {
     this.valid = false;
   }
 
-  /** Compute this frame's occlusion from `sceneDepth` (full-res r32float) into the history texture. */
+  /** Compute this frame's occlusion and sun contact shadows from `sceneDepth` (full-res r32float) into history. */
   run(encoder: GPUCommandEncoder, frameUBO: GPUBuffer, sceneDepth: GPUTexture): void {
     this.ensurePipes();
     for (const t of this.trash) t.destroy();
@@ -267,23 +371,27 @@ export class SSAO {
       this.depthView = sceneDepth.createView();
     }
     const s = this.settings;
-    const q = this.device.queue;
-    const buf = this.scratch;
-    buf[0] = s.radius;
-    buf[1] = s.intensity;
-    buf[2] = s.bias;
-    buf[3] = s.maxPixels;
-    buf[4] = w;
-    buf[5] = h;
-    buf[6] = 0;
-    buf[7] = 0;
-    q.writeBuffer(this.params[0], 0, buf.buffer, 0, 32);
-    buf[6] = 1;
-    buf[7] = 0;
-    q.writeBuffer(this.params[1], 0, buf.buffer, 0, 32);
-    buf[6] = 0;
-    buf[7] = 1;
-    q.writeBuffer(this.params[2], 0, buf.buffer, 0, 32);
+    const pKey = `${s.radius}|${s.intensity}|${s.bias}|${s.maxPixels}|${w}|${h}`;
+    if (pKey !== this.lastParamKey) {
+      this.lastParamKey = pKey;
+      const q = this.device.queue;
+      const buf = this.scratch;
+      buf[0] = s.radius;
+      buf[1] = s.intensity;
+      buf[2] = s.bias;
+      buf[3] = s.maxPixels;
+      buf[4] = w;
+      buf[5] = h;
+      buf[6] = 0;
+      buf[7] = 0;
+      q.writeBuffer(this.params[0], 0, buf.buffer, 0, 32);
+      buf[6] = 1;
+      buf[7] = 0;
+      q.writeBuffer(this.params[1], 0, buf.buffer, 0, 32);
+      buf[6] = 0;
+      buf[7] = 1;
+      q.writeBuffer(this.params[2], 0, buf.buffer, 0, 32);
+    }
 
     let bgs = this.bgCache.get(frameUBO);
     if (!bgs || bgs.depth !== sceneDepth || bgs.raw !== this.raw) {
@@ -307,7 +415,7 @@ export class SSAO {
     }
 
     const pass = (pipe: GPURenderPipeline, bg: GPUBindGroup, outView: GPUTextureView, label: string): void => {
-      const p = encoder.beginRenderPass({ label, colorAttachments: [{ view: outView, loadOp: 'clear', storeOp: 'store', clearValue: [1, 0, 0, 1] }] });
+      const p = encoder.beginRenderPass({ label, colorAttachments: [{ view: outView, loadOp: 'clear', storeOp: 'store', clearValue: [1, 0, 1, 1] }] });
       p.setPipeline(pipe);
       p.setBindGroup(0, bg);
       p.draw(3);

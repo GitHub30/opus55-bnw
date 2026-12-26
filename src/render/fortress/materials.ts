@@ -190,15 +190,13 @@ out.m2 = normalize(model[2].xyz);
 `;
 
 const FRAG = /* wgsl */ `
+#ifndef SHADOW_PASS
 {
   let fN = normalize(in.triNrm);
   var fHgt = 0.5;
   var fCav = 1.0;
   var fRoughK = 1.0;
   var fRust = 0.0;
-  // specular anti-aliasing term of the interpolated normal (roughness is rebuilt below)
-  let fdn = max(abs(dpdx(s.geomNormal)), abs(dpdy(s.geomNormal)));
-  let fGeoRough = max(max(fdn.x, fdn.y), fdn.z);
 #ifdef FORT_TRI
   let fTp = in.triPos * material.fScale;
   var fBw = pow(abs(fN), vec3f(4.0));
@@ -209,13 +207,20 @@ const FRAG = /* wgsl */ `
   let fBZ = textureSample(tFB, tFB_s, fTp.xy);
   let fB = fBX * fBw.x + fBY * fBw.y + fBZ * fBw.z;
 #ifdef FORT_DETAIL
-  // close-range detail: the same surface at ~4.7x frequency, rotated/offset so it never aligns
+  // close-range detail: compute derivatives in uniform control flow, then skip 3 triplanar fetches beyond fDetail.y
   let fDp = vec3f(fTp.z * 0.8 - fTp.x * 0.6, fTp.y, fTp.x * 0.8 + fTp.z * 0.6) * material.fDetail.x + vec3f(0.37, 0.61, 0.13);
-  let fDX = textureSample(tFB, tFB_s, fDp.zy);
-  let fDY = textureSample(tFB, tFB_s, fDp.xz);
-  let fDZ = textureSample(tFB, tFB_s, fDp.xy);
+  let dFdpX = dpdx(fDp);
+  let dFdpY = dpdy(fDp);
   let fDist = distance(frame.cameraPos.xyz, in.worldPos);
   let fDk = (1.0 - smoothstep(material.fDetail.y * 0.35, material.fDetail.y, fDist)) * material.fDetail.z;
+  var fDX = vec4f(0.5, 0.5, 0.5, 1.0);
+  var fDY = vec4f(0.5, 0.5, 0.5, 1.0);
+  var fDZ = vec4f(0.5, 0.5, 0.5, 1.0);
+  if (fDk > 0.002) {
+    fDX = textureSampleGrad(tFB, tFB_s, fDp.zy, dFdpX.zy, dFdpY.zy);
+    fDY = textureSampleGrad(tFB, tFB_s, fDp.xz, dFdpX.xz, dFdpY.xz);
+    fDZ = textureSampleGrad(tFB, tFB_s, fDp.xy, dFdpX.xy, dFdpY.xy);
+  }
 #endif
 #ifdef FORT_METAL
   s.albedo *= mix(vec3f(1.0), fA.rgb * 2.0, 0.6);
@@ -226,7 +231,9 @@ const FRAG = /* wgsl */ `
   fHgt = fA.a;
   fCav = fB.a;
 #ifdef FORT_DETAIL
-  fCav *= mix(1.0, (fDX.a * fBw.x + fDY.a * fBw.y + fDZ.a * fBw.z) * 1.15, 0.5 * fDk);
+  if (fDk > 0.002) {
+    fCav *= mix(1.0, (fDX.a * fBw.x + fDY.a * fBw.y + fDZ.a * fBw.z) * 1.15, 0.5 * fDk);
+  }
 #endif
 #endif
   fRoughK = fB.b * 2.0;
@@ -247,7 +254,7 @@ const FRAG = /* wgsl */ `
   var fWetR = 0.0;
 #ifdef FORT_MARINE
   {
-    let my = in.worldPos.y + (fHgt - 0.5) * 1.4;
+    let my = in.worldPos.y - envWaterHeight(in.worldPos.xz) + (fHgt - 0.5) * 1.4;
     let sub = smoothstep(0.1, -1.3, my);
     let tidal = smoothstep(2.4, 1.3, my) * smoothstep(-1.0, 0.3, my);
     let wet = smoothstep(3.4, 0.4, my);
@@ -256,9 +263,11 @@ const FRAG = /* wgsl */ `
     let weed = mix(vec3f(0.13, 0.14, 0.06), vec3f(0.3, 0.27, 0.18), smoothstep(0.35, 0.75, fHgt));
     s.albedo = mix(s.albedo, weed, sub * 0.78);
     // pale salt crust just above the splash line: dried spray collecting in the pores and run-off streaks
-    let saltN = fortVN(in.worldPos * vec3f(0.55, 0.11, 0.55)) * 0.65 + fortVN(in.worldPos * 2.3) * 0.35;
-    let salt = smoothstep(2.6, 4.0, my) * smoothstep(8.0, 4.4, my) * smoothstep(0.5, 0.78, saltN + (1.0 - fCav) * 0.5 + (0.5 - fHgt) * 0.4);
-    s.albedo = mix(s.albedo, vec3f(0.5, 0.49, 0.46), salt * 0.3);
+    if (my > 2.5 && my < 8.1) {
+      let saltN = fortVN(in.worldPos * vec3f(0.55, 0.11, 0.55)) * 0.65 + fortVN(in.worldPos * 2.3) * 0.35;
+      let salt = smoothstep(2.6, 4.0, my) * smoothstep(8.0, 4.4, my) * smoothstep(0.5, 0.78, saltN + (1.0 - fCav) * 0.5 + (0.5 - fHgt) * 0.4);
+      s.albedo = mix(s.albedo, vec3f(0.5, 0.49, 0.46), salt * 0.3);
+    }
 #ifdef FORT_METAL
     // rust blooms on marine steel: the rust/chip mask grows toward the splash zone and with damage
     let rz = smoothstep(6.0, 1.2, my) * (1.0 - sub);
@@ -270,19 +279,30 @@ const FRAG = /* wgsl */ `
     fWetR = wet * (1.0 - sub);
   }
 #endif
+  // storm/rain wetness on exposed upward-facing concrete, rock & steel
+  let fRain = envWetness() * smoothstep(-0.15, 0.65, s.geomNormal.y) * smoothstep(0.0, 1.0, in.worldPos.y);
+  if (fRain > 0.01) {
+    s.albedo *= 1.0 - 0.28 * fRain * (1.0 - s.metalness * 0.6);
+    fWetR = max(fWetR, fRain * 0.75);
+  }
   let fSc = fortScorch(in.worldPos, fHgt);
   s.albedo *= 1.0 - material.uDamage * 0.18;
   s.albedo = mix(s.albedo, vec3f(0.02, 0.018, 0.016), fSc * 0.94);
 
-  // roughness: base × texture, wet film, grass, soot
+  // roughness: base × texture, wet film, grass, soot (specular AA runs once in surface.ts after EXT_FRAGMENT)
   var fr = material.params.x * fRoughK;
   fr = mix(fr, 0.22, fWetR * 0.85);
 #ifdef FORT_ROCK
   fr = mix(fr, 0.93, fGm);
 #endif
   fr = mix(fr, 0.97, fSc);
-  fr = clamp(fr, 0.04, 1.0);
-  s.roughness = min(max(fr, 0.0525) + fGeoRough, 1.0);
+  s.roughness = clamp(fr, 0.045, 1.0);
+  // Glossy dielectric seawater / rain film on wet fortress concrete, rock, and steel
+  let fCoat = fWetR * (1.0 - fGm * 0.75) * (1.0 - fSc);
+  if (fCoat > 0.01) {
+    s.clearcoat = max(s.clearcoat, fCoat * 0.55);
+    s.clearcoatRoughness = mix(s.clearcoatRoughness, 0.08, fCoat * 0.85);
+  }
 
 #if defined(FORT_TRI) && !defined(FORT_NO_NMAP)
   {
@@ -328,6 +348,7 @@ const FRAG = /* wgsl */ `
     s.emissive += vec3f(1.0, 0.32, 0.06) * smoothstep(0.86, 1.0, fSc) * smoothstep(0.62, 0.68, fHgt) * fl * (material.uDamage - 0.55) * 6.0;
   }
 }
+#endif
 `;
 
 export interface TriOpts {
@@ -521,9 +542,9 @@ out.beamF = abs(dot(wn, normalize(frame.cameraPos.xyz - wp)));
 const BEAM_FRAG = /* wgsl */ `
 s.albedo *= in.beam * in.beamF * in.beamF * in.beamF;
 `;
-/** Additive light is attenuated by the haze (transmittance = envFog(1) − envFog(0)), never fogged toward the haze colour. */
+/** Additive light is attenuated by the haze (transmittance only), never fogged toward the haze colour. */
 const BEAM_OUT = /* wgsl */ `
-color *= max(envFog(vec3f(1.0), in.worldPos) - envFog(vec3f(0.0), in.worldPos), vec3f(0.0));
+color = envFogTransmit(color, in.worldPos);
 `;
 
 export function makeBeamMaterial(u: FortUniforms, name = 'fortress.beams'): BasicMaterial {

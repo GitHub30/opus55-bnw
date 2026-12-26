@@ -279,7 +279,6 @@ export class TerrainSystem {
   /** Scans the scene for new terrain meshes every ~30 frames; runs the queued work. */
   update(scene: Object3D): void {
     if (--this.scanCountdown <= 0) {
-      this.scanCountdown = 30;
       scene.traverse((o) => {
         const m = o as Mesh;
         if (!(m as unknown as { isMesh?: boolean }).isMesh || !m.geometry || !isTerrainMaterial(m.material)) return;
@@ -289,6 +288,7 @@ export class TerrainSystem {
         this.process(m);
         this.skyDirty = true;
       });
+      this.scanCountdown = this.tracked.size > 0 ? 300 : 30;
     }
     if (this.skyDirty) {
       this.skyDirty = false;

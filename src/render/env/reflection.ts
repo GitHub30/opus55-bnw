@@ -118,11 +118,13 @@ fn texel(in: FSIn) -> vec2i { return vec2i(in.uv * vec2f(textureDimensions(tColo
     this.invVP.value.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse).invert();
     this.camPos.value.set(cam.position.x, cam.position.y, cam.position.z, 0);
     this.plane.constant = -this.clipBias;
-    r.render(scene, cam, { target: this.raw, clipPlane: this.plane, filter, clearColor: _black, clearAlpha: 0, opaqueCopy: false });
+    // Skip shadow PCF & transparent particle re-render in rippled water reflections, and avoid redundant world update
+    r.render(scene, cam, { target: this.raw, clipPlane: this.plane, filter, clearColor: _black, clearAlpha: 0, opaqueCopy: false, shadows: false, transparent: false, skipWorldUpdate: true });
     const enc = r.encoder;
     this.resolveColor.render(this.target, { encoder: enc, layer: 0 });
     this.resolveDepth.render(this.target, { encoder: enc, layer: 1 });
-    r.generateMipmaps(this.target);
+    // Layer 1 (inverse depth) is sampled at mip 0 only; cap color mips to 6 levels (20 passes → 5 passes)
+    r.generateMipmaps(this.target, { baseLayer: 0, layers: 1, maxLevels: 6 });
     this.valid = true;
   }
 

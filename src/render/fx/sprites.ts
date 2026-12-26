@@ -113,10 +113,9 @@ struct SOut {
     em = mix(in.color.rgb, vec3f(1.0), aux * 0.7) * in.emit * (cov + aux * 1.5);
   }
   let occ = in.color.a * a;
-  let f0 = envFog(vec3f(0.0), in.wp);
-  let full = envFog(em * a, in.wp);
+  let fg = envFogParts(in.wp);
   // fog(em·a) − fog(0) = em·a·T; in-scatter only behind the occluding part
-  return vec4f(full - f0 + f0 * occ, occ);
+  return vec4f(em * a * fg.T + fg.S * occ, occ);
 }
 `;
 

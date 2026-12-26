@@ -59,6 +59,9 @@ export class FullscreenPass {
   private pipelines = new Map<string, GPURenderPipeline>();
   private ubo: UniformBuffer;
   private textures: ReturnType<typeof splitUniforms>['textures'];
+  private cachedBG: GPUBindGroup | null = null;
+  private cachedBGKey = '';
+  private boundScratch: (ReturnType<Resources['bindTexture']>)[] = [];
 
   constructor(
     readonly device: GPUDevice,
@@ -91,7 +94,7 @@ export class FullscreenPass {
   }
 
   private pipeline(formats: GPUTextureFormat[]): GPURenderPipeline {
-    const k = formats.join(',');
+    const k = formats.length === 1 ? formats[0] : formats.join(',');
     let p = this.pipelines.get(k);
     if (!p) {
       p = this.device.createRenderPipeline({
@@ -128,16 +131,41 @@ export class FullscreenPass {
     }
     this.ubo.setAll(this.uniforms as Record<string, { value: unknown }>);
     this.ubo.upload();
-    const entries: GPUBindGroupEntry[] = [{ binding: 0, resource: { buffer: this.ubo.buffer } }];
-    this.textures.forEach((t, i) => {
-      const tex = t.get();
-      const b = tex ? this.resources.bindTexture(tex) : null;
-      const depth = t.type === 'texture_depth_2d';
-      const filt = t.filterable !== false && !depth;
-      entries.push({ binding: 1 + i * 2, resource: b ? b.view : this.resources.placeholder(bindingToDimension(t.type), depth ? 'depth' : filt ? 'float' : 'unfilterable') });
-      entries.push({ binding: 2 + i * 2, resource: b && filt ? b.sampler : this.resources.sampler({ minFilter: 'nearest', magFilter: 'nearest' }) });
-    });
-    const bg = dev.createBindGroup({ layout: this.layout, entries });
+    const nTex = this.textures.length;
+    let bg = this.cachedBG;
+    if (nTex === 0) {
+      if (!bg) {
+        bg = dev.createBindGroup({ layout: this.layout, entries: [{ binding: 0, resource: { buffer: this.ubo.buffer } }] });
+        this.cachedBG = bg;
+        this.cachedBGKey = '0';
+      }
+    } else {
+      const bound = this.boundScratch;
+      bound.length = nTex;
+      let key = '';
+      for (let i = 0; i < nTex; i++) {
+        const t = this.textures[i];
+        const tex = t.get();
+        const b = tex ? this.resources.bindTexture(tex) : null;
+        bound[i] = b;
+        const part = b ? b.key : `ph${t.type}`;
+        key = i === 0 ? part : `${key},${part}`;
+      }
+      if (!bg || this.cachedBGKey !== key) {
+        const entries: GPUBindGroupEntry[] = [{ binding: 0, resource: { buffer: this.ubo.buffer } }];
+        for (let i = 0; i < nTex; i++) {
+          const t = this.textures[i];
+          const b = bound[i];
+          const depth = t.type === 'texture_depth_2d';
+          const filt = t.filterable !== false && !depth;
+          entries.push({ binding: 1 + i * 2, resource: b ? b.view : this.resources.placeholder(bindingToDimension(t.type), depth ? 'depth' : filt ? 'float' : 'unfilterable') });
+          entries.push({ binding: 2 + i * 2, resource: b && filt ? b.sampler : this.resources.sampler({ minFilter: 'nearest', magFilter: 'nearest' }) });
+        }
+        bg = dev.createBindGroup({ layout: this.layout, entries });
+        this.cachedBG = bg;
+        this.cachedBGKey = key;
+      }
+    }
     const pass = o.encoder.beginRenderPass({
       label: this.opts.name,
       colorAttachments: views.map((v) => ({
@@ -156,6 +184,8 @@ export class FullscreenPass {
   }
 
   dispose(): void {
+    this.cachedBG = null;
+    this.cachedBGKey = '';
     this.ubo.destroy();
   }
 }

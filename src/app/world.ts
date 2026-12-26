@@ -246,17 +246,25 @@ export class WorldView {
     v.throttle = u.alive ? 1 : Math.max(0, 1 - u.dying * 0.6);
 
     if (u.domain === 'surface') {
-      // ride the waves: average heights along the hull, damped by size
-      const half = size.len * 0.42;
-      const hb = env.waterHeight(u.x + half * u.facing, u.z);
-      const hs = env.waterHeight(u.x - half * u.facing, u.z);
-      const hm = env.waterHeight(u.x, u.z);
-      const hp = env.waterHeight(u.x, u.z - size.beam);
-      const hst = env.waterHeight(u.x, u.z + size.beam);
-      const inertia = Math.min(1, 6 / size.len);
-      let y = (hb + hs + hm * 2) / 4;
-      let pitch = Math.atan2(hb - hs, size.len * 0.84) * (0.6 + inertia * 0.4);
-      let roll = Math.atan2(hst - hp, size.beam * 2) * (0.35 + inertia * 0.35);
+      const rig = this.d.rig;
+      const inView = Math.abs(u.x - rig.x) <= rig.viewWidth * 0.65 + size.len;
+      let y: number;
+      let pitch = 0;
+      let roll = 0;
+      if (!inView) {
+        y = env.waterHeight(u.x, u.z);
+      } else {
+        // ride the waves: 3-point triangle (bow, stern, starboard beam) damped by hull length
+        const half = size.len * 0.42;
+        const hb = env.waterHeight(u.x + half * u.facing, u.z);
+        const hs = env.waterHeight(u.x - half * u.facing, u.z);
+        const hst = env.waterHeight(u.x, u.z + size.beam);
+        const hm = (hb + hs) * 0.5;
+        const inertia = Math.min(1, 6 / size.len);
+        y = hm;
+        pitch = Math.atan2(hb - hs, size.len * 0.84) * (0.6 + inertia * 0.4);
+        roll = Math.atan2(hst - hm, size.beam) * (0.35 + inertia * 0.35);
+      }
       if (!u.alive) {
         // sinking: the sim carries the hull down to the seabed; the waves let go of it as it floods
         const k = u.dying;
@@ -329,33 +337,42 @@ export class WorldView {
   }
 
   private unitEffects(u: UnitState, frame: FrameInfo): void {
-    const { units, fx, env } = this.d;
+    const { units, fx, env, rig } = this.d;
     const f = this.fxFor(u);
     const size = SIZE[u.type];
     const hpFrac = u.maxHp > 0 ? u.hp / u.maxHp : 0;
     const speed = Math.abs(u.vx);
+    const inView = Math.abs(u.x - rig.x) <= rig.viewWidth * 0.65 + 40;
 
     if (u.domain === 'surface') {
       // funnel exhaust
       const n = Math.min(2, units.locatorCount(u.id, 'exhaust'));
       if (u.alive) {
-        while (f.funnels.length < n) f.funnels.push(fx.createEmitter('funnel', _p.set(u.x, u.y + size.height, u.z), size.len / 15));
-        for (let i = 0; i < f.funnels.length; i++) {
-          if (units.exhaustWorld(u.id, i, _p, _d)) f.funnels[i].setPosition(_p);
-          f.funnels[i].setIntensity(0.4 + Math.min(1, speed / 4) * 0.6);
-        }
-        // wake + bow wave foam
-        if (speed > 0.3) {
-          const k = Math.min(1, speed / 6);
-          env.addFoam(u.x - u.facing * size.len * 0.45, u.z, size.beam * 1.4, 0.22 * k);
-          env.addFoam(u.x + u.facing * size.len * 0.48, u.z, size.beam * 0.9, 0.16 * k);
-          if (u.type === 'patrol') {
-            if (!f.trail) f.trail = fx.createEmitter('spray', _p.set(u.x, 0.3, u.z), 0.8);
-            f.trail.setPosition(_p.set(u.x + u.facing * size.len * 0.3, 0.4, u.z));
-            _v.set(u.vx, 0, 0);
-            f.trail.setVelocity(_v);
-            f.trail.setIntensity(k);
+        if (inView) {
+          while (f.funnels.length < n) f.funnels.push(fx.createEmitter('funnel', _p.set(u.x, u.y + size.height, u.z), size.len / 15));
+          for (let i = 0; i < f.funnels.length; i++) {
+            if (units.exhaustWorld(u.id, i, _p, _d)) f.funnels[i].setPosition(_p);
+            f.funnels[i].setIntensity(0.4 + Math.min(1, speed / 4) * 0.6);
           }
+          // wake + bow wave foam (plus subtle persistent hull waterline wash when slow/stationary)
+          if (speed > 0.3) {
+            const k = Math.min(1, speed / 6);
+            env.addFoam(u.x - u.facing * size.len * 0.45, u.z, size.beam * 1.4, 0.22 * k);
+            env.addFoam(u.x + u.facing * size.len * 0.48, u.z, size.beam * 0.9, 0.16 * k);
+            if (u.type === 'patrol') {
+              if (!f.trail) f.trail = fx.createEmitter('spray', _p.set(u.x, 0.3, u.z), 0.8);
+              f.trail.setPosition(_p.set(u.x + u.facing * size.len * 0.3, 0.4, u.z));
+              _v.set(u.vx, 0, 0);
+              f.trail.setVelocity(_v);
+              f.trail.setIntensity(k);
+            }
+          } else {
+            env.addFoam(u.x, u.z, size.beam * 1.15, 0.045);
+            f.trail?.setIntensity(0);
+          }
+        } else {
+          for (let i = 0; i < f.funnels.length; i++) f.funnels[i].setIntensity(0);
+          f.trail?.setIntensity(0);
         }
       } else {
         for (const e of f.funnels) e.stop();
@@ -365,26 +382,37 @@ export class WorldView {
       }
     } else if (u.domain === 'sub') {
       if (u.alive) {
-        if (!f.bubbles) f.bubbles = fx.createEmitter('bubbles', _p.set(u.x, u.y, u.z), 0.35);
-        if (units.exhaustWorld(u.id, 0, _p, _d)) f.bubbles.setPosition(_p);
-        f.bubbles.setIntensity(0.15 + Math.min(1, speed / 5) * 0.35);
+        if (inView) {
+          if (!f.bubbles) f.bubbles = fx.createEmitter('bubbles', _p.set(u.x, u.y, u.z), 0.35);
+          if (units.exhaustWorld(u.id, 0, _p, _d)) f.bubbles.setPosition(_p);
+          f.bubbles.setIntensity(0.15 + Math.min(1, speed / 5) * 0.35);
+        } else {
+          f.bubbles?.setIntensity(0);
+        }
       }
     } else {
       // aircraft
       if (u.alive && JET.has(u.type)) {
-        const n = Math.min(4, units.locatorCount(u.id, 'exhaust'));
-        while (f.glow.length < n) f.glow.push(fx.createEmitter('engineGlow', _p.set(u.x, u.y, u.z), u.type === 'drone' ? 0.5 : 0.8));
-        for (let i = 0; i < f.glow.length; i++) {
-          if (units.exhaustWorld(u.id, i, _p, _d)) {
-            f.glow[i].setPosition(_p);
-            f.glow[i].setDirection(_d);
+        if (inView) {
+          const n = Math.min(4, units.locatorCount(u.id, 'exhaust'));
+          while (f.glow.length < n) f.glow.push(fx.createEmitter('engineGlow', _p.set(u.x, u.y, u.z), u.type === 'drone' ? 0.5 : 0.8));
+          for (let i = 0; i < f.glow.length; i++) {
+            if (units.exhaustWorld(u.id, i, _p, _d)) {
+              f.glow[i].setPosition(_p);
+              f.glow[i].setDirection(_d);
+            }
+            f.glow[i].setIntensity(1);
           }
-        }
-        if (u.type === 'bomber' && u.y > 28) {
-          if (!f.trail) f.trail = fx.createEmitter('contrail', _p.set(u.x, u.y, u.z), 1);
-          f.trail.setPosition(_p.set(u.x - u.facing * size.len * 0.5, u.y, u.z));
-          _v.set(u.vx, u.vy, 0);
-          f.trail.setVelocity(_v);
+          if (u.type === 'bomber' && u.y > 28) {
+            if (!f.trail) f.trail = fx.createEmitter('contrail', _p.set(u.x, u.y, u.z), 1);
+            f.trail.setPosition(_p.set(u.x - u.facing * size.len * 0.5, u.y, u.z));
+            _v.set(u.vx, u.vy, 0);
+            f.trail.setVelocity(_v);
+            f.trail.setIntensity(1);
+          }
+        } else {
+          for (let i = 0; i < f.glow.length; i++) f.glow[i].setIntensity(0);
+          f.trail?.setIntensity(0);
         }
       } else if (!u.alive) {
         for (const e of f.glow) e.stop();
@@ -394,11 +422,17 @@ export class WorldView {
 
     // damage smoke / fire
     if (u.alive && u.domain !== 'sub') {
-      if (hpFrac < 0.6 && !f.smoke) f.smoke = fx.createEmitter('smoke', _p.set(u.x, u.y, u.z), size.len / 14);
-      if (hpFrac < 0.33 && !f.fire) f.fire = fx.createEmitter('fire', _p.set(u.x, u.y, u.z), Math.max(0.5, size.len / 16));
-      if (f.smoke && units.fireWorld(u.id, 0, _p)) f.smoke.setPosition(_p);
-      if (f.fire && units.fireWorld(u.id, Math.min(1, units.locatorCount(u.id, 'fire') - 1), _p)) f.fire.setPosition(_p);
-      if (f.smoke) f.smoke.setIntensity(1 - hpFrac);
+      if (inView) {
+        if (hpFrac < 0.6 && !f.smoke) f.smoke = fx.createEmitter('smoke', _p.set(u.x, u.y, u.z), size.len / 14);
+        if (hpFrac < 0.33 && !f.fire) f.fire = fx.createEmitter('fire', _p.set(u.x, u.y, u.z), Math.max(0.5, size.len / 16));
+        if (f.smoke && units.fireWorld(u.id, 0, _p)) f.smoke.setPosition(_p);
+        if (f.fire && units.fireWorld(u.id, Math.min(1, units.locatorCount(u.id, 'fire') - 1), _p)) f.fire.setPosition(_p);
+        if (f.smoke) f.smoke.setIntensity(1 - hpFrac);
+        if (f.fire) f.fire.setIntensity(1);
+      } else {
+        f.smoke?.setIntensity(0);
+        f.fire?.setIntensity(0);
+      }
     }
 
     // dying

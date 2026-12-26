@@ -228,7 +228,7 @@ fn fxHidden() -> POut {
     o.upS = vec3f(X.y, Y.y, Z.y);
     // direct sun through the shadow map at the particle centre (ships / fortresses shade smoke)
     var vis = 1.0;
-    if (frame.sunDir.w > 0.5) { vis = sunShadow(pos, L, vec2f(0.0)); }
+    if (frame.sunDir.w > 0.5) { vis = fxShadowOnce(pos); }
     o.sunCol = frame.sunColor.rgb * vis;
     // ambient: SH sky irradiance (IBL) + hemisphere/ambient lights, from above and below
     let iblI = frame.ambientSky.w;
@@ -240,17 +240,34 @@ fn fxHidden() -> POut {
     for (var i = 0; i < ${16}; i++) {
       if (i >= np) { break; }
       let pl = frame.points[i];
-      let dist = length(pl.posRange.xyz - pos);
-      if (pl.posRange.w > 0.0 && dist > pl.posRange.w) { continue; }
+      let toL = pl.posRange.xyz - pos;
+      let d2 = dot(toL, toL);
+      let range = pl.posRange.w;
+      if (range > 0.0 && d2 > range * range) { continue; }
       // a cloud is a volume: soften the inverse square by the particle's own radius
-      let d = max(dist, size * 0.6);
-      fsum += pl.color.rgb * pointAttenuation(d, pl.posRange.w, pl.color.w);
+      let d = max(sqrt(d2), size * 0.6);
+      fsum += pl.color.rgb * pointAttenuation(d, range, pl.color.w);
     }
     fsum *= 0.55 * RECIPROCAL_PI;
     o.ambUp = up + fsum;
     o.ambDn = dn + fsum;
   }
   return o;
+}
+
+fn fxShadowOnce(p: vec3f) -> f32 {
+  let count = i32(frame.shadowParams.w);
+  let viewDist = dot(p - frame.cameraPos.xyz, frame.cameraDir.xyz);
+  var ci = -1;
+  for (var i = 0; i < 4; i++) {
+    if (i < count && ci < 0 && viewDist < frame.cascadeSplits[i]) { ci = i; }
+  }
+  if (ci < 0) { return 1.0; }
+  let clip = frame.cascades[ci] * vec4f(p, 1.0);
+  let ndc = clip.xyz / clip.w;
+  let uv = ndcToUV(ndc.xy);
+  if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || ndc.z > 1.0) { return 1.0; }
+  return textureSampleCompareLevel(shadowMap, shadowSamp, uv, ci, ndc.z + frame.shadowParams.x * 2.0);
 }
 
 fn fxCellUV(uv: vec2f, local: vec2f, p: vec2f) -> vec2f {
@@ -363,13 +380,11 @@ fn fxHG(mu: f32, g: f32) -> f32 {
   }
 
   // envFog is affine in the colour: fog(c) = c·T + S. Premultiplied output = fog(lit)·occ + em·T·a.
-  let f0 = envFog(vec3f(0.0), in.wp);
 #ifdef ADDITIVE
-  let tr = envFog(vec3f(1.0), in.wp) - f0;
-  return vec4f(em * tr * a, 0.0);
+  return vec4f(envFogTransmit(em * a, in.wp), 0.0);
 #else
-  let full = envFog(lit * occ + em * a, in.wp);
-  return vec4f(full - f0 * (1.0 - occ), occ);
+  let fg = envFogParts(in.wp);
+  return vec4f((lit * occ + em * a) * fg.T + fg.S * occ, occ);
 #endif
 }
 `;

@@ -53,18 +53,42 @@ fn unitWeather(s: ptr<function, Surface>, wp: vec3f, lp: vec3f, fx: vec4f) {
   let scorch = fx.r;
   let flash = fx.g;
   let seed = fx.b * 97.0;
-  // ── waterline splash zone (1 world unit = 10 m): wet film up to ~1.5 m above the mean sea level
-  let wn = unitNoise3(lp * 7.0 + seed) - 0.5;
-  let h = wp.y + wn * 0.06;
-  let wet = 1.0 - smoothstep(0.02, 0.17, h);
-  if (wet > 0.001) {
-    let porous = saturate(((*s).roughness - 0.25) * 1.6) * (1.0 - (*s).metalness);
-    (*s).albedo *= 1.0 - 0.38 * wet * porous;
-    (*s).roughness = mix((*s).roughness, min((*s).roughness, 0.18), wet * 0.85);
-    // Thin seawater film adds a glossy dielectric clearcoat glint on wet steel hulls
-    (*s).clearcoat = max((*s).clearcoat, wet * 0.5);
-    (*s).clearcoatRoughness = mix((*s).clearcoatRoughness, 0.075, wet * 0.85);
+  // ── waterline splash zone (1 world unit = 10 m): live wave tracking + wet film + dried salt spray crust
+  if (wp.y < 0.6 && wp.y > -2.5) {
+    let wn = unitNoise3(lp * 7.0 + seed) - 0.5;
+#ifdef UNIT_STUDIO
+    let wh = 0.0;
+#else
+    let wh = envWaterHeight(wp.xz);
+#endif
+    let h = wp.y - wh + wn * 0.06;
+    let wet = 1.0 - smoothstep(0.02, 0.18, h);
+    if (wet > 0.001) {
+      let porous = saturate(((*s).roughness - 0.25) * 1.6) * (1.0 - (*s).metalness);
+      (*s).albedo *= 1.0 - 0.38 * wet * porous;
+      (*s).roughness = mix((*s).roughness, min((*s).roughness, 0.18), wet * 0.85);
+      // Thin seawater film adds a glossy dielectric clearcoat glint on wet steel hulls
+      (*s).clearcoat = max((*s).clearcoat, wet * 0.52);
+      (*s).clearcoatRoughness = mix((*s).clearcoatRoughness, 0.075, wet * 0.85);
+    }
+    // Pale dried salt-spray crust band just above the wet splash zone
+    let salt = smoothstep(0.15, 0.24, h) * smoothstep(0.46, 0.27, h) * saturate(0.55 + wn * 1.35) * (1.0 - (*s).metalness * 0.5);
+    if (salt > 0.002) {
+      (*s).albedo = mix((*s).albedo, vec3f(0.58, 0.59, 0.56), salt * 0.14);
+      (*s).roughness = mix((*s).roughness, max((*s).roughness, 0.78), salt * 0.25);
+    }
   }
+#ifndef UNIT_STUDIO
+  // ── storm/rain wetness on upward-facing exposed decks & hulls
+  let rainW = envWetness() * smoothstep(-0.2, 0.65, (*s).geomNormal.y) * smoothstep(-0.3, 0.2, wp.y);
+  if (rainW > 0.01) {
+    let rPorous = saturate(((*s).roughness - 0.22) * 1.5) * (1.0 - (*s).metalness);
+    (*s).albedo *= 1.0 - 0.26 * rainW * rPorous;
+    (*s).roughness = mix((*s).roughness, min((*s).roughness, 0.2), rainW * 0.72);
+    (*s).clearcoat = max((*s).clearcoat, rainW * 0.45);
+    (*s).clearcoatRoughness = mix((*s).clearcoatRoughness, 0.09, rainW * 0.8);
+  }
+#endif
   // a wreck (scorch = 0.95 exactly at 0 hp, see unitRenderer) has lost power: navigation lights and lamps out
   if (scorch > 0.949) { (*s).emissive = vec3f(0.0); }
   // ── scorch: soot patches grow with damage (≈ half the surface at 25 % hp, most of it when nearly dead)
@@ -148,17 +172,23 @@ const UNIT_FRAGMENT = /* wgsl */ `
     let p0 = material.unitPalette[pe];
     let p1 = material.unitPalette[pe + 1u];
     let p2 = material.unitPalette[pe + 2u];
-    let dGdx = dpdx(s.geomNormal);
-    let dGdy = dpdy(s.geomNormal);
-    let geomVar = min(2.0 * (dot(dGdx, dGdx) + dot(dGdy, dGdy)), 0.18);
-    let baseR = max(p0.a, 0.045);
-    let baseCC = max(p1.w, 0.045);
-    s.albedo = p0.rgb;
-    s.roughness = clamp(sqrt(baseR * baseR + geomVar), 0.045, 1.0);
+    // Specular AA is applied once in surface.ts after EXT_FRAGMENT; add subtle PBR micro-weathering here
+    let upT = saturate(s.geomNormal.y * 0.5 + 0.5);
+    var alb = p0.rgb;
+    var rgh = max(p0.a, 0.045);
+    let isGlassOrLamp = p1.z > 0.3 || dot(p2.rgb, vec3f(1.0)) > 0.05;
+    if (!isGlassOrLamp) {
+      let mw = unitNoise3(in.unitLocal * 3.1 + in.unitFx.b * 43.0) - 0.5;
+      alb *= mix(0.89, 1.04, upT) * (1.0 + mw * 0.08);
+      rgh = clamp(rgh + mw * 0.11, 0.045, 0.98);
+      s.ao *= mix(0.76, 1.0, upT);
+    }
+    s.albedo = alb;
+    s.roughness = rgh;
     s.metalness = p1.x;
     s.envIntensity = p1.y;
     s.clearcoat = p1.z;
-    s.clearcoatRoughness = clamp(sqrt(baseCC * baseCC + geomVar), 0.045, 1.0);
+    s.clearcoatRoughness = max(p1.w, 0.045);
     s.emissive = p2.rgb;
   }
 #endif

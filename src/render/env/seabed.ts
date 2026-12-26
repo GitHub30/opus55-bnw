@@ -331,7 +331,7 @@ export class Seabed {
     const p = new Vector3();
     const eul = new Euler();
     for (let v = 0; v < variants; v++) {
-      const g = makeRock(v * 31 + 7, low ? 3 : 5);
+      const g = makeRock(v * 31 + 7, low ? 2 : 3);
       this.geos.push(g);
       const inst = new InstancedMesh(g, rockMat, perVariant);
       inst.name = `env.rocks${v}`;

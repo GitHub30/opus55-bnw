@@ -9,9 +9,9 @@
  */
 import { BufferUsage, ShaderStage, TextureUsage } from '../core/flags';
 
-const CAPTURE_SIZE = 128;
-const SPEC_SIZE = 128;
-const SPEC_LEVELS = 6; // 128 … 4
+const CAPTURE_SIZE = 256;
+const SPEC_SIZE = 256;
+const SPEC_LEVELS = 7; // 256 … 4
 
 export const DIR_FROM_FACE_WGSL = /* wgsl */ `
 fn cubeDir(face: u32, uv: vec2f) -> vec3f {
@@ -124,7 +124,7 @@ fn main(@builtin(local_invocation_index) li: u32) {
     let a = uv * 2.0 - 1.0;
     let tmp = 1.0 + a.x * a.x + a.y * a.y;
     let w = 4.0 / (sqrt(tmp) * tmp);
-    let col = textureSampleLevel(src, samp, d, 3.0).rgb;
+    let col = textureSampleLevel(src, samp, d, 4.0).rgb;
     let b = basis(d);
     for (var j = 0u; j < 9u; j++) { c[j] += col * b[j] * w; }
     wsum += w;
@@ -141,7 +141,9 @@ fn main(@builtin(local_invocation_index) li: u32) {
     }
     if (li == 0u) {
       let total = acc[0];
-      outSH[j] = vec4f(total.rgb * (4.0 * 3.141592653589793 / total.w), 0.0);
+      // Gentle Hanning window suppresses L2 SH ringing under high-contrast sunset/storm skies
+      let win = select(select(1.0, 0.97, j >= 1u), 0.88, j >= 4u);
+      outSH[j] = vec4f(total.rgb * (win * 4.0 * 3.141592653589793 / total.w), 0.0);
     }
     workgroupBarrier();
   }
@@ -168,7 +170,7 @@ fn V_SmithCorrelated(a: f32, NdotV: f32, NdotL: f32) -> f32 {
 }
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-  let size = 64u;
+  let size = 128u;
   if (id.x >= size || id.y >= size) { return; }
   let NdotV = max((f32(id.x) + 0.5) / f32(size), 1e-3);
   let rough = max((f32(id.y) + 0.5) / f32(size), 0.02);
@@ -221,8 +223,8 @@ export class IBL {
   constructor(private device: GPUDevice) {
     const dev = device;
     this.sampler = dev.createSampler({ minFilter: 'linear', magFilter: 'linear', mipmapFilter: 'linear' });
-    // BRDF LUT (once)
-    this.brdfLUT = dev.createTexture({ label: 'brdfLUT', size: [64, 64], format: 'rgba16float', usage: TextureUsage.STORAGE_BINDING | TextureUsage.TEXTURE_BINDING });
+    // BRDF LUT (once, 128² for crisp grazing Fresnel response)
+    this.brdfLUT = dev.createTexture({ label: 'brdfLUT', size: [128, 128], format: 'rgba16float', usage: TextureUsage.STORAGE_BINDING | TextureUsage.TEXTURE_BINDING });
     this.brdfView = this.brdfLUT.createView();
     const brdfPipe = dev.createComputePipeline({ label: 'brdf-lut', layout: 'auto', compute: { module: dev.createShaderModule({ code: BRDF_WGSL }), entryPoint: 'main' } });
     {
@@ -230,7 +232,7 @@ export class IBL {
       const pass = enc.beginComputePass();
       pass.setPipeline(brdfPipe);
       pass.setBindGroup(0, dev.createBindGroup({ layout: brdfPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: this.brdfView }] }));
-      pass.dispatchWorkgroups(8, 8);
+      pass.dispatchWorkgroups(16, 16);
       pass.end();
       dev.queue.submit([enc.finish()]);
     }

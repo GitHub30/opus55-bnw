@@ -48,7 +48,8 @@ struct Frame {
   clipPlane: vec4f,      // world plane (n, d): keep n·p + d >= 0 (reflection pass)
   cascades: array<mat4x4f, ${MAX_CASCADES}>,
   cascadeSplits: vec4f,  // view-space distance where each cascade ends
-  shadowParams: vec4f,   // x = depth bias, y = normal bias (world), z = 1 / map size, w = cascade count
+  cascadeTexels: vec4f,  // exact world-space texel width of each cascade (tightens normal bias)
+  shadowParams: vec4f,   // x = depth bias, y = normal bias (texels), z = 1 / map size, w = cascade count
   shadowParams2: vec4f,  // x = softness (texels), y = fade start (fraction of last split), z = screen AO strength (0 = off), w = 1: AO debug view
   pointInfo: vec4f,      // x = point light count
   points: array<PointLight, ${MAX_POINT_LIGHTS}>,
@@ -79,7 +80,7 @@ export const FRAME_BINDINGS_WGSL = /* wgsl */ `
 @group(0) @binding(7) var sceneDepth: texture_2d<f32>;
 @group(0) @binding(8) var<storage, read> envSH: array<vec4f, 9>;
 @group(0) @binding(9) var linearRepeat: sampler;
-/** Screen-space AO history (R = visibility, G = linear depth); see renderer/ssao.ts. */
+/** Screen-space AO + sun contact-shadow history (R = AO visibility, G = linear depth, B = sun contact shadow); see renderer/ssao.ts. */
 @group(0) @binding(40) var aoTex: texture_2d<f32>;
 @group(2) @binding(0) var<storage, read> instances: array<Instance>;
 `;

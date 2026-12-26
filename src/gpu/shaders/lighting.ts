@@ -113,15 +113,16 @@ fn specularOcclusion(dotNV: f32, ao: f32, roughness: f32) -> f32 {
   return saturate(pow(dotNV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
 }
 
-// ───────────────────────────────────────────── sun shadows (cascaded, PCF)
+// ───────────────────────────────────────────── sun shadows (cascaded, contact-hardening PCSS + PCF)
 
+// Balanced progressive Vogel-spiral Poisson disk (even 4-quadrant coverage at 4, 8, and 12 taps)
 const POISSON = array<vec2f, 12>(
-  vec2f(-0.326, -0.406), vec2f(-0.840, -0.074), vec2f(-0.696, 0.457), vec2f(-0.203, 0.621),
-  vec2f(0.962, -0.195), vec2f(0.473, -0.480), vec2f(0.519, 0.767), vec2f(0.185, -0.893),
-  vec2f(0.507, 0.064), vec2f(0.896, 0.412), vec2f(-0.322, -0.933), vec2f(-0.792, -0.598)
+  vec2f( 0.289,  0.000), vec2f(-0.369,  0.340), vec2f( 0.056, -0.643), vec2f( 0.569,  0.517),
+  vec2f(-0.822, -0.264), vec2f( 0.653, -0.592), vec2f(-0.145,  0.916), vec2f(-0.629, -0.714),
+  vec2f( 0.949,  0.068), vec2f(-0.684,  0.692), vec2f( 0.023, -0.977), vec2f( 0.671,  0.714)
 );
 
-fn shadowCascadeSample(ci: i32, worldPos: vec3f, fragCoord: vec2f) -> f32 {
+fn shadowCascadeSample(ci: i32, worldPos: vec3f, cs: vec2f) -> f32 {
   let clip = frame.cascades[ci] * vec4f(worldPos, 1.0);
   let ndc = clip.xyz / clip.w;
   let uv = ndcToUV(ndc.xy);
@@ -129,11 +130,34 @@ fn shadowCascadeSample(ci: i32, worldPos: vec3f, fragCoord: vec2f) -> f32 {
   // reversed-Z light depth: lit when our depth >= stored depth (minus bias)
   let refZ = ndc.z + frame.shadowParams.x;
   let texel = frame.shadowParams.z;
-  // Cascade-adaptive PCF: full 12-tap on hero cascade 0, 8-tap mid-range, 4-tap distant cascades
   let taps = select(select(12, 8, ci == 1), 4, ci > 1);
-  let radius = frame.shadowParams2.x * texel * select(select(1.0, 0.78, ci == 1), 0.55, ci > 1);
-  let a = ign(fragCoord) * 6.2831853;
-  let cs = vec2f(cos(a), sin(a));
+  var radius = frame.shadowParams2.x * texel * select(select(1.0, 0.78, ci == 1), 0.55, ci > 1);
+  // Hero cascade-0 contact-hardening PCSS: 6-tap blocker search via textureLoad (spec-safe on depth arrays)
+  if (ci == 0) {
+    let mapDim = vec2i(textureDimensions(shadowMap));
+    let basePx = vec2f(uv) * vec2f(mapDim);
+    let searchPx = max(frame.shadowParams2.x * 2.4, 3.0);
+    var blockerSum = 0.0;
+    var blockers = 0.0;
+    for (var b = 0; b < 6; b++) {
+      let p = POISSON[b * 2];
+      let o = vec2f(p.x * cs.x - p.y * cs.y, p.x * cs.y + p.y * cs.x) * searchPx;
+      let spx = clamp(vec2i(basePx + o), vec2i(0), mapDim - 1);
+      let d = textureLoad(shadowMap, spx, 0, 0);
+      if (d > refZ) {
+        blockerSum += d;
+        blockers += 1.0;
+      }
+    }
+    if (blockers > 0.0) {
+      let avgDelta = max(blockerSum / blockers - refZ, 0.0);
+      // Tight penumbra at turret/mast contact edges, softening smoothly across decks & cliffs
+      let penumbra = smoothstep(0.00015, 0.0055, avgDelta);
+      radius *= mix(0.48, 1.55, penumbra);
+    } else {
+      radius *= 0.65;
+    }
+  }
   var sum = 0.0;
   for (var i = 0; i < 12; i++) {
     if (i >= taps) { break; }
@@ -155,16 +179,19 @@ fn sunShadow(worldPos: vec3f, worldNormal: vec3f, fragCoord: vec2f) -> f32 {
   }
   if (ci < 0) { return 1.0; }
   let ndl = saturate(dot(worldNormal, frame.sunDir.xyz));
-  // normal offset grows with the cascade's texel size (world units ≈ split distance · texel)
-  let texWorld = frame.cascadeSplits[ci] * frame.shadowParams.z * 2.0;
-  let p = worldPos + worldNormal * (frame.shadowParams.y * texWorld * (1.0 - ndl * 0.5));
-  var s = shadowCascadeSample(ci, p, fragCoord);
+  // Exact per-cascade world-space texel size eliminates ~2.5x normal-bias overestimation / Peter-Panning
+  let exactTex = frame.cascadeTexels[ci];
+  let texWorld = select(frame.cascadeSplits[ci] * frame.shadowParams.z * 2.0, exactTex, exactTex > 0.0);
+  let p = worldPos + worldNormal * (frame.shadowParams.y * texWorld * (1.0 - ndl * 0.55));
+  let a = ign(fragCoord) * 6.2831853;
+  let cs = vec2f(cos(a), sin(a));
+  var s = shadowCascadeSample(ci, p, cs);
   // blend into the next cascade over the last 12% of this one
   let start = select(0.0, frame.cascadeSplits[max(ci - 1, 0)], ci > 0);
   let end = frame.cascadeSplits[ci];
   let f = (viewDist - start) / max(end - start, 1e-3);
   if (f > 0.88 && ci + 1 < count) {
-    let s2 = shadowCascadeSample(ci + 1, p, fragCoord);
+    let s2 = shadowCascadeSample(ci + 1, p, cs);
     s = mix(s, s2, smoothstep(0.88, 1.0, f));
   }
   // fade out at the end of the shadowed range
@@ -174,42 +201,63 @@ fn sunShadow(worldPos: vec3f, worldNormal: vec3f, fragCoord: vec2f) -> f32 {
   return s;
 }
 
-fn pointAttenuation(dist: f32, cutoff: f32, decay: f32) -> f32 {
-  var f = 1.0 / max(pow(dist, decay), 0.01);
-  if (cutoff > 0.0) { f *= pow2(saturate(1.0 - pow4(dist / cutoff))); }
-  return f;
+fn pointAttenuationSq(distSq: f32, dist: f32, cutoff: f32, decay: f32) -> f32 {
+  let inv = select(1.0 / max(pow(dist, decay), 0.01), 1.0 / max(distSq, 0.01), abs(decay - 2.0) < 0.01);
+  if (cutoff > 0.0) { return inv * pow2(saturate(1.0 - pow4(dist / cutoff))); }
+  return inv;
 }
 
-/** Full PBR shading of a surface (direct sun + point lights + IBL + ambient + environment hooks). */
+fn pointAttenuation(dist: f32, cutoff: f32, decay: f32) -> f32 {
+  return pointAttenuationSq(dist * dist, dist, cutoff, decay);
+}
+
+/** Jimenez multi-bounce colored AO approximation: replaces grey-black crevices with warm inter-reflection. */
+fn gtaoMultiBounce(visibility: f32, albedo: vec3f) -> vec3f {
+  let a = 2.0404 * albedo - 0.3324;
+  let b = -4.7951 * albedo + 0.6417;
+  let c = 2.7552 * albedo + 0.6903;
+  return max(vec3f(visibility), ((visibility * a + b) * visibility + c) * visibility);
+}
+
 /**
- * Screen-space ambient visibility at worldPos, from the AO history the renderer computed last frame
- * (renderer/ssao.ts), reprojected with frame.prevViewProj. 1 when off, off-screen or disoccluded.
+ * Screen-space ambient visibility (.x) and sun contact shadow (.y) at worldPos, from the AO history
+ * computed last frame (renderer/ssao.ts), reprojected with frame.prevViewProj.
  */
-fn screenAO(worldPos: vec3f) -> f32 {
+fn screenAOAndContact(worldPos: vec3f) -> vec2f {
   let strength = frame.shadowParams2.z;
-  if (strength <= 0.0) { return 1.0; }
+  if (strength <= 0.0) { return vec2f(1.0, 1.0); }
+  // Early-out beyond AO effective screen radius (skips mat4 mul + 4 textureLoads on distant terrain/ships)
+  let viewDist = dot(worldPos - frame.cameraPos.xyz, frame.cameraDir.xyz);
+  if (viewDist > 420.0 && frame.ambientGround.w < 0.5) { return vec2f(1.0, 1.0); }
   let clip = frame.prevViewProj * vec4f(worldPos, 1.0);
-  if (clip.w <= 1e-4) { return 1.0; }
+  if (clip.w <= 1e-4) { return vec2f(1.0, 1.0); }
   let uv = ndcToUV(clip.xy / clip.w);
-  if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { return 1.0; }
+  if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { return vec2f(1.0, 1.0); }
   let dims = vec2i(textureDimensions(aoTex));
   let p = uv * vec2f(dims) - 0.5;
   let base = vec2i(floor(p));
   let f = p - floor(p);
-  // expected linear depth: clip.w (perspective) or the view-space z of the point (orthographic)
   let expected = select(clip.w, -(frame.view * vec4f(worldPos, 1.0)).z, frame.ambientGround.w > 0.5);
-  var sum = 0.0;
+  var sumAO = 0.0;
+  var sumCS = 0.0;
   var wsum = 0.0;
+  let invTol = 1.0 / max(expected * 0.04, 0.05);
   for (var j = 0; j < 4; j++) {
     let o = vec2i(j & 1, j >> 1);
-    let t = textureLoad(aoTex, clamp(base + o, vec2i(0), dims - 1), 0).xy;
+    let t = textureLoad(aoTex, clamp(base + o, vec2i(0), dims - 1), 0).xyz;
     let bw = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
-    let w = bw * max(0.0, 1.0 - abs(t.y - expected) / max(expected * 0.04, 0.05));
-    sum += t.x * w;
+    let w = bw * max(0.0, 1.0 - abs(t.y - expected) * invTol);
+    sumAO += t.x * w;
+    sumCS += t.z * w;
     wsum += w;
   }
-  if (wsum < 1e-3) { return 1.0; }
-  return mix(1.0, sum / wsum, strength);
+  if (wsum < 1e-3) { return vec2f(1.0, 1.0); }
+  let invW = 1.0 / wsum;
+  return vec2f(mix(1.0, sumAO * invW, strength), mix(1.0, sumCS * invW, strength * 0.85));
+}
+
+fn screenAO(worldPos: vec3f) -> f32 {
+  return screenAOAndContact(worldPos).x;
 }
 
 fn shadeSurface(s: Surface, worldPos: vec3f, fragCoord: vec2f) -> vec3f {
@@ -226,6 +274,11 @@ fn shadeSurface(s: Surface, worldPos: vec3f, fragCoord: vec2f) -> vec3f {
   let Ess = fab.x + fab.y;
   let msDirect = vec3f(1.0) + f0 * (1.0 / max(Ess, 0.12) - 1.0);
 
+  // Sample screen-space AO + sun contact shadow once (4 textureLoads shared for both direct & indirect)
+  let screenData = screenAOAndContact(worldPos);
+  let ao = s.ao * screenData.x;
+  if (frame.shadowParams2.w > 0.5) { return vec3f(ao); } // renderer.ao.debug
+
   var directDiffuse = vec3f(0.0);
   var directSpecular = vec3f(0.0);
   var ccSpecular = vec3f(0.0);
@@ -236,14 +289,19 @@ fn shadeSurface(s: Surface, worldPos: vec3f, fragCoord: vec2f) -> vec3f {
     let L = frame.sunDir.xyz;
     let dotNL = saturate(dot(N, L));
     if (dotNL > 0.0) {
-      let sh = sunShadow(worldPos, s.geomNormal, fragCoord);
+      let sh = sunShadow(worldPos, s.geomNormal, fragCoord) * screenData.y;
       // Lagarde micro-shadowing: recessed weld seams, deck crevices, and strata cavities cast fine directional shadow
       let microAperture = saturate(2.0 * s.ao - 1.0 + dotNL);
       let microSh = mix(1.0, microAperture * microAperture, 0.5);
       let radiance = frame.sunColor.rgb * envSunVisibility(worldPos) * sh * microSh;
       let irr = radiance * dotNL;
-      directDiffuse += irr * diffuseColor * RECIPROCAL_PI;
-      directSpecular += irr * BRDF_GGX(L, V, N, f0, f90, roughness) * msDirect;
+      let H = normalize(L + V);
+      let dotVH = saturate(dot(V, H));
+      let dotNH = saturate(dot(N, H));
+      let F = F_Schlick(f0, f90, dotVH);
+      let alpha = roughness * roughness;
+      directDiffuse += irr * diffuseColor * (vec3f(1.0) - F) * RECIPROCAL_PI;
+      directSpecular += irr * F * (V_GGX_SmithCorrelated(alpha, dotNL, dotNV) * D_GGX(alpha, dotNH)) * msDirect;
       if (s.sheenRoughness < 1.0 || any(s.sheenColor > vec3f(0.0))) {
         directSpecular += irr * BRDF_Sheen(L, V, N, s.sheenColor, s.sheenRoughness);
       }
@@ -254,20 +312,36 @@ fn shadeSurface(s: Surface, worldPos: vec3f, fragCoord: vec2f) -> vec3f {
     }
   }
 
-  // ── point lights
+  // ── point lights (muzzle flashes, explosions, fires)
   let np = i32(frame.pointInfo.x);
   for (var i = 0; i < ${MAX_POINT_LIGHTS}; i++) {
     if (i >= np) { break; }
     let pl = frame.points[i];
     let toL = pl.posRange.xyz - worldPos;
-    let dist = length(toL);
-    if (pl.posRange.w > 0.0 && dist > pl.posRange.w) { continue; }
+    let distSq = dot(toL, toL);
+    let cutoff = pl.posRange.w;
+    if (cutoff > 0.0 && distSq > cutoff * cutoff) { continue; }
+    let dist = sqrt(distSq);
     let L = toL / max(dist, 1e-4);
     let dotNL = saturate(dot(N, L));
     if (dotNL <= 0.0) { continue; }
-    let irr = pl.color.rgb * (pointAttenuation(dist, pl.posRange.w, pl.color.w) * dotNL);
-    directDiffuse += irr * diffuseColor * RECIPROCAL_PI;
-    directSpecular += irr * BRDF_GGX(L, V, N, f0, f90, roughness) * msDirect;
+    let atten = pointAttenuationSq(distSq, dist, cutoff, pl.color.w);
+    let rad = pl.color.rgb * atten;
+    let irr = rad * dotNL;
+    let H = normalize(L + V);
+    let dotVH = saturate(dot(V, H));
+    let dotNH = saturate(dot(N, H));
+    let F = F_Schlick(f0, f90, dotVH);
+    let alpha = roughness * roughness;
+    directDiffuse += irr * diffuseColor * (vec3f(1.0) - F) * RECIPROCAL_PI;
+    directSpecular += irr * F * (V_GGX_SmithCorrelated(alpha, dotNL, dotNV) * D_GGX(alpha, dotNH)) * msDirect;
+    // Wet hulls, glossy bridge windows, and canopies catch fiery glints from muzzle flashes & blasts
+    if (s.clearcoat > 0.0) {
+      let ccDotNL = saturate(dot(ccN, L));
+      if (ccDotNL > 0.0) {
+        ccSpecular += (rad * ccDotNL) * BRDF_GGX(L, V, ccN, vec3f(0.04), 1.0, s.clearcoatRoughness);
+      }
+    }
   }
 
   // ── indirect: SH irradiance + hemisphere/ambient + prefiltered specular with multi-scattering
@@ -286,10 +360,9 @@ fn shadeSurface(s: Surface, worldPos: vec3f, fragCoord: vec2f) -> vec3f {
   let Fms = singleScatter * Favg / (1.0 - Ems * Favg);
   let multiScatter = Fms * Ems;
   let total = singleScatter + multiScatter;
-  // material AO × screen-space AO (indirect light only: direct sun keeps its contact shadows from the shadow map)
-  let ao = s.ao * screenAO(worldPos);
-  if (frame.shadowParams2.w > 0.5) { return vec3f(ao); } // renderer.ao.debug
-  let indirectDiffuse = diffuseColor * (1.0 - total) * irradiance * ao;
+  // Jimenez multi-bounce colored AO keeps indirect shading rich and natural in crevices
+  let aoColor = gtaoMultiBounce(ao, s.albedo);
+  let indirectDiffuse = diffuseColor * (1.0 - total) * irradiance * aoColor;
   let specOcc = specularOcclusion(dotNV, ao, roughness);
   let indirectSpecular = (singleScatter * radiance + multiScatter * irradiance) * specOcc;
 
@@ -305,7 +378,9 @@ fn shadeSurface(s: Surface, worldPos: vec3f, fragCoord: vec2f) -> vec3f {
     let dotNVcc = saturate(dot(ccN, V));
     let Fcc = F_Schlick(vec3f(0.04), 1.0, dotNVcc);
     let ccfab = envDFG(dotNVcc, s.clearcoatRoughness);
-    let ccRad = envRadiance(reflect(-V, ccN), s.clearcoatRoughness) * iblI;
+    let ccR = reflect(-V, ccN);
+    let ccH = saturate(1.0 + 1.1 * dot(ccR, ccN));
+    let ccRad = envRadiance(ccR, s.clearcoatRoughness) * iblI * ccH * ccH;
     ccSpecular += ccRad * (vec3f(0.04) * ccfab.x + vec3f(ccfab.y)) * specOcc;
     color = color * (1.0 - s.clearcoat * Fcc) + ccSpecular * s.clearcoat * s.lightScale;
   }

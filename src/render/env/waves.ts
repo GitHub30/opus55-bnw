@@ -184,7 +184,9 @@ export class WaveSet {
     for (let i = 0; i < this.count; i++) {
       const ux = this.dirX[i];
       const uz = this.dirZ[i];
-      const sp = Math.max(Math.hypot(ux * colSp, uz * rowSp), 1e-4);
+      const sx = ux * colSp;
+      const sz = uz * rowSp;
+      const sp = Math.max(Math.sqrt(sx * sx + sz * sz), 1e-4);
       const f = smoothstep(3, 6, this.lambda[i] / sp);
       if (f <= 0) continue;
       const a = this.amp[i] * f;

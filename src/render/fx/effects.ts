@@ -470,12 +470,12 @@ export function splash(ctx: FxCtx, x: number, z: number, size: number, delay = 0
 function bubbleBurst(ctx: FxCtx, x: number, y: number, z: number, R: number, n0: number, speed: number, delay = 0): void {
   const { S, rng } = ctx;
   const n = ctx.count(ctx.under, n0, 2);
+  const surf = waterY(ctx, x, z);
   for (let i = 0; i < n; i++) {
     randDir(rng, _d);
     const sp = speed * rng.range(0.3, 1.0) * (1 + R);
     const sz = rng.range(0.04, 0.15) * (0.6 + 0.4 * Math.sqrt(R));
     const py = y + _d.y * R * 0.3;
-    const surf = waterY(ctx, x, z);
     const rise = 2.2 + sz * 9;
     const life = Math.min(7, Math.max(0.4, (surf - py) / rise + 0.4));
     S.reset();
@@ -873,7 +873,7 @@ export function muzzleFlash(ctx: FxCtx, pos: Vector3, dir: Vector3, size: number
   S.emit = 1.6;
   S.life = heavy ? 0.2 : 0.09;
   pool.emit(S, ctx.now, 0);
-  ctx.lights.flash(ctx.now, pos.x + _a.x * s, pos.y + _a.y * s, pos.z, 0xffb060, (heavy ? 60 : 8) * s * s, (heavy ? 14 : 5) * s, heavy ? 0.22 : 0.08);
+  ctx.lights.flash(ctx.now, pos.x + _a.x * s, pos.y + _a.y * s, pos.z, 0xffb060, (heavy ? 85 : 16) * s * s, (heavy ? 18 : 8) * s, heavy ? 0.24 : 0.09);
 
   if (heavy) {
     // big muzzle fireball blown forward, then a rolling brown-grey cloud and a smoke ring

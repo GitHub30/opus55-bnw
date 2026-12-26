@@ -173,6 +173,8 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
   renderer = new Renderer(gpu);
   let post = new PostFX(device, renderer.resources, gpu.caps.rg11b10Renderable);
   const scene = new Scene();
+  // Root scene stays at identity: disabling matrixAutoUpdate prevents updateMatrixWorld() from forcing every static subtree.
+  scene.matrixAutoUpdate = false;
   const camera = new PerspectiveCamera(opts.fov ?? 30, 16 / 9, 0.5, 20000);
   camera.position.set(0, 9, 105);
   camera.lookAt(0, 9, 0);
@@ -347,9 +349,9 @@ export async function createEngine<Q extends EngineQuality>(canvas: HTMLCanvasEl
       post.newFrame();
       scene.updateMatrixWorld();
       camera.updateMatrixWorld();
-      renderer.prepareShadows(scene, camera);
+      renderer.prepareShadows(scene, camera, true);
       for (const cb of beforeCbs) cb(renderer, scene, camera);
-      renderer.render(scene, camera, { target: hdr, opaqueCopy: true, ao: true });
+      renderer.render(scene, camera, { target: hdr, opaqueCopy: true, ao: true, skipWorldUpdate: true });
       post.time = elapsed;
       const tex = context.getCurrentTexture();
       post.render(renderer.encoder, hdr.gpuColor[0], tex.createView(), format);

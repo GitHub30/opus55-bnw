@@ -170,18 +170,20 @@ export class FxEmitter implements Emitter {
       this.vz = this.ez;
     }
     if (!this.stopped && this.intensity > 0) {
-      const wy = ctx.env.waterHeight(this.x, this.z);
-      const ok = R.under ? this.y < wy - 0.15 : R.above ? this.y > wy - 0.6 : true;
       if (this.kind === 'engineGlow') {
         this.glowSprites(ctx, sprites);
         this.until = now + R.maxLife;
-      } else if (ok) {
-        if (this.kind === 'missileTrail') this.motorSprites(ctx, sprites, 1);
-        else if (this.kind === 'fire') {
-          // warm light the flames cast into their own smoke (soft halo, flickers)
-          const fl = this.flicker(ctx, 13) * Math.min(1.2, this.intensity);
-          sprites.add(this.x, this.y + 0.5 * this.scale, this.z, 2.2 * this.scale, 0, 0, 0, 1, 1, 0.45, 0.16, 0, FRAME.glow, SF.EMISSIVE | SF.ABOVE, 0.55 * fl, 0);
-        }
+      } else {
+        // Waves stay within ~±3.5m; skip CPU wave summation when well clear of the surface
+        const wy = Math.abs(this.y) > 4.5 ? 0 : ctx.env.waterHeight(this.x, this.z);
+        const ok = R.under ? this.y < wy - 0.15 : R.above ? this.y > wy - 0.6 : true;
+        if (ok) {
+          if (this.kind === 'missileTrail') this.motorSprites(ctx, sprites, 1);
+          else if (this.kind === 'fire') {
+            // warm light the flames cast into their own smoke (soft halo, flickers)
+            const fl = this.flicker(ctx, 13) * Math.min(1.2, this.intensity);
+            sprites.add(this.x, this.y + 0.5 * this.scale, this.z, 2.2 * this.scale, 0, 0, 0, 1, 1, 0.45, 0.16, 0, FRAME.glow, SF.EMISSIVE | SF.ABOVE, 0.55 * fl, 0);
+          }
         let n = 0;
         if (R.rate > 0) {
           this.acc += R.rate * rateK * this.intensity * (0.55 + 0.45 * this.scale) * dt;
@@ -215,6 +217,7 @@ export class FxEmitter implements Emitter {
           const sz = this.pz + (this.z - this.pz) * f;
           const life = this.spawn(ctx, sx, sy, sz, now - dt * (1 - f), wy);
           if (now + life > this.until) this.until = now + life;
+        }
         }
       }
     }

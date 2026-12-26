@@ -206,6 +206,7 @@ export class UniformBuffer {
   readonly u32: Uint32Array;
   readonly i32: Int32Array;
   readonly buffer: GPUBuffer;
+  private lastU32: Uint32Array | null = null;
 
   constructor(
     readonly device: GPUDevice,
@@ -232,7 +233,23 @@ export class UniformBuffer {
     }
   }
 
-  upload(): void {
+  upload(force = false): void {
+    const cur = this.u32;
+    const prev = this.lastU32;
+    if (!force && prev) {
+      let dirty = false;
+      for (let i = 0; i < cur.length; i++) {
+        if (cur[i] !== prev[i]) {
+          dirty = true;
+          break;
+        }
+      }
+      if (!dirty) return;
+      prev.set(cur);
+    } else {
+      if (!prev) this.lastU32 = new Uint32Array(cur);
+      else prev.set(cur);
+    }
     this.device.queue.writeBuffer(this.buffer, 0, this.data);
   }
 

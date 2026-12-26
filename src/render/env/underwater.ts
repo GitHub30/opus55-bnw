@@ -54,6 +54,7 @@ fn shadowOnce(p: vec3f) -> f32 {
   return textureSampleCompareLevel(shadowMap, shadowSamp, uv, ci, ndc.z + frame.shadowParams.x * 4.0);
 }
 @fragment fn fs(in: VOut) -> @location(0) vec4f {
+  if (material.info.y <= 0.03) { discard; }
   let E = in.world;
   let C = frame.cameraPos.xyz;
   let etaE = envWaterHeight(E.xz);
@@ -67,7 +68,9 @@ fn shadowOnce(p: vec3f) -> f32 {
     sMax = min(sMax, max(dot(X - E, rd), 0.0));
   }
   if (sMax <= 0.05) { discard; }
-  let steps = i32(material.info.x);
+  let maxSteps = i32(material.info.x);
+  if (maxSteps <= 0) { discard; }
+  let steps = clamp(i32(ceil(f32(maxSteps) * clamp(sMax / 65.0, 0.35, 1.0))), min(4, maxSteps), maxSteps);
   let jit = ign(in.clip.xy + 5.588238 * f32(u32(frame.params.w) % 64u));
   let r = env.refract.xyz;
   let ph = envPhase(dot(rd, r));

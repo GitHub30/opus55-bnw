@@ -50,6 +50,25 @@ const BUILTIN_MEMBERS: UniformMember[] = [
   { name: 'emissiveT1', type: 'vec4f' },
 ];
 
+// Fixed float offsets matching BUILTIN_MEMBERS (all vec4f at bytes 0..240)
+const MO = {
+  color: 0,
+  emissive: 4,
+  params: 8,
+  params2: 12,
+  params3: 16,
+  sheenColor: 20,
+  specularColor: 24,
+  mapT0: 28,
+  mapT1: 32,
+  normalT0: 36,
+  normalT1: 40,
+  ormT0: 44,
+  ormT1: 48,
+  emissiveT0: 52,
+  emissiveT1: 56,
+} as const;
+
 const ATTR_LOCATIONS: Record<string, { location: number; type: string }> = {
   position: { location: 0, type: 'vec3f' },
   normal: { location: 1, type: 'vec3f' },
@@ -90,7 +109,7 @@ export class SurfaceMaterial extends Material {
     return this.extSplit;
   }
 
-  protected mapsUsed(): MapName[] {
+  protected mapsUsed(_d: Defines, _hasUV1: boolean): MapName[] {
     const out: MapName[] = [];
     if (this.map) out.push('map');
     if (this.emissiveMap) out.push('emissiveMap');
@@ -109,14 +128,15 @@ export class SurfaceMaterial extends Material {
     if (this.lit) d.LIT = 1;
     if (has('normal')) d.HAS_NORMAL = 1;
     const hasUV = has('uv');
+    const hasUV1 = has('uv1');
     if (hasUV) d.HAS_UV = 1;
-    if (has('uv1')) d.HAS_UV1 = 1;
+    if (hasUV1) d.HAS_UV1 = 1;
     if (this.vertexColors && has('color')) {
       d.HAS_COLOR = 1;
       d.VERTEX_COLORS = 1;
     }
     if (v.skinned && has('skinIndex') && has('skinWeight')) d.SKINNED = 1;
-    const maps = hasUV ? this.mapsUsed() : [];
+    const maps = hasUV ? this.mapsUsed(d, hasUV1) : [];
     for (const m of maps) d[`USE_${m.replace(/([A-Z])/g, '_$1').toUpperCase()}`] = 1;
     if (this.lit) this.litDefines(d);
     if (this.alphaTest > 0) d.ALPHA_TEST = 1;
@@ -159,16 +179,19 @@ export class SurfaceMaterial extends Material {
       .replace(/\/\*EXT_FRAGMENT\*\//g, e?.fragment ?? '')
       .replace('/*EXT_OUTPUT*/', e?.output ?? '');
 
+    const shadowNeedsFragment = v.pass === 'shadow' && (this.alphaTest > 0 || !!e?.fragment?.includes('discard'));
+    const shadowDepthOnly = v.pass === 'shadow' && !shadowNeedsFragment;
+    if (shadowDepthOnly) d.SHADOW_DEPTH_ONLY = 1;
     const dkey = Object.keys(d)
       .sort()
       .map((k) => `${k}=${d[k]}`)
       .join(',');
-    const shadowNeedsFragment = v.pass === 'shadow' && (this.alphaTest > 0 || !!e?.fragment?.includes('discard'));
     return {
       key: `surface|${dkey}|${ext.key}|${vertex.map((s) => s.name).join(',')}`,
       code,
       defines: d,
-      lit: true, // the Surface struct lives in the lighting library (shadeSurface is only called when LIT)
+      // Depth-only shadow passes without extension functions skip LIGHTING_WGSL entirely
+      lit: !shadowDepthOnly || !!e?.functions,
       vertexEntry: 'vs',
       fragmentEntry: v.pass === 'shadow' ? (shadowNeedsFragment ? 'fsShadow' : null) : 'fs',
       vertex,
@@ -179,20 +202,52 @@ export class SurfaceMaterial extends Material {
 
   /** Fill the material uniform buffer (built-ins + extension uniforms). */
   writeUniforms(buf: UniformBuffer): void {
+    const f = buf.f32;
     const c = this.color;
-    setVec4(buf, 'color', c.r, c.g, c.b, this.opacity);
+    f[MO.color] = c.r;
+    f[MO.color + 1] = c.g;
+    f[MO.color + 2] = c.b;
+    f[MO.color + 3] = this.opacity;
     const ei = this.emissiveIntensity;
-    setVec4(buf, 'emissive', this.emissive.r * ei, this.emissive.g * ei, this.emissive.b * ei, 0);
-    this.writeLitUniforms(buf);
-    writeTransform(buf, 'map', this.map);
-    writeTransform(buf, 'emissive', this.emissiveMap ?? this.map);
+    f[MO.emissive] = this.emissive.r * ei;
+    f[MO.emissive + 1] = this.emissive.g * ei;
+    f[MO.emissive + 2] = this.emissive.b * ei;
+    f[MO.emissive + 3] = 0;
+    this.writeLitUniforms(f);
+    writeTransformFast(f, MO.mapT0, MO.mapT1, this.map);
+    writeTransformFast(f, MO.emissiveT0, MO.emissiveT1, this.emissiveMap ?? this.map);
     if (this.extension?.uniforms) buf.setAll(this.extension.uniforms as Record<string, { value: unknown }>);
   }
 
-  protected writeLitUniforms(buf: UniformBuffer): void {
-    setVec4(buf, 'params', 1, 0, 1, this.alphaTest);
-    setVec4(buf, 'params2', 1, 1, 1, 0);
-    setVec4(buf, 'params3', 0, 1, 1, 0);
+  protected writeLitUniforms(f: Float32Array): void {
+    f[MO.params] = 1;
+    f[MO.params + 1] = 0;
+    f[MO.params + 2] = 1;
+    f[MO.params + 3] = this.alphaTest;
+    f[MO.params2] = 1;
+    f[MO.params2 + 1] = 1;
+    f[MO.params2 + 2] = 1;
+    f[MO.params2 + 3] = 0;
+    f[MO.params3] = 0;
+    f[MO.params3 + 1] = 1;
+    f[MO.params3 + 2] = 1;
+    f[MO.params3 + 3] = 0;
+    f[MO.normalT0] = 1;
+    f[MO.normalT0 + 1] = 0;
+    f[MO.normalT0 + 2] = 0;
+    f[MO.normalT0 + 3] = 0;
+    f[MO.normalT1] = 0;
+    f[MO.normalT1 + 1] = 1;
+    f[MO.normalT1 + 2] = 0;
+    f[MO.normalT1 + 3] = 0;
+    f[MO.ormT0] = 1;
+    f[MO.ormT0 + 1] = 0;
+    f[MO.ormT0 + 2] = 0;
+    f[MO.ormT0 + 3] = 0;
+    f[MO.ormT1] = 0;
+    f[MO.ormT1 + 1] = 1;
+    f[MO.ormT1 + 2] = 0;
+    f[MO.ormT1 + 3] = 0;
   }
 
   override copy(source: SurfaceMaterial): this {
@@ -211,26 +266,28 @@ export class SurfaceMaterial extends Material {
   }
 }
 
-function setVec4(buf: UniformBuffer, name: string, x: number, y: number, z: number, w: number): void {
-  const m = buf.layout.byName.get(name);
-  if (!m) return;
-  const o = m.offset >> 2;
-  buf.f32[o] = x;
-  buf.f32[o + 1] = y;
-  buf.f32[o + 2] = z;
-  buf.f32[o + 3] = w;
-}
-
-function writeTransform(buf: UniformBuffer, prefix: string, tex: Texture | null): void {
-  if (!tex) {
-    setVec4(buf, `${prefix}T0`, 1, 0, 0, 0);
-    setVec4(buf, `${prefix}T1`, 0, 1, 0, 0);
+function writeTransformFast(f: Float32Array, o0: number, o1: number, tex: Texture | null): void {
+  if (!tex || (tex.matrixAutoUpdate && !tex.hasTransform)) {
+    f[o0] = 1;
+    f[o0 + 1] = 0;
+    f[o0 + 2] = 0;
+    f[o0 + 3] = 0;
+    f[o1] = 0;
+    f[o1 + 1] = 1;
+    f[o1 + 2] = 0;
+    f[o1 + 3] = 0;
     return;
   }
   if (tex.matrixAutoUpdate) tex.updateMatrix();
   const e = tex.matrix.elements;
-  setVec4(buf, `${prefix}T0`, e[0], e[3], e[6], 0);
-  setVec4(buf, `${prefix}T1`, e[1], e[4], e[7], 0);
+  f[o0] = e[0];
+  f[o0 + 1] = e[3];
+  f[o0 + 2] = e[6];
+  f[o0 + 3] = 0;
+  f[o1] = e[1];
+  f[o1 + 1] = e[4];
+  f[o1 + 2] = e[7];
+  f[o1 + 3] = 0;
 }
 
 export interface StandardMaterialParameters {
@@ -285,12 +342,19 @@ export class StandardMaterial extends SurfaceMaterial {
     this.setValues(params);
   }
 
-  protected override mapsUsed(): MapName[] {
-    const out = super.mapsUsed();
+  protected override mapsUsed(d: Defines, hasUV1: boolean): MapName[] {
+    const out = super.mapsUsed(d, hasUV1);
     if (this.normalMap) out.push('normalMap');
     if (this.roughnessMap) out.push('roughnessMap');
-    if (this.metalnessMap) out.push('metalnessMap');
-    if (this.aoMap) out.push('aoMap');
+    // Deduplicate identical ORM texture bindings into a single roughnessMap fetch (saves 1-2 taps/fragment)
+    if (this.metalnessMap) {
+      if (this.roughnessMap && this.metalnessMap === this.roughnessMap) d.ORM_SHARED_METAL = 1;
+      else out.push('metalnessMap');
+    }
+    if (this.aoMap) {
+      if (this.roughnessMap && this.aoMap === this.roughnessMap && !hasUV1) d.ORM_SHARED_AO = 1;
+      else out.push('aoMap');
+    }
     return out;
   }
 
@@ -298,14 +362,29 @@ export class StandardMaterial extends SurfaceMaterial {
     if (this.flatShading) d.FLAT_SHADING = 1;
   }
 
-  protected override writeLitUniforms(buf: UniformBuffer): void {
-    setVec4(buf, 'params', this.roughness, this.metalness, this.aoMapIntensity, this.alphaTest);
-    setVec4(buf, 'params2', this.normalScale.x, this.normalScale.y, this.envMapIntensity, 0);
-    setVec4(buf, 'params3', 0, 1, 1, 0);
-    setVec4(buf, 'sheenColor', 0, 0, 0, 0);
-    setVec4(buf, 'specularColor', 1, 1, 1, 0);
-    writeTransform(buf, 'normal', this.normalMap ?? this.map);
-    writeTransform(buf, 'orm', this.roughnessMap ?? this.metalnessMap ?? this.aoMap ?? this.map);
+  protected override writeLitUniforms(f: Float32Array): void {
+    f[MO.params] = this.roughness;
+    f[MO.params + 1] = this.metalness;
+    f[MO.params + 2] = this.aoMapIntensity;
+    f[MO.params + 3] = this.alphaTest;
+    f[MO.params2] = this.normalScale.x;
+    f[MO.params2 + 1] = this.normalScale.y;
+    f[MO.params2 + 2] = this.envMapIntensity;
+    f[MO.params2 + 3] = 0;
+    f[MO.params3] = 0;
+    f[MO.params3 + 1] = 1;
+    f[MO.params3 + 2] = 1;
+    f[MO.params3 + 3] = 0;
+    f[MO.sheenColor] = 0;
+    f[MO.sheenColor + 1] = 0;
+    f[MO.sheenColor + 2] = 0;
+    f[MO.sheenColor + 3] = 0;
+    f[MO.specularColor] = 1;
+    f[MO.specularColor + 1] = 1;
+    f[MO.specularColor + 2] = 1;
+    f[MO.specularColor + 3] = 0;
+    writeTransformFast(f, MO.normalT0, MO.normalT1, this.normalMap ?? this.map);
+    writeTransformFast(f, MO.ormT0, MO.ormT1, this.roughnessMap ?? this.metalnessMap ?? this.aoMap ?? this.map);
   }
 
   override copy(source: StandardMaterial): this {
@@ -350,13 +429,19 @@ export class PhysicalMaterial extends StandardMaterial {
     this.setValues(params);
   }
 
-  protected override writeLitUniforms(buf: UniformBuffer): void {
-    super.writeLitUniforms(buf);
-    setVec4(buf, 'params2', this.normalScale.x, this.normalScale.y, this.envMapIntensity, this.clearcoat);
-    setVec4(buf, 'params3', this.clearcoatRoughness, this.sheen > 0 ? this.sheenRoughness : 1, this.specularIntensity, 0);
+  protected override writeLitUniforms(f: Float32Array): void {
+    super.writeLitUniforms(f);
+    f[MO.params2 + 3] = this.clearcoat;
+    f[MO.params3] = this.clearcoatRoughness;
+    f[MO.params3 + 1] = this.sheen > 0 ? this.sheenRoughness : 1;
+    f[MO.params3 + 2] = this.specularIntensity;
     const k = this.sheen;
-    setVec4(buf, 'sheenColor', this.sheenColor.r * k, this.sheenColor.g * k, this.sheenColor.b * k, 0);
-    setVec4(buf, 'specularColor', this.specularColor.r, this.specularColor.g, this.specularColor.b, 0);
+    f[MO.sheenColor] = this.sheenColor.r * k;
+    f[MO.sheenColor + 1] = this.sheenColor.g * k;
+    f[MO.sheenColor + 2] = this.sheenColor.b * k;
+    f[MO.specularColor] = this.specularColor.r;
+    f[MO.specularColor + 1] = this.specularColor.g;
+    f[MO.specularColor + 2] = this.specularColor.b;
   }
 
   override copy(source: PhysicalMaterial): this {

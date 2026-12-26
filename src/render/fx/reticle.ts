@@ -9,7 +9,6 @@ import {
   BufferAttribute,
   BufferGeometry,
   DoubleSide,
-  DynamicDrawUsage,
   Group,
   Mesh,
   PlaneGeometry,
@@ -24,9 +23,8 @@ const RADII = [0.0, 0.55, 0.86, 1.0, 1.2];
 
 const RING_WGSL = /* wgsl */ `
 struct RIn {
-  @builtin(instance_index) inst: u32,
-  @location(0) position: vec3f,
-  @location(1) polar: vec2f, // angle (0..1), radius (0..1.2)
+  @location(0) position: vec3f, // unit-disk xz (scaled by material.radius)
+  @location(1) polar: vec2f,    // angle (0..1), radius (0..1.2)
 }
 struct ROut {
   @builtin(position) clip: vec4f,
@@ -35,7 +33,8 @@ struct ROut {
 }
 @vertex fn vs(in: RIn) -> ROut {
   var o: ROut;
-  let wp = (instanceModel(in.inst) * vec4f(in.position, 1.0)).xyz;
+  let p = material.center + in.position * material.radius;
+  let wp = vec3f(p.x, envWaterHeight(p.xz) + 0.12, p.z);
   o.polar = in.polar;
   o.wp = wp;
   o.clip = frame.viewProj * vec4f(wp, 1.0);
@@ -67,9 +66,7 @@ fn band(r: f32, c: f32, w: f32) -> f32 { let x = (r - c) / w; return exp(-x * x)
   let k = outer + inner + brackets + pulse + fill + pip + skirt;
   let breathe = 0.85 + 0.15 * sin(time * 4.0);
   // haze dims it with distance like everything else (transmittance only: additive light)
-  let f0 = envFog(vec3f(0.0), in.wp);
-  let tr = envFog(vec3f(1.0), in.wp) - f0;
-  return vec4f(material.color * k * breathe * material.fade * tr, 1.0);
+  return vec4f(envFogTransmit(material.color * k * breathe * material.fade, in.wp), 1.0);
 }
 `;
 
@@ -119,9 +116,7 @@ struct COut {
   // faint light curtain between the edges, hugging the water
   let fill = step(ax, material.radius) * exp(-y / 1.2) * 0.07;
   let k = beam + edges + fill;
-  let f0 = envFog(vec3f(0.0), in.wp);
-  let tr = envFog(vec3f(1.0), in.wp) - f0;
-  return vec4f(material.color * k * material.fade * tr, 1.0);
+  return vec4f(envFogTransmit(material.color * k * material.fade, in.wp), 1.0);
 }
 `;
 
@@ -131,7 +126,6 @@ export class Reticle {
   private column: Mesh;
   private ringGeo: BufferGeometry;
   private colGeo: PlaneGeometry;
-  private positions: Float32Array;
   private ringMat: ShaderMaterial;
   private colMat: ShaderMaterial;
   private x: number | null = null;
@@ -144,6 +138,7 @@ export class Reticle {
   private readonly u = {
     time: { value: 0 },
     color: { value: this.color },
+    center: { value: new Vector3() },
     radius: { value: 10 },
     fade: { value: 0 },
   };
@@ -160,13 +155,18 @@ export class Reticle {
   constructor(private readonly env: Environment) {
     this.group.name = 'fx.reticle';
     const nv = (SEG + 1) * RINGS;
-    this.positions = new Float32Array(nv * 3);
+    const positions = new Float32Array(nv * 3);
     const polar = new Float32Array(nv * 2);
     for (let j = 0; j < RINGS; j++) {
+      const r = RADII[j];
       for (let i = 0; i <= SEG; i++) {
         const k = j * (SEG + 1) + i;
+        const a = (i / SEG) * Math.PI * 2;
+        positions[k * 3] = Math.cos(a) * r;
+        positions[k * 3 + 1] = 0;
+        positions[k * 3 + 2] = Math.sin(a) * r;
         polar[k * 2] = i / SEG;
-        polar[k * 2 + 1] = RADII[j];
+        polar[k * 2 + 1] = r;
       }
     }
     const idx = new Uint16Array((RINGS - 1) * SEG * 6);
@@ -186,9 +186,7 @@ export class Reticle {
       }
     }
     this.ringGeo = new BufferGeometry();
-    const pa = new BufferAttribute(this.positions, 3);
-    pa.setUsage(DynamicDrawUsage);
-    this.ringGeo.setAttribute('position', pa);
+    this.ringGeo.setAttribute('position', new BufferAttribute(positions, 3));
     this.ringGeo.setAttribute('polar', new BufferAttribute(polar, 2));
     this.ringGeo.setIndex(new BufferAttribute(idx, 1));
     const common = {
@@ -259,25 +257,9 @@ export class Reticle {
     u.radius.value = this.radius;
     const cx = this.x ?? 0;
     const cz = 0;
-    const p = this.positions;
-    const R = this.radius;
-    for (let j = 0; j < RINGS; j++) {
-      const r = RADII[j] * R;
-      for (let i = 0; i <= SEG; i++) {
-        const k = (j * (SEG + 1) + i) * 3;
-        // the centre row is a degenerate fan apex: sample only once
-        const a = (i / SEG) * Math.PI * 2;
-        const x = cx + Math.cos(a) * r;
-        const z = cz + Math.sin(a) * r;
-        p[k] = x;
-        p[k + 2] = z;
-        p[k + 1] = j === 0 && i > 0 ? p[1] : this.env.waterHeight(x, z) + 0.12;
-      }
-    }
-    const attr = this.ringGeo.getAttribute('position') as BufferAttribute;
-    attr.needsUpdate = true;
+    u.center.value.set(cx, 0, cz);
     this.cu.base.value.set(cx, this.env.waterHeight(cx, cz), cz);
-    this.cu.width.value = R + 1.2;
+    this.cu.width.value = this.radius + 1.2;
   }
 
   materials(): ShaderMaterial[] {
