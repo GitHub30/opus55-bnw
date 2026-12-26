@@ -230,6 +230,8 @@ export class Music {
   scheduleUntil(until: number): void {
     if (!this.running) return;
     const now = this.s.ctx.currentTime;
+    if (!Number.isFinite(now) || !Number.isFinite(until)) return;
+    if (!Number.isFinite(this.nextT)) this.resetPosition(now + 0.05);
     if (this.stopping && now >= this.stopAt) {
       this.running = false;
       this.stopping = false;
@@ -241,7 +243,9 @@ export class Music {
       while (this.nextT < now + 0.03 && guard++ < 2048) this.advance(true);
       if (guard >= 2048) this.resetPosition(now + 0.05);
     }
-    while (this.nextT < until) this.advance(false);
+    const capUntil = Math.min(until, now + 4);
+    let steps = 0;
+    while (this.nextT < capUntil && steps++ < 256) this.advance(false);
     this.updateLayers(now);
   }
 

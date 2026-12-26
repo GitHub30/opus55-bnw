@@ -1530,7 +1530,13 @@ class HudImpl implements Hud {
       toast.append(b);
     }
     this.toasts.prepend(toast);
-    while (this.toasts.childElementCount > (this.layout === 'phone' ? 2 : 4)) this.removeToast(this.toasts.lastElementChild as HTMLElement, true);
+    const maxToasts = this.layout === 'phone' ? 2 : 4;
+    while (this.toasts.childElementCount > maxToasts) {
+      const last = this.toasts.lastElementChild as HTMLElement | null;
+      if (!last) break;
+      this.removeToast(last, true);
+      if (last.parentNode === this.toasts) last.remove();
+    }
     this.armToast(toast, kind);
     (kind === 'danger' ? this.liveAlert : this.live).textContent = text;
     if (target) this.setHighlight(target, toast);
@@ -1552,11 +1558,13 @@ class HudImpl implements Hud {
   }
 
   private removeToast(toast: HTMLElement | null, instant = false): void {
-    if (!toast || toast.classList.contains('is-leaving')) return;
+    if (!toast) return;
+    if (toast.classList.contains('is-leaving') && !instant) return;
     const id = Number(toast.dataset.timer || 0);
     if (id) {
       clearTimeout(id);
       this.timers.delete(id);
+      toast.dataset.timer = '';
     }
     if (this.highlight && this.highlight.dataset.hintFor === toast.dataset.text) this.setHighlight(null);
     if (instant || reducedMotion()) return void toast.remove();
@@ -1566,6 +1574,7 @@ class HudImpl implements Hud {
       toast.remove();
     }, 240);
     this.timers.add(done);
+    toast.dataset.timer = String(done);
   }
 
   private hint(key: string, target?: HintTarget): void {

@@ -331,7 +331,7 @@ export class Renderer {
     GPUBuffer,
     Map<number, { envGen: number; sh: GPUTextureView; spec: GPUTextureView; sc: GPUTextureView; sd: GPUTextureView; ao: GPUTextureView; envViews: GPUTextureView[]; bg: GPUBindGroup }>
   >();
-  private geomAttrs = new WeakMap<object, { keys: string[]; names: Set<string>; sorted: string; sig: string }>();
+  private geomAttrs = new WeakMap<object, { keys: string[]; refs: unknown[]; datas: unknown[]; names: Set<string>; sorted: string; sig: string }>();
   private readonly _casters: Mesh[] = [];
   private readonly _shadowItems: DrawItem[] = [];
   private readonly _boundScratch: (BoundTexture | null)[] = [];
@@ -884,26 +884,37 @@ export class Renderer {
     } else push(mats, null);
   }
 
-  private geomAttrInfo(geometry: GeometryLike): { keys: string[]; names: Set<string>; sorted: string; sig: string } {
+  private geomAttrInfo(geometry: GeometryLike): { keys: string[]; refs: unknown[]; datas: unknown[]; names: Set<string>; sorted: string; sig: string } {
     const attrs = geometry.attributes;
     const cached = this.geomAttrs.get(geometry);
     if (cached) {
-      let count = 0;
+      const ck = cached.keys;
+      const cr = cached.refs;
+      const cd = cached.datas;
+      let i = 0;
       let same = true;
       for (const k in attrs) {
-        if (!cached.names.has(k)) {
+        const a = attrs[k];
+        if (i >= ck.length || ck[i] !== k || cr[i] !== a || cd[i] !== (a as unknown as { data?: unknown }).data) {
           same = false;
           break;
         }
-        count++;
+        i++;
       }
-      if (same && count === cached.keys.length) return cached;
+      if (same && i === ck.length) return cached;
     }
     const keys = Object.keys(attrs);
+    const refs = new Array<unknown>(keys.length);
+    const datas = new Array<unknown>(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      const a = attrs[keys[i]];
+      refs[i] = a;
+      datas[i] = (a as unknown as { data?: unknown }).data;
+    }
     const names = new Set(keys);
     const sorted = keys.slice().sort().join(',');
     const sig = attrSignature(geometry);
-    const info = { keys, names, sorted, sig };
+    const info = { keys, refs, datas, names, sorted, sig };
     this.geomAttrs.set(geometry, info);
     return info;
   }
@@ -1869,7 +1880,17 @@ function attrSignature(g: GeometryLike): string {
       id = _attrId++;
       _attrIds.set(a, id);
     }
-    s += `${name}#${id};`;
+    const data = (a as unknown as { data?: object }).data;
+    if (data) {
+      let did = _attrIds.get(data);
+      if (!did) {
+        did = _attrId++;
+        _attrIds.set(data, did);
+      }
+      s += `${name}#${id}.${did};`;
+    } else {
+      s += `${name}#${id};`;
+    }
   }
   return s;
 }

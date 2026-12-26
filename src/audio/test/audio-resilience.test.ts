@@ -298,3 +298,20 @@ test('WebAudioEngine: unlocks with latencyHint="playback" and smooths setLoad() 
     (globalThis as unknown as { document: unknown }).document = origDoc;
   }
 });
+
+test('Music and Ambience schedulers stay bounded under extreme or non-finite timestamps', () => {
+  const { ctx } = makeFakeAudioContext();
+  const core = createCore(ctx as unknown as AudioContext, { seed: 9 });
+  core.ambience.set('storm', 0.1);
+  core.music.setIntensity(0.8);
+  const t0 = performance.now();
+  // Extreme future horizons and NaN must never spin indefinitely
+  core.music.scheduleUntil(1e9);
+  core.music.scheduleUntil(Number.NaN);
+  core.ambience.tick(ctx.currentTime, 1e9);
+  core.ambience.tick(Number.NaN, 2.5);
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 500, `schedulers must remain bounded, took ${elapsed.toFixed(1)}ms`);
+  core.dispose();
+});
+

@@ -29,7 +29,7 @@ import {
   Vector3,
   Vector4,
 } from '../index';
-import { BufferAttribute } from '../geometry';
+import { BufferAttribute, InstancedBufferGeometry, InstancedInterleavedBuffer, InterleavedBufferAttribute } from '../geometry';
 import { UniformBuffer, UniformLayout } from '../core/uniforms';
 import { Renderer } from '../renderer/Renderer';
 import { Resources } from '../renderer/resources';
@@ -44,6 +44,7 @@ function makeTrackingGPU() {
   const createdTextures: { label?: string; format?: string; mipLevelCount?: number }[] = [];
   const renderPassDescs: { label?: string; colorAttachments?: ({ storeOp?: string; resolveTarget?: unknown } | null)[] }[] = [];
   const writtenBuffers: { label?: string; byteLength: number }[] = [];
+  const indexedDraws: { count: number; instances: number; vbs: ({ size: number } | undefined)[] }[] = [];
 
   const makeTexture = (desc: { label?: string; size: unknown; format?: string; mipLevelCount?: number }) => {
     createdTextures.push({ label: desc.label, format: desc.format, mipLevelCount: desc.mipLevelCount });
@@ -87,13 +88,18 @@ function makeTrackingGPU() {
     createCommandEncoder: () => ({
       beginRenderPass(desc: { label?: string; colorAttachments?: ({ storeOp?: string; resolveTarget?: unknown } | null)[] }) {
         renderPassDescs.push(desc);
+        const boundVBs: ({ size: number } | undefined)[] = [];
         return {
           setPipeline() {},
           setBindGroup() {},
-          setVertexBuffer() {},
+          setVertexBuffer(slot: number, buf: { size: number }) {
+            boundVBs[slot] = buf;
+          },
           setIndexBuffer() {},
           draw() {},
-          drawIndexed() {},
+          drawIndexed(count: number, instances = 1) {
+            indexedDraws.push({ count, instances, vbs: boundVBs.slice() });
+          },
           end() {},
         };
       },
@@ -140,6 +146,7 @@ function makeTrackingGPU() {
     createdTextures,
     renderPassDescs,
     writtenBuffers,
+    indexedDraws,
     get writeBufferCount() {
       return writeBufferCount;
     },
@@ -387,3 +394,75 @@ test('AgX Punchy inverseTonemap round-trips in-gamut colors exactly and keeps sa
     }
   }
 });
+
+test('Renderer: replacing same-name interleaved attributes on a geometry rebinds the new larger GPU buffer', () => {
+  const mock = makeTrackingGPU();
+  const r = new Renderer(mock.gpu);
+  const scene = new Scene();
+  const cam = new PerspectiveCamera(45, 16 / 9, 0.5, 500);
+  cam.position.set(0, 5, 20);
+  cam.lookAt(0, 0, 0);
+  cam.updateMatrixWorld();
+  cam.updateProjectionMatrix();
+
+  const STRIDE = 32; // 128 bytes per instance (matches ParticlePool)
+  const geo = new InstancedBufferGeometry();
+  geo.setAttribute('position', new BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
+  geo.setIndex(new BufferAttribute(new Uint16Array([0, 1, 2, 0, 2, 3]), 1));
+
+  const smallBuf = new InstancedInterleavedBuffer(new Float32Array(1800 * STRIDE), STRIDE, 1);
+  for (let i = 0; i < 8; i++) geo.setAttribute('a' + i, new InterleavedBufferAttribute(smallBuf, 4, i * 4));
+  geo.instanceCount = 1800;
+
+  const mat = new ShaderMaterial({
+    name: 'fx.particles.test',
+    code: /* wgsl */ `
+      struct VIn {
+        @location(0) position: vec3f,
+        @location(1) a0: vec4f,
+      }
+      struct VOut { @builtin(position) clip: vec4f }
+      @vertex fn vs(in: VIn) -> VOut { var o: VOut; o.clip = frame.viewProj * vec4f(in.position + in.a0.xyz, 1.0); return o; }
+      @fragment fn fs(in: VOut) -> @location(0) vec4f { return vec4f(1.0); }
+    `,
+    attributes: ['position', 'a0'],
+    transparent: true,
+    depthWrite: false,
+  });
+  const mesh = new Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  scene.add(mesh);
+
+  const hdr = new RenderTarget(320, 180, { formats: ['rgba16float'], depth: 'depth32float', samples: 1, label: 'hdr' });
+
+  // Frame 1: High quality (1800 instances, 230,400 bytes)
+  r.beginFrame();
+  r.render(scene, cam, { target: hdr });
+  r.endFrame();
+  const draw1 = mock.indexedDraws[mock.indexedDraws.length - 1];
+  assert.ok(draw1, 'expected initial instanced draw');
+  assert.equal(draw1.instances, 1800);
+  assert.equal(draw1.vbs[1]?.size, 1800 * STRIDE * 4);
+
+  // Quality switch High -> Ultra: replace same-name attributes with larger InstancedInterleavedBuffer (2800 instances, 358,400 bytes)
+  r.resources.releaseBuffer(smallBuf);
+  const largeBuf = new InstancedInterleavedBuffer(new Float32Array(2800 * STRIDE), STRIDE, 1);
+  for (let i = 0; i < 8; i++) geo.setAttribute('a' + i, new InterleavedBufferAttribute(largeBuf, 4, i * 4));
+  largeBuf.needsUpdate = true;
+  geo.instanceCount = 2800;
+
+  // Frame 2: Must bind the new 358,400-byte buffer at slot 1, not the stale 230,400-byte buffer
+  r.beginFrame();
+  r.render(scene, cam, { target: hdr });
+  r.endFrame();
+  const draw2 = mock.indexedDraws[mock.indexedDraws.length - 1];
+  assert.equal(draw2.instances, 2800);
+  assert.equal(draw2.vbs[1]?.size, 2800 * STRIDE * 4, 'slot 1 vertex buffer must resize to 358,400 bytes after same-name attribute replacement');
+  assert.notEqual(draw2.vbs[1], draw1.vbs[1]);
+
+  hdr.dispose();
+  geo.dispose();
+  mat.dispose();
+  r.dispose();
+});
+

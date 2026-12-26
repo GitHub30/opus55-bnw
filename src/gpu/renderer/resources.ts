@@ -299,7 +299,7 @@ export class Resources {
       if (cached && cached.gpuTex === gpuTex && cached.gpuView === view && cached.sampSig === sampSig) {
         return cached.bound;
       }
-      keyPrefix = `g${(gpuTex as unknown as { __id?: number }).__id ?? tagGPU(gpuTex)}`;
+      keyPrefix = `g${tagGPU(gpuTex)}.${tagGPU(view)}`;
       const sd = samplerDescriptor(t, filterable, mips > 1);
       const sk = samplerKey(sd);
       let sampler = this.samplers.get(sk);

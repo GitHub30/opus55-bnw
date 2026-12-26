@@ -108,9 +108,11 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 function wrapPi(a: number): number {
-  while (a > Math.PI) a -= Math.PI * 2;
-  while (a < -Math.PI) a += Math.PI * 2;
-  return a;
+  if (!Number.isFinite(a)) return 0;
+  const twoPi = Math.PI * 2;
+  a = (a + Math.PI) % twoPi;
+  if (a < 0) a += twoPi;
+  return a - Math.PI;
 }
 function bitsOf(targets: readonly string[]): number {
   let b = 0;

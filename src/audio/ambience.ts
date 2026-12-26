@@ -125,10 +125,10 @@ class AmbienceScene {
 
   /** Schedule swells, gusts, thunder… up to `until` (absolute context time). */
   schedule(until: number, now: number): void {
-    if (now >= this.stopAt) return;
+    if (!Number.isFinite(now) || !Number.isFinite(until) || now >= this.stopAt) return;
     const p = this.p;
     const r = this.r;
-    const horizon = Math.min(until, this.stopAt);
+    const horizon = Math.min(until, this.stopAt, now + 4);
     for (const w of this.waves) {
       if (w.next < now) w.next = now + 0.05;
       while (w.next < horizon) {
