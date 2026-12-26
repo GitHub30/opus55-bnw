@@ -138,6 +138,7 @@ export class WorldView {
   /** Recent combat intensity 0..1 (music). */
   intensity = 0;
   private soundGate = new Map<string, number>();
+  private frameSounds = 0;
   private time = 0;
   /** Attract mode: quieter, no bars. */
   attract = false;
@@ -167,6 +168,7 @@ export class WorldView {
   /** Main per-frame update. `events` were drained from the sim this frame. */
   update(sim: SimulationView, events: readonly SimEvent[], frame: FrameInfo): void {
     this.time = frame.time;
+    this.frameSounds = 0;
     const { env, units, fx } = this.d;
     const st = this.d.settings();
 
@@ -475,7 +477,12 @@ export class WorldView {
     return true;
   }
 
-  private sound(name: SoundName, x: number, y: number, gain = 1): void {
+  private sound(name: SoundName, x: number, y: number, gain = 1, priority = false): void {
+    // Cap non-priority world sounds per render frame so catch-up frames after a hitch never dump a
+    // 20-voice explosion cluster onto the exact same audio sample.
+    if (!priority && this.frameSounds >= 5) return;
+    if (this.frameSounds >= 8) return;
+    this.frameSounds++;
     const g = this.attract ? gain * 0.45 : gain;
     this.d.audio.play(name, x, y, g);
   }
@@ -568,7 +575,7 @@ export class WorldView {
               env.addFoam(e.x, e.z, size.len * 0.8, 1);
             }
           }
-          this.sound(size.sound, e.x, e.y, 1);
+          if (this.gate('d' + size.sound, 0.035)) this.sound(size.sound, e.x, e.y, 1, true);
           rig.addShake((size.boom === 'huge' ? 0.8 : size.boom === 'large' ? 0.45 : 0.2) * this.viewFalloff(e.x));
         }
         break;
@@ -593,16 +600,16 @@ export class WorldView {
       }
       case 'special': {
         if (e.special === 'sonar') {
-          this.sound('sonarPing', e.x, -8, 1);
+          this.sound('sonarPing', e.x, -8, 1, true);
           fx.underwaterBlast(_p.set(e.x, -10, 0), 0.6);
           fx.flash(_p, 0x7ff0ff, 30, 60, 0.6);
         } else if (e.special === 'repair') {
-          this.sound('uiUpgrade', rig.x, 0, 0.8);
+          this.sound('uiUpgrade', rig.x, 0, 0.8, true);
         }
         break;
       }
       case 'warning': {
-        if (e.team === 0 && (e.key === 'fortressCritical' || e.key === 'enemyCapital' || e.key === 'overtime' || e.key === 'enemyLastStand') && !this.attract) this.sound('alarm', rig.x, 10, 0.7);
+        if (e.team === 0 && (e.key === 'fortressCritical' || e.key === 'enemyCapital' || e.key === 'overtime' || e.key === 'enemyLastStand') && !this.attract) this.sound('alarm', rig.x, 10, 0.7, true);
         break;
       }
       default:

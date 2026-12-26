@@ -1314,6 +1314,11 @@ export class GameApp {
     let air = 0;
     if (sim) for (const u of sim.units) if (u.alive && u.domain === 'air' && Math.abs(u.x - this.rig.x) < this.rig.viewWidth * 0.6) air++;
     this.audio.setEngineLevel(Math.min(1, air / 8));
+    // Shed audio voice/reverb/music complexity smoothly when FPS drops or frames stall so hardware buffers never underrun.
+    const fpsLoad = this.engine.fps > 0 ? Math.max(0, Math.min(1, (44 - this.engine.fps) / 24)) : 0;
+    const gapLoad = Math.max(0, Math.min(1, (f.gapMs - 36) / 70));
+    const struggleLoad = this.engine.struggling > 0 ? 0.45 : 0;
+    this.audio.setLoad?.(Math.max(fpsLoad, gapLoad, struggleLoad));
 
     if (!this.fpsEl.hidden) {
       const s = this.engine.stats();

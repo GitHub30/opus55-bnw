@@ -94,12 +94,12 @@ export function horn(s: Synth, out: AudioNode, t: number, midi: number, dur: num
  * Brass section chord (swell): detuned brass-wave pairs through a lowpass whose cutoff follows the
  * swell, so the tone brightens as it gets louder.
  */
-export function brass(s: Synth, out: AudioNode, t: number, midis: readonly number[], dur: number, vel: number, swell = 0.35, bright = 1): number {
+export function brass(s: Synth, out: AudioNode, t: number, midis: readonly number[], dur: number, vel: number, swell = 0.35, bright = 1, lod = false): number {
   const w = waves(s.ctx);
   const g = amp(s);
   const rel = 0.32;
   const attack = Math.max(0.03, Math.min(swell, dur * 0.7));
-  const end = ahr(g.gain, t, 0.075 * vel, attack, Math.max(0, dur - attack), rel);
+  const end = ahr(g.gain, t, (lod ? 0.105 : 0.075) * vel, attack, Math.max(0, dur - attack), rel);
   const lp = filter(s, 'lowpass', 300, 0.9);
   lp.frequency.setValueAtTime(320, t);
   lp.frequency.linearRampToValueAtTime((1500 + 1400 * vel) * bright, t + attack);
@@ -107,18 +107,22 @@ export function brass(s: Synth, out: AudioNode, t: number, midis: readonly numbe
   chain(lp, g, out);
   for (const m of midis) {
     const f = midiHz(m);
-    chain(osc(s, w.brass, f, t, end - t, range(s.r, -7, -3)), lp);
-    chain(osc(s, w.brass, f, t, end - t, range(s.r, 3, 7)), lp);
+    if (lod) {
+      chain(osc(s, w.brass, f, t, end - t, 0), lp);
+    } else {
+      chain(osc(s, w.brass, f, t, end - t, range(s.r, -7, -3)), lp);
+      chain(osc(s, w.brass, f, t, end - t, range(s.r, 3, 7)), lp);
+    }
   }
   return end;
 }
 
 /** Sustained pad chord (string-ensemble-like), slow attack, gentle filter breathing. */
-export function pad(s: Synth, out: AudioNode, t: number, midis: readonly number[], dur: number, vel: number, cutoff = 1200, attack = 1.1, release = 0.9): number {
+export function pad(s: Synth, out: AudioNode, t: number, midis: readonly number[], dur: number, vel: number, cutoff = 1200, attack = 1.1, release = 0.9, lod = false): number {
   const w = waves(s.ctx);
   const g = amp(s);
   g.gain.setValueAtTime(0, t);
-  g.gain.setTargetAtTime(0.05 * vel, t, attack / 3);
+  g.gain.setTargetAtTime((lod ? 0.07 : 0.05) * vel, t, attack / 3);
   g.gain.setTargetAtTime(0, t + dur, release / 3);
   const end = t + dur + T60(release / 3);
   const lp = filter(s, 'lowpass', cutoff, 0.5);
@@ -128,27 +132,36 @@ export function pad(s: Synth, out: AudioNode, t: number, midis: readonly number[
   chain(lp, g, out);
   for (const m of midis) {
     const f = midiHz(m);
-    chain(osc(s, w.soft, f, t, end - t, range(s.r, -8, -4)), lp);
-    chain(osc(s, w.soft, f, t, end - t, range(s.r, 4, 8)), lp);
+    if (lod) {
+      chain(osc(s, w.soft, f, t, end - t, 0), lp);
+    } else {
+      chain(osc(s, w.soft, f, t, end - t, range(s.r, -8, -4)), lp);
+      chain(osc(s, w.soft, f, t, end - t, range(s.r, 4, 8)), lp);
+    }
   }
   return end;
 }
 
 /** Bowed/spiccato low string note (ostinato). */
-export function lowString(s: Synth, out: AudioNode, t: number, midi: number, len: number, vel: number, bright = 1): number {
+export function lowString(s: Synth, out: AudioNode, t: number, midi: number, len: number, vel: number, bright = 1, lod = false): number {
   const f = midiHz(midi);
   const g = amp(s);
+  const gainScale = lod ? 1.4 : 1;
   g.gain.setValueAtTime(0, t);
-  g.gain.linearRampToValueAtTime(0.16 * vel, t + 0.008);
-  g.gain.setTargetAtTime(0.07 * vel, t + 0.01, 0.07);
+  g.gain.linearRampToValueAtTime(0.16 * vel * gainScale, t + 0.008);
+  g.gain.setTargetAtTime(0.07 * vel * gainScale, t + 0.01, 0.07);
   g.gain.setTargetAtTime(0, t + len, 0.03);
   const end = t + len + T60(0.03);
   const lp = filter(s, 'lowpass', 1600, 1.6);
   lp.frequency.setValueAtTime((900 + 900 * vel) * bright, t);
   lp.frequency.setTargetAtTime(280 + f * 1.5, t + 0.006, 0.07);
   chain(lp, g, out);
-  chain(osc(s, 'sawtooth', f, t, end - t, -4), lp);
-  chain(osc(s, 'sawtooth', f, t, end - t, 4), lp);
+  if (lod) {
+    chain(osc(s, 'sawtooth', f, t, end - t, 0), lp);
+  } else {
+    chain(osc(s, 'sawtooth', f, t, end - t, -4), lp);
+    chain(osc(s, 'sawtooth', f, t, end - t, 4), lp);
+  }
   return end;
 }
 

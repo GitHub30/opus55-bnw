@@ -51,8 +51,8 @@ export interface VoiceStats {
   byCat: Partial<Record<Category, number>>;
 }
 
-/** Scheduling lead so attack transients are never cut by the current render quantum. */
-const LEAD = 0.006;
+/** Scheduling lead so attack transients are never cut by the current render quantum or main-thread jitter. */
+const LEAD = 0.014;
 
 export class VoiceManager {
   private readonly voices: Voice[] = [];
@@ -68,6 +68,8 @@ export class VoiceManager {
   /** Scheduled start/end (context time) of the most recently started voice (tests / diagnostics). */
   lastStart = 0;
   lastEnd = 0;
+  private baseCapScale = 1;
+  private load = 0;
   private globalCap = GLOBAL_CAP;
   private lite = false;
   private readonly caps: Record<Category, number> = { ...CATEGORY_CAPS };
@@ -83,13 +85,30 @@ export class VoiceManager {
    * UI, alert, stinger and sonar caps are never reduced.
    */
   setCapScale(scale: number): void {
-    const k = Math.min(1, Math.max(0.3, Number.isFinite(scale) ? scale : 1));
+    this.baseCapScale = Math.min(1, Math.max(0.3, Number.isFinite(scale) ? scale : 1));
+    this.recomputeCaps();
+  }
+
+  /**
+   * Dynamic CPU/GPU load pressure (0 = smooth, 1 = heavy): tightens simultaneous voice caps, widens
+   * scheduling lead so main-thread stalls never clip attacks, and switches earlier to lean LOD synths.
+   */
+  setLoad(load: number): void {
+    const next = Math.min(1, Math.max(0, Number.isFinite(load) ? load : 0));
+    if (Math.abs(next - this.load) < 0.03) return;
+    this.load = next;
+    this.recomputeCaps();
+  }
+
+  private recomputeCaps(): void {
+    // Under heavy load shed down to 45 % of the base profile budget (min 12 voices) so the audio thread never underruns.
+    const k = Math.max(0.28, this.baseCapScale * (1 - 0.55 * this.load));
     for (const c of Object.keys(CATEGORY_CAPS) as Category[]) {
       const base = CATEGORY_CAPS[c];
       this.caps[c] = c === 'ui' || c === 'alert' || c === 'stinger' || c === 'sonar' ? base : Math.max(2, Math.round(base * k));
     }
     this.globalCap = Math.max(12, Math.round(GLOBAL_CAP * k));
-    this.lite = k < 0.999;
+    this.lite = this.baseCapScale < 0.999 || this.load > 0.35;
   }
 
   /** Current caps (after scaling). */
@@ -124,9 +143,11 @@ export class VoiceManager {
     const g0 = Number.isFinite(gain) ? Math.max(0, Math.min(gain, 4)) : 1;
     const now = this.ctx.currentTime;
     this.sweep(now);
-    const t0 = Math.max(now, when ?? now) + LEAD;
+    const lead = LEAD + this.load * 0.022;
+    const t0 = Math.max(now, when ?? now) + lead;
+    const minGap = def.bus === 'ui' ? def.minGap : def.minGap * (1 + this.load * 0.8);
     const last = this.lastPlay.get(id);
-    if (last !== undefined && t0 - last < def.minGap && t0 >= last) {
+    if (last !== undefined && t0 - last < minGap && t0 >= last) {
       this.stats.gated++;
       return false;
     }
@@ -166,7 +187,8 @@ export class VoiceManager {
     }
 
     // ── chain
-    const crowd = def.bus === 'ui' ? 1 : 1 / Math.sqrt(1 + 0.12 * catCount);
+    // Normalise against both category density and global battle density so dense mixed barrages never overdrive the limiter.
+    const crowd = def.bus === 'ui' ? 1 : 1 / Math.sqrt(1 + 0.14 * catCount + 0.055 * Math.max(0, total - 4));
     const baseGain = g0 * def.level * crowd;
     const ctx = this.ctx;
     const head = ctx.createGain();
@@ -193,7 +215,8 @@ export class VoiceManager {
     }
     let send: GainNode | null = null;
     const sendLevel = def.verb * (sp ? sp.send : 0.45);
-    if (sendLevel > 0.005) {
+    const skipSend = def.bus !== 'ui' && this.load > 0.55 && loud < 0.35;
+    if (!skipSend && sendLevel > 0.005) {
       send = ctx.createGain();
       send.gain.value = sendLevel;
       tail.connect(send);
@@ -206,7 +229,7 @@ export class VoiceManager {
     let end: number;
     try {
       // level of detail: secondary layers are skipped for distant voices, under load and in the lite profile
-      const lod = def.bus !== 'ui' && (this.lite || distGain < 0.5 || total >= this.globalCap * 0.5);
+      const lod = def.bus !== 'ui' && (this.lite || distGain < 0.5 || total >= this.globalCap * 0.45);
       end = def.synth(this.synth, head, start, { gain: g0, lod });
     } catch (err) {
       // never let a synthesis error escape into the game loop
@@ -304,9 +327,22 @@ export class VoiceManager {
     if (v.stolen) return;
     v.stolen = true;
     this.stats[counter]++;
-    v.head.gain.cancelScheduledValues(now);
-    v.head.gain.setTargetAtTime(0, now, fadeTau);
-    const stopAt = now + Math.max(0.09, fadeTau * 6);
+    const p = v.head.gain;
+    const fadeDur = Math.max(0.025, fadeTau * 2.5);
+    let stopAt: number;
+    if (v.start > now + 0.002) {
+      // Voice has not begun rendering yet: mute before its scheduled start so it never pops.
+      p.cancelScheduledValues(now);
+      p.setValueAtTime(0, now);
+      stopAt = v.start + 0.005;
+    } else {
+      // Anchor current computed gain before linear ramp to exact 0 so Chromium/Safari never click on steal.
+      const cur = Math.max(0, p.value);
+      p.cancelScheduledValues(now);
+      p.setValueAtTime(cur, now);
+      p.linearRampToValueAtTime(0, now + fadeDur);
+      stopAt = now + fadeDur + 0.03;
+    }
     for (const src of v.sources) {
       try {
         src.stop(stopAt);
@@ -314,24 +350,27 @@ export class VoiceManager {
         /* already stopped */
       }
     }
-    v.end = Math.min(v.end, stopAt + 0.03);
+    v.end = Math.min(v.end, stopAt + 0.025);
   }
 
   /**
-   * Virtual-voice culling under load: when more than ~40 % of the voice budget is busy, tails that have
-   * decayed below an (increasingly strict) audibility floor fade out over ~0.3 s. In a dense mix these
-   * tails are masked anyway; culling them keeps the audio thread's node count (its CPU cost) bounded.
+   * Virtual-voice culling under load: when more than ~40 % of the voice budget is busy (or earlier under
+   * CPU/GPU load), tails that have decayed below an audibility floor fade out cleanly to keep the audio
+   * thread's node count bounded.
    */
   private cull(now: number, active: number): void {
     if (now - this.lastCull < 0.1) return;
     this.lastCull = now;
-    const load = (active - this.globalCap * 0.4) / (this.globalCap * 0.6);
-    if (load <= 0) return;
-    const floor = 0.015 + 0.06 * Math.min(1, load);
+    const startFrac = 0.4 - 0.15 * this.load;
+    const busy = (active - this.globalCap * startFrac) / Math.max(1, this.globalCap * (1 - startFrac));
+    const pressure = Math.max(busy, this.load * 0.85);
+    if (pressure <= 0) return;
+    const floor = 0.015 + 0.07 * Math.min(1, pressure);
+    const minAge = 0.35 - 0.15 * this.load;
     for (const v of this.voices) {
-      if (v.stolen || v.end <= now || now - v.start < 0.35) continue;
+      if (v.stolen || v.end <= now || now - v.start < minAge) continue;
       if (v.cat === 'ui' || v.cat === 'alert' || v.cat === 'stinger' || v.cat === 'sonar') continue;
-      if (this.loudNow(v, now) < floor) this.steal(v, now, 0.08, 'culled');
+      if (this.loudNow(v, now) < floor) this.steal(v, now, 0.06, 'culled');
     }
   }
 

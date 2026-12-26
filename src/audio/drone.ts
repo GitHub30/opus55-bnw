@@ -133,9 +133,13 @@ export class EngineDrone {
     if (!n) return;
     this.n = null;
     this.applied = -1;
-    const stopAt = now + (immediate ? 0.02 : 0.05);
-    n.out.gain.cancelScheduledValues(now);
-    n.out.gain.setTargetAtTime(0, now, 0.01);
+    const fadeDur = immediate ? 0.02 : 0.045;
+    const stopAt = now + fadeDur + 0.02;
+    const p = n.out.gain;
+    const cur = Math.max(0, p.value);
+    p.cancelScheduledValues(now);
+    p.setValueAtTime(cur, now);
+    p.linearRampToValueAtTime(0, now + fadeDur);
     for (const src of n.sources) {
       try {
         src.stop(stopAt);

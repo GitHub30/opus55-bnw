@@ -62,6 +62,8 @@ export interface AudioDebugInfo {
   resultTrack: ResultTrackStats;
   /** The procedural score is held silent by a result track. */
   musicHeld: boolean;
+  /** Current dynamic load-shedding pressure (0..1). */
+  load: number;
 }
 
 /** AudioEngine + result-track control + diagnostics (sandbox dev/audio.html). */
@@ -123,6 +125,9 @@ class WebAudioEngine implements AudioEngineExt {
   private ambiencePreset: EnvPresetId | null = null;
   private musicLevel: number | null = null;
   private engineLevel = 0;
+  private load = 0;
+  private stallLoad = 0;
+  private lastTickWall = 0;
   private userSuspended = false;
   private hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
   private disposed = false;
@@ -203,9 +208,15 @@ class WebAudioEngine implements AudioEngineExt {
       if (!AC) return;
       let ctx: AudioContext;
       try {
-        ctx = new AC({ latencyHint: 'interactive' });
+        // 'playback' requests a larger OS hardware buffer (~15–30 ms vs 3–5 ms for 'interactive'),
+        // preventing audio-thread buffer underrun crackles when WebGPU/WebGL battles load the CPU/GPU.
+        ctx = new AC({ latencyHint: 'playback' });
       } catch {
-        return;
+        try {
+          ctx = new AC();
+        } catch {
+          return;
+        }
       }
       this.ctx = ctx;
       try {
@@ -217,6 +228,7 @@ class WebAudioEngine implements AudioEngineExt {
         return;
       }
       if (this.profile === 'lite') this.core.voices.setCapScale(LITE_CAP_SCALE);
+      this.core.setLoad(this.effectiveLoad());
       this.applyVolumes(this.settings.get(), true);
       this.core.voices.setListener(this.listenerX, this.viewWidth);
       this.core.drone.set(this.engineLevel);
@@ -331,6 +343,15 @@ class WebAudioEngine implements AudioEngineExt {
     this.core?.drone.set(this.engineLevel);
   }
 
+  setLoad(pressure: number): void {
+    const target = Number.isFinite(pressure) ? Math.min(1, Math.max(0, pressure)) : 0;
+    // Fast attack when frames bog down, slow release when FPS recovers so caps/reverb never chatter.
+    const alpha = target > this.load ? 0.25 : 0.04;
+    this.load += (target - this.load) * alpha;
+    if (this.load < 0.005) this.load = 0;
+    this.core?.setLoad(this.effectiveLoad());
+  }
+
   suspend(s: boolean): void {
     this.userSuspended = s;
     this.applyRunState();
@@ -358,6 +379,7 @@ class WebAudioEngine implements AudioEngineExt {
       noiseBytes: core ? core.bank.bytes() : 0,
       resultTrack: this.tracks.stats(),
       musicHeld: this.musicHeld,
+      load: this.effectiveLoad(),
     };
   }
 
@@ -400,6 +422,10 @@ class WebAudioEngine implements AudioEngineExt {
   }
 
   // ───────────────────────────────────────────────────────────── internals
+
+  private effectiveLoad(): number {
+    return Math.max(this.load, this.stallLoad);
+  }
 
   private applyVolumes(s: Readonly<Settings>, immediate: boolean): void {
     this.core?.mixer.setVolumes({ master: s.masterVolume, music: s.musicVolume, sfx: s.sfxVolume, muted: s.muted }, immediate);
@@ -462,20 +488,31 @@ class WebAudioEngine implements AudioEngineExt {
   private syncTimer(): void {
     const running = !!this.ctx && this.ctx.state === 'running' && !this.disposed;
     if (running && !this.timer) {
+      this.lastTickWall = 0;
       this.tick();
       this.timer = setInterval(() => this.tick(), TICK_MS);
     } else if (!running && this.timer) {
       clearInterval(this.timer);
       this.timer = 0;
+      this.lastTickWall = 0;
     }
   }
 
   private tick(): void {
     const core = this.core;
     if (!core) return;
+    const wall = performance.now();
+    if (this.lastTickWall > 0) {
+      const gap = wall - this.lastTickWall;
+      if (gap > 220) this.stallLoad = Math.max(this.stallLoad, Math.min(1, (gap - 180) / 320));
+      else this.stallLoad = this.stallLoad > 0.01 ? this.stallLoad * 0.92 : 0;
+    }
+    this.lastTickWall = wall;
+    const eff = this.effectiveLoad();
+    core.setLoad(eff);
     this.lastTick = core.ctx.currentTime;
     try {
-      core.tick(core.ctx.currentTime);
+      core.tick(core.ctx.currentTime, 0.6 + eff * 0.35);
     } catch (err) {
       this.fail(err);
     }

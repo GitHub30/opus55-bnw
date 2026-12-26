@@ -29,6 +29,8 @@ export interface AudioCore {
   readonly drone: EngineDrone;
   /** Lookahead scheduling + housekeeping; call every ~100 ms in real time (or once offline). */
   tick(now: number, musicAhead?: number, ambienceAhead?: number): void;
+  /** Propagate real-time CPU/GPU load pressure (0..1) to voices, music, and mixer. */
+  setLoad(load: number): void;
   dispose(): void;
 }
 
@@ -54,7 +56,7 @@ export function createCore(ctx: BaseAudioContext, opts: CoreOptions = {}): Audio
     ambience,
     music,
     drone,
-    tick(now, musicAhead = 0.4, ambienceAhead = 2.5) {
+    tick(now, musicAhead = 0.6, ambienceAhead = 2.5) {
       // music/ambience nodes are fire-and-forget (they finish on their own schedule)
       musSynth.sources.length = 0;
       music.scheduleUntil(now + musicAhead);
@@ -62,6 +64,11 @@ export function createCore(ctx: BaseAudioContext, opts: CoreOptions = {}): Audio
       ambience.tick(now, ambienceAhead);
       drone.tick(now);
       voices.sweep(now);
+    },
+    setLoad(load) {
+      voices.setLoad(load);
+      music.setLoad(load);
+      mixer.setLoad(load);
     },
     dispose() {
       voices.stopAll();

@@ -162,6 +162,7 @@ export class Music {
   private motifOn = false;
   private lastGains: Record<Layer, number> = { pad: -1, calm: -1, sub: -1, strings: -1, perc: -1, brass: -1 };
   private readonly notes: Record<Layer, number> = { pad: 0, calm: 0, sub: 0, strings: 0, perc: 0, brass: 0 };
+  private load = 0;
 
   constructor(
     private readonly s: Synth,
@@ -186,15 +187,23 @@ export class Music {
     return this.running;
   }
 
+  /** Dynamic CPU/GPU load pressure (0..1): switches instruments to single-osc LOD and trims dense fills. */
+  setLoad(load: number): void {
+    this.load = clamp(Number.isFinite(load) ? load : 0, 0, 1);
+  }
+
   /** Target intensity 0..1; null fades out and stops. `immediate` skips smoothing (offline tests). */
   setIntensity(i: number | null, immediate = false): void {
     const now = this.s.ctx.currentTime;
+    const p = this.out.gain;
     if (i === null || !Number.isFinite(i)) {
       if (!this.running || this.stopping) return;
       this.stopping = true;
       this.stopAt = now + 2.6;
-      this.out.gain.cancelScheduledValues(now);
-      this.out.gain.setTargetAtTime(0, now, 0.6);
+      const cur = Math.max(0, p.value);
+      p.cancelScheduledValues(now);
+      p.setValueAtTime(cur, now);
+      p.setTargetAtTime(0, now, 0.6);
       return;
     }
     this.target = clamp(i, 0, 1);
@@ -203,14 +212,16 @@ export class Music {
       this.running = true;
       this.stopping = false;
       this.resetPosition(now + 0.08);
-      this.out.gain.cancelScheduledValues(now);
-      this.out.gain.setValueAtTime(0, now);
-      this.out.gain.setTargetAtTime(1, now, immediate ? 0.002 : 0.6);
+      p.cancelScheduledValues(now);
+      p.setValueAtTime(0, now);
+      p.setTargetAtTime(1, now, immediate ? 0.002 : 0.6);
       this.updateLayers(now, true);
     } else if (this.stopping) {
       this.stopping = false;
-      this.out.gain.cancelScheduledValues(now);
-      this.out.gain.setTargetAtTime(1, now, 0.5);
+      const cur = Math.max(0, p.value);
+      p.cancelScheduledValues(now);
+      p.setValueAtTime(cur, now);
+      p.setTargetAtTime(1, now, 0.5);
     }
     if (immediate) this.updateLayers(now, true);
   }
@@ -251,8 +262,11 @@ export class Music {
   dispose(): void {
     const now = this.s.ctx.currentTime;
     this.running = false;
-    this.out.gain.cancelScheduledValues(now);
-    this.out.gain.setTargetAtTime(0, now, 0.02);
+    const p = this.out.gain;
+    const cur = Math.max(0, p.value);
+    p.cancelScheduledValues(now);
+    p.setValueAtTime(cur, now);
+    p.setTargetAtTime(0, now, 0.02);
     setTimeout(() => {
       try {
         this.out.disconnect();
@@ -412,10 +426,11 @@ export class Music {
     const s = this.s;
     const I = this.cur;
     const g = layerGains(I);
+    const lod = this.load > 0.45;
     const pcs = this.chordPcs(this.chord, true);
     this.voicing = this.voiceLead(pcs);
     if (g.pad > 0.01) {
-      pad(s, this.bus.pad, t, this.voicing, dur, 1, 650 + 1700 * I, 1.2 + (1 - I) * 0.8, 1.4);
+      pad(s, this.bus.pad, t, this.voicing, dur, 1, 650 + 1700 * I, 1.2 + (1 - I) * 0.8, 1.4, lod);
       this.notes.pad++;
     }
     if (g.sub > 0.01) {
@@ -426,7 +441,7 @@ export class Music {
       const root = this.rootMidi(45);
       const third = root + (CHORDS[this.chord].maj ? 4 : 3);
       const notes = this.r() < 0.5 ? [root, root + 7, root + 12] : [root, root + 7, third + 12];
-      brass(s, this.bus.brass, t, notes, dur * 0.92, 0.75 + 0.25 * I, BEAT * range(this.r, 0.8, 1.7), 0.9 + 0.3 * I);
+      brass(s, this.bus.brass, t, notes, dur * 0.92, 0.75 + 0.25 * I, BEAT * range(this.r, 0.8, 1.7), 0.9 + 0.3 * I, lod);
       this.notes.brass++;
     }
   }
@@ -434,6 +449,8 @@ export class Music {
   private bassStep(t: number, sib: number): void {
     const ch = this.bassCell[sib];
     if (ch === '.' || ch === undefined) return;
+    // Under severe CPU load, drop off-beat sixteenth subdivisions (keep the eighth-note groove clean).
+    if (this.load > 0.75 && (sib & 1) === 1) return;
     let len = 1;
     while (sib + len < 16 && this.bassCell[sib + len] === '.') len++;
     const root = this.rootMidi(38);
@@ -442,8 +459,9 @@ export class Music {
     const vel = accent * range(this.r, 0.92, 1.05);
     const dur = Math.min(0.55, len * STEP * 0.86);
     const bright = 0.85 + this.cur * 0.4;
-    lowString(this.s, this.bus.strings, t, midi, dur, vel, bright);
-    if (this.cur > 0.62) lowString(this.s, this.bus.strings, t, midi + 12, dur, vel * 0.45, bright);
+    const lod = this.load > 0.45;
+    lowString(this.s, this.bus.strings, t, midi, dur, vel, bright, lod);
+    if (this.cur > 0.62 && !lod) lowString(this.s, this.bus.strings, t, midi + 12, dur, vel * 0.45, bright, false);
     this.notes.strings++;
   }
 
@@ -452,6 +470,8 @@ export class Music {
     const cell = fill ? FILLS[this.phraseNo % FILLS.length] : this.drumCell;
     const ch = cell[sib];
     if (!ch || ch === '.') return;
+    // Under heavy CPU load, drop soft ghost/rim hits while keeping primary taiko & tom pulse intact.
+    if (this.load > 0.65 && (ch === 'r' || ch === 't')) return;
     const v = (0.75 + 0.25 * this.cur) * range(this.r, 0.88, 1.05) * (fill ? 0.7 + (sib / 16) * 0.5 : 1);
     const s = this.s;
     const b = this.bus.perc;

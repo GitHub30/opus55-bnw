@@ -64,6 +64,8 @@ export interface Mixer {
   setVolumes(v: Volumes, immediate?: boolean): void;
   /** Momentarily lower the music (big explosions, stingers). */
   duckMusic(db: number, hold: number, release: number): void;
+  /** Trim reverb wash slightly under heavy CPU/GPU load (0..1) so dense mixes stay clean. */
+  setLoad(load: number): void;
   /** Attach an analyser after the master (sandbox meters). */
   analyser(): AnalyserNode;
   /** Analyser on the streamed-music bus after the music volume (diagnostics). */
@@ -83,11 +85,12 @@ export function createMixer(ctx: BaseAudioContext, out: AudioNode = ctx.destinat
   const R = Math.exp((-2 * Math.PI * 10) / ctx.sampleRate);
   const dcBlock = ctx.createIIRFilter([1, -1], [1, -R]);
   const compressor = ctx.createDynamicsCompressor();
-  compressor.threshold.value = -10;
-  compressor.knee.value = 8;
-  compressor.ratio.value = 4;
-  compressor.attack.value = 0.003;
-  compressor.release.value = 0.22;
+  // Catch dense multi-explosion peaks transparently before they overdrive the non-oversampled WaveShaper limiter.
+  compressor.threshold.value = -12;
+  compressor.knee.value = 12;
+  compressor.ratio.value = 6;
+  compressor.attack.value = 0.002;
+  compressor.release.value = 0.18;
   const drive = g(1 / DRIVE_RANGE);
   const limiter = ctx.createWaveShaper();
   limiter.curve = limiterCurve();
@@ -123,7 +126,8 @@ export function createMixer(ctx: BaseAudioContext, out: AudioNode = ctx.destinat
   seaVerb.buffer = createImpulse(ctx, 'sea', seed);
   const seaSend = g(1);
   const musicVerb = g(0.3);
-  const seaReturn = g(0.42);
+  const SEA_RETURN = 0.42;
+  const seaReturn = g(SEA_RETURN);
   seaSend.connect(seaVerb);
   music.connect(musicVerb);
   musicVerb.connect(seaVerb);
@@ -139,7 +143,8 @@ export function createMixer(ctx: BaseAudioContext, out: AudioNode = ctx.destinat
   const uwVerb = ctx.createConvolver();
   uwVerb.normalize = false;
   uwVerb.buffer = createImpulse(ctx, 'underwater', seed + 1);
-  const uwReturn = g(0.55);
+  const UW_RETURN = 0.55;
+  const uwReturn = g(UW_RETURN);
   uwSend.connect(uwLp);
   uwLp.connect(uwVerb);
   uwVerb.connect(uwReturn);
@@ -149,6 +154,7 @@ export function createMixer(ctx: BaseAudioContext, out: AudioNode = ctx.destinat
   let streamMeter: AnalyserNode | null = null;
   let duckLevel = 1;
   let duckUntil = 0;
+  let appliedLoad = 0;
 
   const ramp = (p: AudioParam, v: number, immediate: boolean, tau = 0.04) => {
     if (immediate) {
@@ -184,13 +190,27 @@ export function createMixer(ctx: BaseAudioContext, out: AudioNode = ctx.destinat
     duckMusic(db, hold, release) {
       const now = ctx.currentTime;
       const level = Math.pow(10, -Math.abs(db) / 20);
-      const p = musicDuck.gain;
       const target = now < duckUntil ? Math.min(level, duckLevel) : level;
+      const nextUntil = Math.max(duckUntil, now + hold);
+      // Avoid spamming cancelScheduledValues on rapid back-to-back blasts when already ducked deeply enough.
+      if (now < duckUntil && target >= duckLevel - 0.015 && nextUntil <= duckUntil + 0.08) return;
+      const p = musicDuck.gain;
+      const cur = Math.min(1, Math.max(0, p.value));
       duckLevel = target;
-      duckUntil = Math.max(duckUntil, now + hold);
+      duckUntil = nextUntil;
       p.cancelScheduledValues(now);
+      p.setValueAtTime(cur, now);
       p.setTargetAtTime(target, now, 0.04);
       p.setTargetAtTime(1, duckUntil, Math.max(0.05, release / 3));
+    },
+    setLoad(load) {
+      const l = Math.min(1, Math.max(0, Number.isFinite(load) ? load : 0));
+      if (Math.abs(l - appliedLoad) < 0.04) return;
+      appliedLoad = l;
+      const now = ctx.currentTime;
+      const k = 1 - 0.42 * l;
+      seaReturn.gain.setTargetAtTime(SEA_RETURN * k, now, 0.25);
+      uwReturn.gain.setTargetAtTime(UW_RETURN * k, now, 0.25);
     },
     analyser() {
       if (!meter) {

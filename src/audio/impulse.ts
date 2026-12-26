@@ -33,9 +33,9 @@ interface IrSpec {
 
 const SPECS: Record<ImpulseKind, IrSpec> = {
   sea: {
-    seconds: 2.6,
+    seconds: 1.9,
     preDelay: 0.014,
-    rt60: 2.3,
+    rt60: 1.75,
     cutStart: 6500,
     cutEnd: 420,
     attack: 0.05,
@@ -45,9 +45,9 @@ const SPECS: Record<ImpulseKind, IrSpec> = {
     rollRate: 2.6,
   },
   underwater: {
-    seconds: 1.8,
+    seconds: 1.25,
     preDelay: 0.003,
-    rt60: 1.5,
+    rt60: 1.1,
     cutStart: 1400,
     cutEnd: 180,
     attack: 0.012,

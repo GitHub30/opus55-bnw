@@ -198,8 +198,11 @@ class AmbienceScene {
 
   stop(now: number, fade: number): void {
     if (this.stopAt !== Infinity) return;
-    this.out.gain.cancelScheduledValues(now);
-    this.out.gain.setTargetAtTime(0, now, Math.max(0.002, fade / 4));
+    const p = this.out.gain;
+    const cur = Math.max(0, p.value);
+    p.cancelScheduledValues(now);
+    p.setValueAtTime(cur, now);
+    p.setTargetAtTime(0, now, Math.max(0.002, fade / 4));
     this.stopAt = now + fade + 0.1;
     for (const src of this.loops) src.stop(this.stopAt);
     for (const o of this.oneShots) {

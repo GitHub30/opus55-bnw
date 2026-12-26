@@ -259,6 +259,8 @@ export interface AudioEngine {
   setMusic(intensity: number | null): void;
   /** Aircraft/engine drone level near the listener 0..1. */
   setEngineLevel(level: number): void;
+  /** Optional CPU/GPU load pressure (0 = smooth, 1 = heavy) for adaptive voice/quality shedding. */
+  setLoad?(pressure: number): void;
   /** Pause/resume everything (game pause, tab hidden). */
   suspend(s: boolean): void;
   dispose(): void;
